@@ -162,6 +162,28 @@ impl DeskApi {
                     None => error(StatusCode::NOT_FOUND, "unknown_ticket"),
                 }
             }
+            (Method::POST, ["v1", "tickets", id, "void"]) => {
+                if parts.uri.query().is_some() {
+                    return error(StatusCode::NOT_FOUND, "no_such_route");
+                }
+                if !self.intake_callers.contains(caller) {
+                    return error(StatusCode::FORBIDDEN, "caller_not_allowed");
+                }
+                match read_limited(body, 0).await {
+                    Ok(_) => {}
+                    Err(tatarus_net::BodyError::TooLarge { .. }) => {
+                        return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
+                    }
+                    Err(_) => return error(StatusCode::BAD_REQUEST, "body_unreadable"),
+                }
+                let Ok(ticket) = TicketId::parse(id) else {
+                    return error(StatusCode::NOT_FOUND, "unknown_ticket");
+                };
+                match self.desk.void_pending(&ticket) {
+                    Ok(status) => json(StatusCode::OK, &status),
+                    Err(refusal) => error(refusal.status(), refusal.code()),
+                }
+            }
             (Method::GET, ["v1", "tickets", id, "page"]) => {
                 if !self.ceremony_callers.contains(caller) {
                     return error(StatusCode::FORBIDDEN, "caller_not_allowed");

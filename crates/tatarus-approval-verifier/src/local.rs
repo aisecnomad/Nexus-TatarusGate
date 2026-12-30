@@ -176,6 +176,43 @@ impl IntakeError {
     }
 }
 
+/// Why an intake caller's request to void a pending ticket was refused.
+///
+/// Voiding is restricted strictly to tickets still in [`TicketState::Pending`]
+/// (or already [`TicketState::Void`], which succeeds idempotently). Completed,
+/// denied, expired, or handed-off tickets are never altered so audit state and
+/// Token Service custody remain immutable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum VoidTicketError {
+    /// No ticket with this identifier is held by the desk.
+    #[error("no ticket with this identifier is held")]
+    Unknown,
+    /// The ticket is no longer pending (approved, redeemed, denied, expired, or
+    /// already handed off to the Token Service).
+    #[error("the ticket is no longer pending and cannot be voided")]
+    NotPending,
+}
+
+impl VoidTicketError {
+    /// The HTTP status this refusal is reported with.
+    #[must_use]
+    pub const fn status(self) -> StatusCode {
+        match self {
+            Self::Unknown => StatusCode::NOT_FOUND,
+            Self::NotPending => StatusCode::CONFLICT,
+        }
+    }
+
+    /// The short machine code the caller is given.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown_ticket",
+            Self::NotPending => "ticket_not_pending",
+        }
+    }
+}
+
 /// One held ticket with what the page and the ceremony need around it.
 struct Held {
     ticket: Ticket,
@@ -371,6 +408,47 @@ impl LocalDesk {
             .tickets
             .get(ticket)
             .map(|held| Self::ticket_status(held, now))
+    }
+
+    /// Explicitly voids a ticket that is still [`TicketState::Pending`] before
+    /// its expiry, preventing approvers from signing an abandoned or superseded
+    /// request (for example after a concurrent Registry reload, policy update,
+    /// or revocation).
+    ///
+    /// Idempotent for a ticket already in [`TicketState::Void`]. Never alters
+    /// an approved, redeemed, denied, expired, or handed-off ticket.
+    ///
+    /// # Errors
+    /// Returns [`VoidTicketError::Unknown`] when no live ticket with this ID
+    /// exists and [`VoidTicketError::NotPending`] when the ticket is already in
+    /// another non-pending state.
+    pub fn void_pending(&self, ticket: &TicketId) -> Result<TicketStatus, VoidTicketError> {
+        let mut inner = self.lock();
+        let now = self.clock.now();
+        if let Some((expires, status)) = inner.handed_off.get(ticket) {
+            return if now < *expires && status.is_some() {
+                Err(VoidTicketError::NotPending)
+            } else {
+                Err(VoidTicketError::Unknown)
+            };
+        }
+        let Some(held) = inner.tickets.get_mut(ticket) else {
+            return Err(VoidTicketError::Unknown);
+        };
+        match held.ticket.state() {
+            TicketState::Void(_) => Ok(Self::ticket_status(held, now)),
+            TicketState::Pending if now < held.ticket.subject().expires_at => {
+                held.ticket
+                    .void_with_reason(VoidReason::ExplicitlyVoided)
+                    .map_err(|_| VoidTicketError::NotPending)?;
+                Ok(Self::ticket_status(held, now))
+            }
+            TicketState::Pending
+            | TicketState::Approved
+            | TicketState::Redeemed { .. }
+            | TicketState::Denied { .. }
+            | TicketState::Expired => Err(VoidTicketError::NotPending),
+        }
     }
 
     fn ticket_status(held: &Held, now: UnixMillis) -> TicketStatus {

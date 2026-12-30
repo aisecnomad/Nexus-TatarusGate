@@ -20,6 +20,12 @@ use super::{Deployment, ExchangeSource};
 use crate::approval_host::HostError;
 
 const CAPACITY: usize = 4096;
+/// Maximum concurrent live task grants held for a single workload identity,
+/// preventing one agent from exhausting [`CAPACITY`] for other agents.
+const MAX_GRANTS_PER_ACTOR: usize = 256;
+/// Maximum concurrent staged approved writes held for a single workload
+/// identity, preventing one agent from exhausting [`CAPACITY`] for others.
+const MAX_WRITES_PER_ACTOR: usize = 256;
 
 type WriteKey = (Txn, SpiffeId, Sha256Digest);
 
@@ -117,7 +123,8 @@ impl<X: ExchangeSource> Deployment<X> {
         if let Some(existing) = grants.get(&key) {
             return (existing.digest() == grant.digest()).then_some(false);
         }
-        if grants.len() >= CAPACITY {
+        let actor_grants = grants.keys().filter(|(_, actor)| actor == &key.1).count();
+        if grants.len() >= CAPACITY || actor_grants >= MAX_GRANTS_PER_ACTOR {
             return None;
         }
         grants.insert(key, grant);
@@ -177,10 +184,23 @@ impl<X: ExchangeSource> Deployment<X> {
             if existing.digest() != grant.digest() {
                 return Err(HostError::Unavailable);
             }
-        } else if grants.len() >= CAPACITY {
-            return Err(HostError::Unavailable);
+        } else {
+            let actor_grants = grants
+                .keys()
+                .filter(|(_, actor)| actor == &grant_key.1)
+                .count();
+            if grants.len() >= CAPACITY || actor_grants >= MAX_GRANTS_PER_ACTOR {
+                return Err(HostError::Unavailable);
+            }
         }
-        if writes.len() >= CAPACITY || writes.contains_key(&prepared.key) {
+        let actor_writes = writes
+            .keys()
+            .filter(|(_, actor, _)| actor == &prepared.key.1)
+            .count();
+        if writes.len() >= CAPACITY
+            || actor_writes >= MAX_WRITES_PER_ACTOR
+            || writes.contains_key(&prepared.key)
+        {
             return Err(HostError::Unavailable);
         }
         endpoint
@@ -313,7 +333,14 @@ impl<X: ExchangeSource> Deployment<X> {
             return Err(invalid());
         }
         writes.retain(|_, w| w.subject.expires_at > now && w.registry == *registry.digest());
-        if writes.len() >= CAPACITY || writes.contains_key(&prepared.key) {
+        let actor_writes = writes
+            .keys()
+            .filter(|(_, actor, _)| actor == &prepared.key.1)
+            .count();
+        if writes.len() >= CAPACITY
+            || actor_writes >= MAX_WRITES_PER_ACTOR
+            || writes.contains_key(&prepared.key)
+        {
             return Err(invalid());
         }
         writes.insert(prepared.key, prepared.write);
@@ -846,7 +873,14 @@ impl<X: ExchangeSource> Deployment<X> {
             return Err(invalid());
         }
         writes.retain(|_, w| w.subject.expires_at > now && w.registry == *registry.digest());
-        if writes.len() >= CAPACITY || writes.contains_key(&key) {
+        let actor_writes = writes
+            .keys()
+            .filter(|(_, actor, _)| actor == &key.1)
+            .count();
+        if writes.len() >= CAPACITY
+            || actor_writes >= MAX_WRITES_PER_ACTOR
+            || writes.contains_key(&key)
+        {
             return Err(invalid());
         }
         writes.insert(

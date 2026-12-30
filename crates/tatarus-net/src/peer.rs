@@ -2,6 +2,7 @@
 
 use rustls::pki_types::CertificateDer;
 use tatarus_core::{PodUid, Sha256Digest, SpiffeId, SpiffeIdError, UnixMillis};
+use tatarus_crypto::PublicKey;
 
 use crate::x509::{self, X509Error};
 
@@ -88,6 +89,7 @@ pub struct PeerIdentity {
     spiffe_id: SpiffeId,
     pod_uid: Option<PodUid>,
     certificate_thumbprint: Sha256Digest,
+    public_key: Option<PublicKey>,
     not_before: UnixMillis,
     not_after: UnixMillis,
 }
@@ -111,6 +113,18 @@ impl PeerIdentity {
     #[must_use]
     pub fn certificate_thumbprint(&self) -> &Sha256Digest {
         &self.certificate_thumbprint
+    }
+
+    /// The public key of the peer's leaf certificate, when it uses one of the
+    /// product's signature algorithms (P-256 / ES256 or Ed25519).
+    ///
+    /// Extracted directly from the validated leaf certificate's
+    /// `SubjectPublicKeyInfo`, so callers binding request proofs to the live
+    /// mutual-TLS peer never rely on an unverified key embedded in a request
+    /// header.
+    #[must_use]
+    pub fn public_key(&self) -> Option<&PublicKey> {
+        self.public_key.as_ref()
     }
 
     /// The start of the certificate's validity period.
@@ -185,6 +199,8 @@ impl PeerIdentity {
             return Err(PeerIdentityError::Malformed);
         }
 
+        let public_key = PublicKey::from_spki_der(parsed.subject_public_key_info().as_ref()).ok();
+
         let mut pod_uid = None;
         for name in &facts.dns_names {
             let name = std::str::from_utf8(name).map_err(|_| PeerIdentityError::Malformed)?;
@@ -209,6 +225,7 @@ impl PeerIdentity {
             spiffe_id,
             pod_uid,
             certificate_thumbprint: tatarus_crypto::sha256(leaf.as_ref()),
+            public_key,
             not_before,
             not_after,
         })
@@ -502,5 +519,19 @@ mod tests {
         assert_eq!(peer.not_after(), short_intermediate.not_after);
         assert!(!peer.is_expired_at(short_intermediate.not_after));
         assert!(peer.is_expired_at(short_intermediate.not_after.plus(Duration::from_millis(1))));
+    }
+
+    #[test]
+    fn leaf_public_key_matches_independent_spki_parser() {
+        let ca = ca();
+        let id = SpiffeId::parse(AGENT).unwrap();
+        let pod = PodUid::parse(POD).unwrap();
+        let issued = ca.issue_workload(&id, Some(&pod), HOUR, NOW).unwrap();
+        let peer =
+            PeerIdentity::from_validated_leaf(&CertificateDer::from(issued.certificate_der()))
+                .unwrap();
+        let (_, parsed) = X509Certificate::from_der(issued.certificate_der()).unwrap();
+        let expected = PublicKey::from_spki_der(parsed.public_key().raw).unwrap();
+        assert_eq!(peer.public_key(), Some(&expected));
     }
 }

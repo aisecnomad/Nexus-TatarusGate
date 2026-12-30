@@ -1,11 +1,23 @@
 # Status of the Rust kernel workspace
 
+## Current workspace snapshot (`main`, December 2026)
+
+| Metric | Current `main` | Source |
+|---|---|---|
+| Rust workspace (`crates/`) | **71 crates**, **11 binaries** (`53` shipped/linked, `1` `test-support`, `17` `experimental` library-only) | [crate-status.md](crate-status.md) |
+| Toolchain & MSRV | Rust `1.100.0` pinned (MSRV `1.97.0`), Go `1.26.12`, Python `3.12` | [`rust-toolchain.toml`](../../rust-toolchain.toml) |
+| Line-coverage ratchet | `87.54%` baseline (`±0.5 pp` tolerance) | [`coverage-baseline.json`](../../tools/ci/coverage-baseline.json) |
+| Traceability register | `514` of `3,889` requirements have test evidence (`6` full, `508` partial, `1,099` named tests; none qualified) | [evidence.md](../traceability/evidence.md) |
+| Release 1a qualification | `0` of `10` production claims; `0` of `10` test-environment cluster claims (`10/10` single-host local evaluation) | [release-contract.md](../release-contract.md) |
+
+## Historical baseline (`202b2b2`, 7 December 2026)
+
 The historical counts below come from the report at `c4137d6` for `main@202b2b2`
 (7 December 2026, Rust `1.100.0`, MSRV `1.97.0`). Later additions are listed
 separately. See [measurements](measurements.md) for shared-runner timings.
 
 | Lane | Count |
-|------|-------|
+|---|---|
 | Rust crates (`crates/`) | 38 crates, 2,549 tests passed, 7 ignored |
 | Go controller + JCS oracle | 114 `-race` test runs |
 | TypeScript conformance | 25 tests |

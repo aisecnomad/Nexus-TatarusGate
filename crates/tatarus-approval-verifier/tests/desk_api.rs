@@ -568,3 +568,386 @@ fn v1_intake_without_scopes_is_refused_not_dual_accepted() {
         .remove("scopes");
     assert!(serde_json::from_value::<TicketIntake>(document).is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn intake_caller_voids_only_pending_tickets_and_never_mutates_terminal_or_handed_off_tickets()
+{
+    struct AcceptHandoff;
+    impl tatarus_approval_verifier::ApprovalHandoff for AcceptHandoff {
+        fn accept(
+            &self,
+            _ticket: tatarus_approval::Ticket,
+        ) -> Result<(), tatarus_approval_verifier::HandoffRefused> {
+            Ok(())
+        }
+    }
+
+    let world = TestWorld::new();
+    let transport = Transport::new();
+    let served = serve_desk(&world, &transport).await;
+    let engine = Client::new(transport.source("engine"));
+    let verifier = Client::new(transport.source("approval-verifier"));
+    let remote = RemoteDesk::new(
+        verifier.clone(),
+        served.destination.clone(),
+        Duration::from_secs(5),
+    );
+    let timeout = Duration::from_secs(5);
+    let rp = RelyingParty::new(common::ORIGIN, RP_ID).unwrap();
+
+    let empty_post = |path: &str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+
+    // 1. Register a pending ticket and test auth, query rejection, non-empty
+    //    body rejection, unknown ID, voiding, idempotency, and ceremony refusal.
+    let intake = world.intake(
+        TICKET_ID,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    );
+    let created = engine
+        .send(
+            &served.destination,
+            post_json("/v1/tickets", &intake),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let void_path = format!("/v1/tickets/{TICKET_ID}/void");
+
+    // Ceremony caller cannot void tickets.
+    let forbidden = verifier
+        .send(&served.destination, empty_post(&void_path), timeout)
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    // Query string on void route is refused.
+    let query_refused = engine
+        .send(
+            &served.destination,
+            empty_post(&format!("{void_path}?force=1")),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(query_refused.status(), StatusCode::NOT_FOUND);
+
+    // Non-empty body is refused with 413 Payload Too Large.
+    let non_empty = engine
+        .send(
+            &served.destination,
+            post_json(&void_path, &serde_json::json!({"reason": "stale"})),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(non_empty.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Unknown ticket returns 404.
+    let unknown = engine
+        .send(
+            &served.destination,
+            empty_post("/v1/tickets/apr-43434343-4343-4343-8343-434343434343/void"),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+    // Intake caller voids the pending ticket cleanly and idempotently.
+    let voided = engine
+        .send(&served.destination, empty_post(&void_path), timeout)
+        .await
+        .unwrap();
+    assert_eq!(voided.status(), StatusCode::OK);
+    let void_status: tatarus_approval_verifier::TicketStatus =
+        serde_json::from_slice(&voided.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        void_status.state,
+        tatarus_approval_verifier::StateWire::Void
+    );
+
+    let voided_again = engine
+        .send(&served.destination, empty_post(&void_path), timeout)
+        .await
+        .unwrap();
+    assert_eq!(voided_again.status(), StatusCode::OK);
+    let void_status_again: tatarus_approval_verifier::TicketStatus =
+        serde_json::from_slice(&voided_again.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(
+        void_status_again.state,
+        tatarus_approval_verifier::StateWire::Void
+    );
+
+    // A voided ticket reports Void on the page and refuses new signing challenges.
+    let ticket_id = TicketId::parse(TICKET_ID).unwrap();
+    assert_eq!(
+        remote.page(&ticket_id).await.unwrap().state,
+        tatarus_approval_verifier::StateWire::Void
+    );
+    let closed = remote
+        .challenge(&ticket_id, &RuleId::parse(RULE).unwrap(), Decision::Approve)
+        .await
+        .unwrap_err();
+    assert!(matches!(closed, DeskError::Remote { status: 409, .. }));
+    assert_eq!(closed.code(), "ticket_closed");
+
+    // 2. Approved ticket cannot be voided (409 ticket_not_pending) and stays Approved.
+    let approved_raw = "apr-22222222-2222-4222-8222-222222222222";
+    let approved_intake = world.intake(
+        approved_raw,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    );
+    let resp = engine
+        .send(
+            &served.destination,
+            post_json("/v1/tickets", &approved_intake),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let receipt: tatarus_approval_verifier::IntakeReceipt =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let approved_id = TicketId::parse(approved_raw).unwrap();
+    let challenge = remote
+        .challenge(
+            &approved_id,
+            &RuleId::parse(RULE).unwrap(),
+            Decision::Approve,
+        )
+        .await
+        .unwrap();
+    transport.clock.advance(Duration::from_secs(5));
+    let built = sign_challenge(
+        &rp,
+        world.key_of("person:alice"),
+        &challenge.challenge_id,
+        &receipt.h,
+        1,
+    );
+    let outcome = remote
+        .submit(
+            &approved_id,
+            AssertionSubmission {
+                rule: RULE.to_owned(),
+                decision: Decision::Approve,
+                challenge_id: challenge.challenge_id,
+                credential_id: world.credential_of("person:alice"),
+                authenticator_data: tatarus_crypto::b64url_encode(&built.auth_data),
+                client_data_json: tatarus_crypto::b64url_encode(&built.client_data_json),
+                signature: tatarus_crypto::b64url_encode(&built.signature_der),
+                entry_code: Some(receipt.notice.code),
+                spc_used: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.outcome, OutcomeKind::Approved);
+
+    let conflict_approved = engine
+        .send(
+            &served.destination,
+            empty_post(&format!("/v1/tickets/{approved_raw}/void")),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_approved.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        served.desk.status(&approved_id).unwrap().state,
+        tatarus_approval_verifier::StateWire::Approved
+    );
+
+    // 3. Denied ticket cannot be voided (409 ticket_not_pending) and stays Denied.
+    let denied_raw = "apr-33333333-3333-4333-8333-333333333333";
+    let denied_intake = world.intake(
+        denied_raw,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    );
+    let resp = engine
+        .send(
+            &served.destination,
+            post_json("/v1/tickets", &denied_intake),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let receipt: tatarus_approval_verifier::IntakeReceipt =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let denied_id = TicketId::parse(denied_raw).unwrap();
+    let challenge = remote
+        .challenge(&denied_id, &RuleId::parse(RULE).unwrap(), Decision::Deny)
+        .await
+        .unwrap();
+    transport.clock.advance(Duration::from_secs(5));
+    let built = common::sign_decision(
+        tatarus_approval::SignedDecision::Deny,
+        &rp,
+        world.key_of("person:alice"),
+        &challenge.challenge_id,
+        &receipt.h,
+        2,
+    );
+    let outcome = remote
+        .submit(
+            &denied_id,
+            AssertionSubmission {
+                rule: RULE.to_owned(),
+                decision: Decision::Deny,
+                challenge_id: challenge.challenge_id,
+                credential_id: world.credential_of("person:alice"),
+                authenticator_data: tatarus_crypto::b64url_encode(&built.auth_data),
+                client_data_json: tatarus_crypto::b64url_encode(&built.client_data_json),
+                signature: tatarus_crypto::b64url_encode(&built.signature_der),
+                entry_code: None,
+                spc_used: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.outcome, OutcomeKind::Denied);
+
+    let conflict_denied = engine
+        .send(
+            &served.destination,
+            empty_post(&format!("/v1/tickets/{denied_raw}/void")),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_denied.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        served.desk.status(&denied_id).unwrap().state,
+        tatarus_approval_verifier::StateWire::Denied
+    );
+
+    // 4. Handed-off ticket refuses voiding with NotPending.
+    let handoff_desk = Arc::new(LocalDesk::new(
+        world.registry_with(|_| {}),
+        rp.clone(),
+        Secret::new(&[9; 32]),
+        transport.clock.clone(),
+        DeskLimits::default(),
+    ));
+    let handoff_api = DeskApi::new(
+        handoff_desk.clone(),
+        Arc::new(RecordingNotifier::default()),
+        BTreeSet::from([transport.spiffe("engine")]),
+        BTreeSet::from([transport.spiffe("approval-verifier")]),
+    );
+    assert!(handoff_api.attach_handoff(Arc::new(AcceptHandoff)));
+    let handed_raw = "apr-44444444-4444-4444-8444-444444444444";
+    let handed_intake = world.intake(
+        handed_raw,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    );
+    let (handed_receipt, _) = handoff_desk.intake(handed_intake).unwrap();
+    let handed_id = TicketId::parse(handed_raw).unwrap();
+    let challenge = handoff_desk
+        .challenge(&handed_id, &RuleId::parse(RULE).unwrap(), Decision::Approve)
+        .await
+        .unwrap();
+    transport.clock.advance(Duration::from_secs(5));
+    let built = sign_challenge(
+        &rp,
+        world.key_of("person:alice"),
+        &challenge.challenge_id,
+        &handed_receipt.h,
+        3,
+    );
+    let outcome = handoff_desk
+        .submit(
+            &handed_id,
+            AssertionSubmission {
+                rule: RULE.to_owned(),
+                decision: Decision::Approve,
+                challenge_id: challenge.challenge_id,
+                credential_id: world.credential_of("person:alice"),
+                authenticator_data: tatarus_crypto::b64url_encode(&built.auth_data),
+                client_data_json: tatarus_crypto::b64url_encode(&built.client_data_json),
+                signature: tatarus_crypto::b64url_encode(&built.signature_der),
+                entry_code: Some(handed_receipt.notice.code),
+                spc_used: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.outcome, OutcomeKind::Approved);
+    assert_eq!(
+        handoff_desk.void_pending(&handed_id),
+        Err(tatarus_approval_verifier::VoidTicketError::NotPending)
+    );
+
+    // 5. Expired pending ticket refuses voiding with 409 ticket_not_pending.
+    let expired_raw = "apr-55555555-5555-4555-8555-555555555555";
+    let expired_intake = world.intake(
+        expired_raw,
+        vec![group_hold_wire(
+            RULE,
+            "finance-approvers",
+            "finance-oncall",
+            1,
+        )],
+        true,
+    );
+    let resp = engine
+        .send(
+            &served.destination,
+            post_json("/v1/tickets", &expired_intake),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let expired_id = TicketId::parse(expired_raw).unwrap();
+    transport.clock.advance(Duration::from_secs(20 * 60));
+    let conflict_expired = engine
+        .send(
+            &served.destination,
+            empty_post(&format!("/v1/tickets/{expired_raw}/void")),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_expired.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        served.desk.status(&expired_id).unwrap().state,
+        tatarus_approval_verifier::StateWire::Expired
+    );
+
+    served.stop.send(()).ok();
+    served.task.await.unwrap();
+}
