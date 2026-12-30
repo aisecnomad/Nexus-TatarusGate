@@ -2387,6 +2387,18 @@ class CompositeChartTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 render(bad, success=False)
 
+    def test_processor_hardware_key_replaces_the_file_option(self) -> None:
+        expected = copy.deepcopy(self.documents)
+        server = next(doc for doc in by_kind(expected, "StatefulSet") if doc["metadata"]["name"] == "r1a-processor")
+        args = server["spec"]["template"]["spec"]["containers"][0]["args"]
+        key = args.index("--node-key")
+        self.assertEqual(args[key + 1], "/run/tatarus/identity/node.key")
+        args[key:key + 2] = ["--node-pkcs11", "/run/tatarus/config/wal.json"]
+        self.assertEqual(render({"processorWalPkcs11Config": "wal.json"}), expected)
+        for invalid in ("../config.json", "/file", "a/b", ".private", "a" * 254):
+            render({"processorWalPkcs11Config": invalid}, success=False)
+            refusal({"processorWalPkcs11Config": invalid}, "--skip-schema-validation")
+
     def test_revocation_timing_only_changes_the_evaluation_authority_command(self) -> None:
         expected = copy.deepcopy(self.documents)
         authority = next(doc for doc in by_kind(expected, "StatefulSet")

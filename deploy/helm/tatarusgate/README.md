@@ -35,7 +35,7 @@ The default Secret and ConfigMap names use the `NAME` prefix. Override role-spec
 | --- | --- |
 | Secret `NAME-gateway-identity` | `tls.crt`, `tls.key` and `ca.crt` for the Envoy listener and its connection to the processor. Envoy does not use this key toward the connector. |
 | Secret `NAME-envoy-client-identity` | `tls.crt` and `tls.key` for the certificate Envoy presents to the connector. The processor mounts the same pair only for token exchange. This SPIFFE ID is `identities.envoyClient`, and the signed entry catalog lists it as the forwarding gateway. Override with `envoyClientSecret`. |
-| Secret `NAME-processor-identity` | Processor server `tls.crt` and `tls.key`, `ca.crt`, and the raw 32-byte audit seed `node.key`. The server certificate's SPIFFE ID is `identities.processor`. Only the processor mounts this private key. |
+| Secret `NAME-processor-identity` | Processor server `tls.crt` and `tls.key`, `ca.crt`, and either the raw 32-byte evaluation audit seed `node.key` or the hardware token PIN file. The server certificate's SPIFFE ID is `identities.processor`. Only the processor mounts this private key. |
 | ConfigMap `NAME-processor-config` | `trust-roots.json`, `registry.json`, `working-certificates.json`, `policy-bundle.json`, `node-chain.json`, plus the two raw Ed25519 public keys `entry.pub` and `freshness.pub`. Use ConfigMap `binaryData` for non-UTF-8 keys. The processor does not start without `working-certificates.json`, even when it then [fetches the current ones](#refresh-working-certificates). |
 | Secret `NAME-connector-identity` | Connector `tls.crt`, `tls.key` and `ca.crt`. |
 | ConfigMap `NAME-connector-config` | `trust-roots.json`, signed `catalog.json`, operator-pinned `versions.json`, and `working-certificates.json`. The connector reads the last one only with `refreshWorkingCertificates: false`. |
@@ -145,6 +145,16 @@ By default `evaluationAdapters` is `false` and `securityAdaptersConfig` is empty
 
 For an isolated revocation exercise, set `revocationDrillTiming: true` alongside `evaluationAdapters: true`. The revocation authority then logs the journal head and a local monotonic timestamp for each new durable kill. Timing is off by default. A commit timestamp alone cannot establish when a gateway stopped processing the transaction.
 
+## Hardware audit keys
+
+Set `processorWalPkcs11Config` to a file name in the processor ConfigMap to
+select `--node-pkcs11`. The default empty value selects `--node-key`.
+Configure the Token Service independently with `receipt_wal.node_pkcs11`.
+Use separate provisioned node keys, the corresponding node certificates
+and an owner-private PIN file in each identity Secret. The engineering image
+does not supply an HSM driver. The operator must supply a reviewed image and
+device access. See [Hardware audit signing](../../../docs/how-to/run-the-token-service.md#hardware-audit-signing).
+
 ## Optional parts that need services of your own
 
 The approval verifier, hosted Desk, task-grant counter and scheduled reconciliation are off by default. A successful chart render or TCP probe does not establish approval or a successful write. The processor still needs a trusted intake client, and approval-bound minting requires hardware custody for the receipt WAL.
@@ -181,6 +191,11 @@ Set `tokend.approvalDesk.enabled` to true and configure the [Token Service](../.
 For `postgres`, first apply [`replay.sql`](../../../crates/tatarus-exchange-proof/sql/replay.sql) and then [`grant_counter.sql`](../../../crates/tatarus-exchange-proof/sql/grant_counter.sql) as the migration owner ([token proof replay](../../../docs/how-to/token-proof-replay.md)). Give the processor its own role with nothing but schema usage and execute on `debit_grant`. For WebAuthn, give the [authenticator counter](../../../docs/how-to/service-approval-ceremony.md) its own writer role distinct from both the replay and grant writers. A failed or uncertain transaction refuses the operation. The next request may reconnect, without replaying the transaction.
 
 ### Scheduled reconciliation
+
+For hardware checkpoint signing, stage only the dedicated PIN file in
+`reconciler.checkpointKeySecret`. Configure `checkpoint_pkcs11.pin_file` under
+`/run/tatarus/checkpoint-key/` and install the reviewed module and device
+access separately. See [auditor configuration](../../../docs/how-to/reconcile-replicas.md#run-the-packaged-auditor).
 
 `reconciler.enabled: true` runs `tatarusctl reconcile-wal --auto-chain` as a CronJob. Before you enable it, mount separate witness, checkpoint and output claims. Create a `private` subdirectory on each, owned by UID 10017 with mode `0700`. For a supervised first run, mount those subpaths at `/var/lib/tatarus/witness`, `/var/lib/tatarus/checkpoints` and `/var/lib/tatarus/output`. Set `witness_dir` to `/var/lib/tatarus/witness` in the reviewed configuration and supply the separate read-only receipt stream, signing key and identity. Run once as UID 10017.
 

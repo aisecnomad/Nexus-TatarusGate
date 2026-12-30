@@ -224,6 +224,19 @@ class Check(unittest.TestCase):
                      lambda d: d.update(binary_source_commit=[])):
             self.assertEqual(changed(edit), "the image inventory is not the distribution.json of a build")
 
+    def test_processor_signer_source_is_pinned_and_exclusive(self):
+        images = encoded(distribution())
+        for name, expected, other in (
+            ("", ["--node-key", "/run/tatarus/identity/node.key"], "--node-pkcs11"),
+            ("wal.json", ["--node-pkcs11", "/run/tatarus/config/wal.json"], "--node-key"),
+        ):
+            deployment = manifest.check(describe(processorWalPkcs11Config=name), images)
+            self.assertIn(expected, deployment.options["processor"])
+            self.assertTrue(manifest.cluster_record.given(expected, expected))
+            self.assertFalse(manifest.cluster_record.given([*expected, other + "=other"], expected))
+        for name in ("../wal", ".hidden", "dir/wal", "a" * 254, True):
+            self.assertIn("invalid processor WAL", self.refused(describe(processorWalPkcs11Config=name)))
+
     def test_the_values_pin_the_signed_inputs_and_choose_one_adapter_mode(self):
         pins = "the values pin no trust roots or no WAL access document"
         for change in ({"trustRootsSha256": "0" * 63}, {"walAccess": {"version": 0, "sha256": ACCESS}},

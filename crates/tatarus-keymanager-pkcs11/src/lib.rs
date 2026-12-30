@@ -17,6 +17,11 @@
 //! [`KeyCustody::Evaluation`], so high-impact calls stay refused. A missing
 //! module, PIN, token or key fails closed; there is no fallback to a file key.
 //!
+//! [`Pkcs11WalSigner`] uses a separate, already enrolled Ed25519 pair. It
+//! requires a hardware slot and hardware EdDSA signing, even in test runs.
+//! [`Pkcs11CheckpointKey`] opens only the ledger checkpoint pair and
+//! requires a hardware slot with hardware ECDSA signing.
+//!
 //! [`KeyManager`]: tatarus_crypto::KeyManager
 //! [`AccessPolicy`]: tatarus_crypto::AccessPolicy
 //! [`KeyCustody::Hardware`]: tatarus_core::KeyCustody::Hardware
@@ -27,6 +32,12 @@
 mod manager;
 mod pin;
 mod point;
+mod wal;
 
-pub use manager::{Pkcs11Config, Pkcs11Error, Pkcs11KeyManager};
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_token;
+
+pub use manager::{Pkcs11CheckpointKey, Pkcs11Config, Pkcs11Error, Pkcs11KeyManager};
 pub use pin::{PinError, read_pin_file};
+pub use wal::{Pkcs11WalConfig, Pkcs11WalSigner};

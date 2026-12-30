@@ -238,6 +238,8 @@ def given(args: list[str], option: list[str]) -> bool:
     names = {option[0]}
     if option[0] in ("--security-adapters", "--evaluation-adapters"):
         names = {"--security-adapters", "--evaluation-adapters"}
+    if option[0] in ("--node-key", "--node-pkcs11"):
+        names = {"--node-key", "--node-pkcs11"}
     positions = [i for i, arg in enumerate(args) if arg.partition("=")[0] in names]
     return len(positions) == 1 and args[positions[0]:positions[0] + len(option)] == option
 

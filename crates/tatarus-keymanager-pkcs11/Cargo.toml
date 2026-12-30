@@ -13,6 +13,7 @@ categories.workspace = true
 [dependencies]
 cryptoki.workspace = true
 rustix.workspace = true
+serde.workspace = true
 tatarus-core.workspace = true
 tatarus-crypto.workspace = true
 thiserror.workspace = true

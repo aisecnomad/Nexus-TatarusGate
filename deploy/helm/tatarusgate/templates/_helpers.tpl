@@ -193,6 +193,15 @@ capabilities: {drop: ["ALL"]}
 {{- $i := "/run/tatarus/identity" -}}
 {{- $c := "/run/tatarus/config" -}}
 {{- if eq .component "processor" -}}
+{{- $key := "--node-key" -}}
+{{- $source := printf "%s/node.key" $i -}}
+{{- if ne $v.processorWalPkcs11Config "" -}}
+{{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$" $v.processorWalPkcs11Config) -}}
+{{- fail "processorWalPkcs11Config must be a regular file name without path separators" -}}
+{{- end -}}
+{{- $key = "--node-pkcs11" -}}
+{{- $source = printf "%s/%s" $c $v.processorWalPkcs11Config -}}
+{{- end -}}
 {{- $args := list "serve"
     "--listen" "0.0.0.0:9443"
     "--certificate-chain" (printf "%s/tls.crt" $i)
@@ -216,7 +225,7 @@ capabilities: {drop: ["ALL"]}
     "--revocation-cluster" $v.revocationCluster
     "--revocation-entry-key" (printf "%s/entry.pub" $c)
     "--revocation-freshness-key" (printf "%s/freshness.pub" $c)
-    "--node-key" (printf "%s/node.key" $i)
+    $key $source
     "--node-chain" (printf "%s/node-chain.json" $c)
     "--message-timeout-ms" "5000"
     "--wal-deadline-ms" "500"

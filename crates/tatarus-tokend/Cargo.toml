@@ -47,6 +47,7 @@ tatarus-trust.workspace = true
 tatarus-wal = { path = "../tatarus-wal", version = "0.1.0" }
 
 [dev-dependencies]
+tatarus-connector = { path = "../tatarus-connector", version = "0.1.0" }
 tatarus-devpki.workspace = true
 tatarus-dispatch-record = { path = "../tatarus-dispatch-record", version = "0.1.0" }
 tatarus-envoy = { path = "../tatarus-envoy", version = "0.1.0" }

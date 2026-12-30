@@ -2956,6 +2956,7 @@ version = "0.1.0"
 dependencies = [
  "cryptoki",
  "rustix",
+ "serde",
  "tatarus-core",
  "tatarus-crypto",
  "tempfile",
@@ -3437,6 +3438,7 @@ dependencies = [
  "tatarus-approval",
  "tatarus-approval-verifier",
  "tatarus-canon",
+ "tatarus-connector",
  "tatarus-core",
  "tatarus-crypto",
  "tatarus-devpki",
@@ -3613,6 +3615,7 @@ dependencies = [
  "tatarus-core",
  "tatarus-crypto",
  "tatarus-devpki",
+ "tatarus-keymanager-pkcs11",
  "tatarus-net",
  "tatarus-pap",
  "tatarus-policy",

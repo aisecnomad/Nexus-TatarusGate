@@ -180,6 +180,12 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
         "connector": [trusted],
         "tokend": [["--expected-token-port", "8443"]],
     }
+    if "processorWalPkcs11Config" in values:
+        signer = values["processorWalPkcs11Config"]
+        require(isinstance(signer, str) and (not signer or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}", signer)),
+                "invalid processor WAL signing configuration name")
+        options["processor"].append(["--node-pkcs11", "/run/tatarus/config/" + signer] if signer
+                                    else ["--node-key", "/run/tatarus/identity/node.key"])
     if enabled:
         options["tokend"].append(["--expected-desk-port", str(port)])
     return Deployment(

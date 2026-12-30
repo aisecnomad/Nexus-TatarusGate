@@ -955,7 +955,11 @@ async fn an_unrecorded_write_is_recovered_without_a_second_effect() {
     drop(pilot.connector);
     pilot.tokens.stop().await;
     let files = pilot.store.stop().await;
-    pilot.recovery.unwrap().recover(world, before).await;
+    pilot
+        .recovery
+        .unwrap()
+        .recover(world, before, &commits)
+        .await;
     assert_eq!(files.reopen().await.journal(), commits);
 }
 
@@ -1233,7 +1237,13 @@ async fn run_write_pilot(scenario: WriteCase) {
     serving.await.unwrap();
     pilot.tokens.stop().await;
     if let Some(trial) = pilot.recovery {
-        trial.recover(world, *outage_start.get().unwrap()).await;
+        trial
+            .recover(
+                world,
+                *outage_start.get().unwrap(),
+                &pilot.store.data.journal(),
+            )
+            .await;
     }
     let sorted = world.replicas.sorted(&world.pki.roots);
     assert_eq!(sorted.intents.len(), 1);
@@ -1263,7 +1273,11 @@ async fn run_write_pilot(scenario: WriteCase) {
     let restored = files.reopen().await;
     assert_eq!(restored.journal(), vec![commit.clone()]);
     assert_eq!(restored.read(&commit.record).await.unwrap(), before);
-    restored.retract(&commit.record, commit.note.id).unwrap();
+    assert_eq!(
+        restored.retract(&commit.record, commit.note.id).unwrap(),
+        commit.note
+    );
+    assert!(restored.retract(&commit.record, commit.note.id).is_err());
     drop(restored);
 
     // A second restart must preserve both the retraction and the original
@@ -1278,6 +1292,7 @@ async fn run_write_pilot(scenario: WriteCase) {
             .is_empty()
     );
     assert!(restored.commit(&intent.operation_id).unwrap().retracted);
+    assert!(restored.retract(&commit.record, commit.note.id).is_err());
     let mut expected = commit;
     expected.retracted = true;
     assert_eq!(restored.journal(), vec![expected]);
