@@ -1,5 +1,6 @@
 """A zero-finding scan must still prove coverage, freshness, zero suppressions, and image identity."""
 
+import copy
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -555,6 +556,120 @@ class ImageScanTests(unittest.TestCase):
         self.write("tatarusctl.json", bad_target)
         with self.assertRaises(ValueError):
             self.check()
+
+    def test_opa_scan_verifies_pin_gobinary_and_forbids_high_findings(self):
+        opa_index = "docker.io/openpolicyagent/opa@sha256:" + "8" * 64
+        opa_amd64 = "sha256:" + "9" * 64
+        opa_cfg = "sha256:" + "7" * 64
+        values_with_opa = self.root / "values-opa.yaml"
+        values_with_opa.write_text(
+            f"images:\n  services: ghcr.io/example/services@sha256:{'1' * 64}\n  envoy: {ENVOY_PIN}\n  opa: {opa_index}\n",
+            encoding="utf-8",
+        )
+        opa_report = {
+            "SchemaVersion": 2,
+            "Trivy": {"Version": scan.TRIVY_VERSION},
+            "CreatedAt": "2026-12-18T11:00:00Z",
+            "ArtifactType": "container_image",
+            "ArtifactName": f"docker.io/openpolicyagent/opa@{opa_amd64}",
+            "Metadata": {
+                "ImageID": opa_cfg,
+                "RepoDigests": [f"openpolicyagent/opa@{opa_amd64}"],
+            },
+            "Results": [
+                {"Target": "opa (wolfi)", "Class": "os-pkgs", "Type": "wolfi", "Vulnerabilities": []},
+                {
+                    "Target": "opa",
+                    "Class": "lang-pkgs",
+                    "Type": "gobinary",
+                    "Vulnerabilities": [
+                        {"VulnerabilityID": "CVE-2026-0001", "PkgName": "stdlib", "Severity": "LOW"}
+                    ],
+                },
+            ],
+        }
+        self.write("opa.json", opa_report)
+        opa_path = self.root / "opa.json"
+        ok = scan.check(
+            self.root,
+            self.root,
+            self.root / "database.json",
+            self.now,
+            opa_scan=opa_path,
+            opa_values=values_with_opa,
+            opa_manifest_digest=opa_amd64,
+            opa_config_digest=opa_cfg,
+        )
+        self.assertIs(ok["passes"], True)
+        self.assertEqual(ok["images"]["opa"]["pinned_image"], opa_index)
+        self.assertEqual(ok["images"]["opa"]["findings"]["LOW"], 1)
+        self.assertIs(ok["images"]["opa"]["no_high_or_critical"], True)
+
+        # Wrong config digest is refused.
+        with self.assertRaises(ValueError):
+            scan.check(
+                self.root,
+                self.root,
+                self.root / "database.json",
+                self.now,
+                opa_scan=opa_path,
+                opa_values=values_with_opa,
+                opa_manifest_digest=opa_amd64,
+                opa_config_digest="sha256:" + "0" * 64,
+            )
+
+        # Missing gobinary inventory is refused.
+        missing_go = copy.deepcopy(opa_report)
+        missing_go["Results"] = [missing_go["Results"][0]]
+        self.write("opa-nogo.json", missing_go)
+        with self.assertRaises(ValueError):
+            scan.check(
+                self.root,
+                self.root,
+                self.root / "database.json",
+                self.now,
+                opa_scan=self.root / "opa-nogo.json",
+                opa_values=values_with_opa,
+                opa_manifest_digest=opa_amd64,
+                opa_config_digest=opa_cfg,
+            )
+
+        # HIGH finding in OPA fails closed (zero exceptions permitted).
+        high_opa = copy.deepcopy(opa_report)
+        high_opa["Results"][1]["Vulnerabilities"].append(
+            {"VulnerabilityID": "CVE-2026-9999", "PkgName": "stdlib", "Severity": "HIGH"}
+        )
+        self.write("opa-high.json", high_opa)
+        failed = scan.check(
+            self.root,
+            self.root,
+            self.root / "database.json",
+            self.now,
+            opa_scan=self.root / "opa-high.json",
+            opa_values=values_with_opa,
+            opa_manifest_digest=opa_amd64,
+            opa_config_digest=opa_cfg,
+            exceptions_path=self.root / "exceptions.json",
+        )
+        self.assertIs(failed["passes"], False)
+        self.assertIs(failed["images"]["opa"]["no_high_or_critical"], False)
+
+        # Mismatched scan subject must be refused even when ImageID matches opa_config_digest.
+        wrong_subject = copy.deepcopy(opa_report)
+        wrong_subject["ArtifactName"] = "docker.io/evil/opa@sha256:" + "1" * 64
+        wrong_subject["Metadata"]["RepoDigests"] = ["evil/opa@sha256:" + "1" * 64]
+        self.write("opa-wrong-subject.json", wrong_subject)
+        with self.assertRaisesRegex(ValueError, "does not match pinned"):
+            scan.check(
+                self.root,
+                self.root,
+                self.root / "database.json",
+                self.now,
+                opa_scan=self.root / "opa-wrong-subject.json",
+                opa_values=values_with_opa,
+                opa_manifest_digest=opa_amd64,
+                opa_config_digest=opa_cfg,
+            )
 
 
 if __name__ == "__main__":

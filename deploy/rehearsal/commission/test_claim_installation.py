@@ -27,6 +27,7 @@ class InstalledChart(unittest.TestCase):
                                      drill_timing=True)
         fixtures.write(self.root / "values.json", settings)
         self.values = {**fixtures.values(), **settings, "processorWalPkcs11Config": ""}
+        self.values["images"] = {**fixtures.values()["images"], **settings["images"]}
         self.values["storage"]["className"] = ""
         (self.fixture / "trust-root-sha256.txt").write_text(fixtures.ROOTS)
         (self.fixture / "wal-access-sha256.txt").write_text(fixtures.ACCESS)

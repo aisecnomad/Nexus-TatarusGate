@@ -139,6 +139,14 @@ jobs:
           envoy_amd64_ref="${envoy_repo}@${envoy_amd64_digest}"
           docker pull --platform linux/amd64 "$envoy_amd64_ref"
           envoy_config_digest=$(docker image inspect --format '{{.Id}}' "$envoy_amd64_ref")
+          opa_ref=$("$RUNNER_TEMP/distribution-python/bin/python" -I -B -c \
+            'import yaml, pathlib; print(yaml.safe_load(pathlib.Path("deploy/helm/tatarusgate/values.yaml").read_text())["images"]["opa"])')
+          opa_repo=${opa_ref%@*}
+          opa_amd64_digest=$(docker buildx imagetools inspect --raw "$opa_ref" \
+            | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] | if length == 1 then .[0] else error("expected unique linux/amd64 OPA manifest") end')
+          opa_amd64_ref="${opa_repo}@${opa_amd64_digest}"
+          docker pull --platform linux/amd64 "$opa_amd64_ref"
+          opa_config_digest=$(docker image inspect --format '{{.Id}}' "$opa_amd64_ref")
           (
             cd "$scan_cwd"
             "$RUNNER_TEMP/trivy/trivy" image --download-db-only \
@@ -155,6 +163,10 @@ jobs:
               --config "" --ignorefile "" --show-suppressed \
               --image-src docker --scanners vuln --format json --timeout 5m \
               --output "$RUNNER_TEMP/image-scans/envoy.json" "$envoy_amd64_ref"
+            "$RUNNER_TEMP/trivy/trivy" image --skip-db-update --cache-dir "$RUNNER_TEMP/trivy-cache" \
+              --config "" --ignorefile "" --show-suppressed \
+              --image-src docker --scanners vuln --format json --timeout 5m \
+              --output "$RUNNER_TEMP/image-scans/opa.json" "$opa_amd64_ref"
           )
           "$RUNNER_TEMP/distribution-python/bin/python" -I -B tools/ci/check_image_scan.py \
             --distribution "$RUNNER_TEMP/distribution" \
@@ -164,6 +176,10 @@ jobs:
             --envoy-values deploy/helm/tatarusgate/values.yaml \
             --envoy-manifest-digest "$envoy_amd64_digest" \
             --envoy-config-digest "$envoy_config_digest" \
+            --opa-scan "$RUNNER_TEMP/image-scans/opa.json" \
+            --opa-values deploy/helm/tatarusgate/values.yaml \
+            --opa-manifest-digest "$opa_amd64_digest" \
+            --opa-config-digest "$opa_config_digest" \
             --exceptions tools/ci/image-scan-exceptions.json \
             --output "$RUNNER_TEMP/image-scans/summary.json"
       - name: Validate and package the composite Helm chart
@@ -296,6 +312,17 @@ jobs:
             "$RUNNER_TEMP/engineering-distribution/distribution.json" > /dev/null
           docker pull --platform linux/amd64 "$envoy_amd64_ref"
           envoy_config_digest=$(docker image inspect --format '{{.Id}}' "$envoy_amd64_ref")
+          opa_ref=$("$RUNNER_TEMP/chart-validation/bin/python" -I -B -c \
+            'import yaml, pathlib; print(yaml.safe_load(pathlib.Path("deploy/helm/tatarusgate/values.yaml").read_text())["images"]["opa"])')
+          opa_repo=${opa_ref%@*}
+          opa_amd64_digest=$(docker buildx imagetools inspect --raw "$opa_ref" \
+            | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] | if length == 1 then .[0] else error("expected unique linux/amd64 OPA manifest") end')
+          opa_amd64_ref="${opa_repo}@${opa_amd64_digest}"
+          jq -e --arg index "$opa_ref" --arg child "$opa_amd64_ref" \
+            '.opa_index == $index and .opa_image == $child and .security_adapter_containers.opa == $child' \
+            "$RUNNER_TEMP/engineering-distribution/distribution.json" > /dev/null
+          docker pull --platform linux/amd64 "$opa_amd64_ref"
+          opa_config_digest=$(docker image inspect --format '{{.Id}}' "$opa_amd64_ref")
           (
             cd "$scan_cwd"
             "$RUNNER_TEMP/trivy/trivy" image --download-db-only \
@@ -310,6 +337,10 @@ jobs:
               --config "" --ignorefile "" --show-suppressed \
               --image-src docker --scanners vuln --format json --timeout 5m \
               --output "$RUNNER_TEMP/commissioned-scans/envoy.json" "$envoy_amd64_ref"
+            "$RUNNER_TEMP/trivy/trivy" image --skip-db-update --cache-dir "$RUNNER_TEMP/trivy-cache" \
+              --config "" --ignorefile "" --show-suppressed \
+              --image-src docker --scanners vuln --format json --timeout 5m \
+              --output "$RUNNER_TEMP/commissioned-scans/opa.json" "$opa_amd64_ref"
           )
           "$RUNNER_TEMP/chart-validation/bin/python" -I -B tools/ci/check_image_scan.py \
             --distribution "$RUNNER_TEMP/engineering-distribution" \
@@ -319,6 +350,10 @@ jobs:
             --envoy-values deploy/helm/tatarusgate/values.yaml \
             --envoy-manifest-digest "$envoy_amd64_digest" \
             --envoy-config-digest "$envoy_config_digest" \
+            --opa-scan "$RUNNER_TEMP/commissioned-scans/opa.json" \
+            --opa-values deploy/helm/tatarusgate/values.yaml \
+            --opa-manifest-digest "$opa_amd64_digest" \
+            --opa-config-digest "$opa_config_digest" \
             --exceptions tools/ci/image-scan-exceptions.json \
             --output "$RUNNER_TEMP/commissioned-scans/summary.json"
       - name: Preserve executable modes in the downloadable artifact

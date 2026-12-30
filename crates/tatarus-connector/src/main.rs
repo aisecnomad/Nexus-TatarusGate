@@ -38,9 +38,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
-use tatarus_connector::uds::{BackendCredential, UdsBackend, serve_backend};
+use tatarus_connector::uds::{
+    BackendCredential, BackendServerOptions, UdsBackend, serve_backend_with_options,
+};
 use tatarus_connector::{
-    Authorizer, Connector, DecisionVersions, MemoryBackend, Record, TokenTrust,
+    Authorizer, Connector, DEFAULT_MAX_ARRIVAL_BYTES, DecisionVersions, MAX_ARRIVAL_BYTES_CEILING,
+    MemoryBackend, Record, TokenTrust, verify_arrival_log,
 };
 use tatarus_core::{
     Clock, KeyCustody, ResourceUri, Sha256Digest, SpiffeId, SystemClock, TrustDomain,
@@ -95,6 +98,8 @@ enum Command {
     /// Initialize a new durable record store, or verify an existing store,
     /// without opening a listener. Never reseeds an existing store.
     BackendInit(BackendInitArgs),
+    /// Verify and export the backend store's hash-chained arrival ledger (`QL-15`).
+    ExportArrivals(ExportArrivalsArgs),
 }
 
 #[derive(clap::Args)]
@@ -206,6 +211,13 @@ struct BackendArgs {
     /// Existing stores continue to reopen after this deadline.
     #[arg(long, requires = "bootstrap_seed", value_name = "UNIX_MS")]
     bootstrap_not_after: Option<i64>,
+    /// Refuse any `GET /records/{id}` or `POST /records/{id}/notes` that omits
+    /// verified `x-tatarus-arrival-attribution` metadata.
+    #[arg(long)]
+    require_attribution: bool,
+    /// Maximum size of `<state_dir>/arrivals.v1.jsonl` in bytes (capped at 256 MiB).
+    #[arg(long, default_value_t = DEFAULT_MAX_ARRIVAL_BYTES)]
+    max_arrival_bytes: u64,
 }
 
 #[derive(clap::Args)]
@@ -220,14 +232,65 @@ struct BackendInitArgs {
     seed: Option<PathBuf>,
 }
 
+#[derive(clap::Args)]
+struct ExportArrivalsArgs {
+    /// Private backend state directory holding `arrivals.v1.jsonl`.
+    #[arg(long)]
+    state_dir: PathBuf,
+    /// Verify the hash chain and print only an aggregate summary (no entry list).
+    #[arg(long)]
+    verify_only: bool,
+    /// Maximum arrival log size accepted during verification (capped at 256 MiB).
+    #[arg(long, default_value_t = DEFAULT_MAX_ARRIVAL_BYTES)]
+    max_arrival_bytes: u64,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    tatarus_connector::log::install().ok();
     match Args::parse().command {
         Command::Serve(args) => run_connector(*args).await,
         Command::Backend(args) => run_backend(args).await,
         Command::InitStore { state_dir, seed } => init_backend(&state_dir, Some(&seed)),
         Command::BackendInit(args) => init_backend(&args.state_dir, args.seed.as_deref()),
+        Command::ExportArrivals(args) => export_arrivals(args),
     }
+}
+
+#[expect(
+    clippy::print_stdout,
+    reason = "export-arrivals writes verified JSON evidence to stdout"
+)]
+fn export_arrivals(args: ExportArrivalsArgs) -> Result<()> {
+    ensure!(
+        args.max_arrival_bytes > 0 && args.max_arrival_bytes <= MAX_ARRIVAL_BYTES_CEILING,
+        "--max-arrival-bytes must be between 1 and {MAX_ARRIVAL_BYTES_CEILING}"
+    );
+    let owner = PeerCredPolicy::current_process()?.uid;
+    let entries = verify_arrival_log(&args.state_dir, owner, args.max_arrival_bytes)
+        .with_context(|| format!("verify arrival ledger in {}", args.state_dir.display()))?;
+    if args.verify_only {
+        let reads = entries
+            .iter()
+            .filter(|e| e.record.kind == tatarus_connector::ArrivalKind::Read)
+            .count();
+        let annotations = entries
+            .iter()
+            .filter(|e| e.record.kind == tatarus_connector::ArrivalKind::Annotation)
+            .count();
+        let head = entries.last().map(|e| e.entry_sha256.to_hex());
+        let summary = serde_json::json!({
+            "schema": "tatarusgate/backend-arrivals-summary/v1",
+            "total": entries.len(),
+            "reads": reads,
+            "annotations": annotations,
+            "head_sha256": head,
+        });
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+    }
+    Ok(())
 }
 
 fn init_backend(directory: &Path, seed: Option<&Path>) -> Result<()> {
@@ -606,6 +669,10 @@ async fn fetch_working_certificates(
 }
 
 async fn run_backend(args: BackendArgs) -> Result<()> {
+    ensure!(
+        args.max_arrival_bytes > 0 && args.max_arrival_bytes <= MAX_ARRIVAL_BYTES_CEILING,
+        "--max-arrival-bytes must be between 1 and {MAX_ARRIVAL_BYTES_CEILING}"
+    );
     let credential = Arc::new(read_credential(&args.credential)?);
     let own_uid = PeerCredPolicy::current_process()?.uid;
     let connector_uid = args.connector_uid.unwrap_or(own_uid);
@@ -626,13 +693,14 @@ async fn run_backend(args: BackendArgs) -> Result<()> {
     };
     // Validate the socket directory before a first start initializes the store.
     check_socket_directory(&args.socket, own_uid)?;
-    let store = Arc::new(open_backend_with_bootstrap(
+    let store = Arc::new(open_backend_with_bootstrap_bounded(
         &args.state_dir,
         args.seed.as_deref(),
         args.bootstrap_seed.as_deref(),
         args.bootstrap_not_after,
         own_uid,
         &SystemClock,
+        args.max_arrival_bytes,
     )?);
     let listener = UdsListener::bind(&args.socket, mode)
         .with_context(|| format!("bind {}", args.socket.display()))?;
@@ -646,12 +714,15 @@ async fn run_backend(args: BackendArgs) -> Result<()> {
         "tatarus-connector: record store on {}",
         args.socket.display()
     );
-    let report = serve_backend(
+    let report = serve_backend_with_options(
         listener,
         policy,
         ServerLimits::default(),
         store,
         credential,
+        BackendServerOptions {
+            require_attribution: args.require_attribution,
+        },
         terminate(),
     )
     .await
@@ -667,6 +738,10 @@ async fn run_backend(args: BackendArgs) -> Result<()> {
 /// provisioning window and writing the `.bootstrap-started` marker only after
 /// the seed has been validated and the store successfully initialized (Finding 3,
 /// Low #12).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "unit tests exercise default arrival bound")
+)]
 fn open_backend_with_bootstrap(
     state_dir: &Path,
     seed: Option<&Path>,
@@ -675,8 +750,28 @@ fn open_backend_with_bootstrap(
     owner: u32,
     clock: &dyn Clock,
 ) -> Result<MemoryBackend> {
+    open_backend_with_bootstrap_bounded(
+        state_dir,
+        seed,
+        bootstrap_seed,
+        bootstrap_not_after,
+        owner,
+        clock,
+        DEFAULT_MAX_ARRIVAL_BYTES,
+    )
+}
+
+fn open_backend_with_bootstrap_bounded(
+    state_dir: &Path,
+    seed: Option<&Path>,
+    bootstrap_seed: Option<&Path>,
+    bootstrap_not_after: Option<i64>,
+    owner: u32,
+    clock: &dyn Clock,
+    max_arrival_bytes: u64,
+) -> Result<MemoryBackend> {
     let Some(bootstrap_path) = bootstrap_seed else {
-        return open_backend(state_dir, seed, owner);
+        return open_backend_bounded(state_dir, seed, owner, max_arrival_bytes);
     };
     let deadline_ms = bootstrap_not_after
         .context("--bootstrap-not-after <unix-ms> is required with --bootstrap-seed")?;
@@ -709,7 +804,7 @@ fn open_backend_with_bootstrap(
                 "invalid bootstrap path for backend at {}",
                 state_dir.display()
             );
-            let store = open_backend(state_dir, None, owner)?;
+            let store = open_backend_bounded(state_dir, None, owner, max_arrival_bytes)?;
             if fs::symlink_metadata(&marker).is_err() {
                 record_bootstrap_marker(&marker, parent)?;
             }
@@ -735,7 +830,7 @@ fn open_backend_with_bootstrap(
     );
     // Validate the seed and initialize the store BEFORE recording the marker
     // so a bad seed never poisons retry (Low #12).
-    let store = open_backend(state_dir, Some(bootstrap_path), owner)?;
+    let store = open_backend_bounded(state_dir, Some(bootstrap_path), owner, max_arrival_bytes)?;
     record_bootstrap_marker(&marker, parent)?;
     Ok(store)
 }
@@ -762,13 +857,28 @@ fn record_bootstrap_marker(marker: &Path, parent: &Path) -> Result<()> {
 /// the verifier takes the same exclusive directory lock and checks the same
 /// checksum and ownership rules as the running backend.
 fn open_backend(state_dir: &Path, seed_file: Option<&Path>, owner: u32) -> Result<MemoryBackend> {
+    open_backend_bounded(state_dir, seed_file, owner, DEFAULT_MAX_ARRIVAL_BYTES)
+}
+
+fn open_backend_bounded(
+    state_dir: &Path,
+    seed_file: Option<&Path>,
+    owner: u32,
+    max_arrival_bytes: u64,
+) -> Result<MemoryBackend> {
     let seed = seed_file
         .map(|file| {
             serde_json::from_slice::<Vec<Record>>(&read_bounded(file)?).context("seed records")
         })
         .transpose()?;
-    MemoryBackend::open_durable(state_dir, owner, seed, Arc::new(SystemClock))
-        .with_context(|| format!("open record store {}", state_dir.display()))
+    MemoryBackend::open_durable_with_max_arrival_bytes(
+        state_dir,
+        owner,
+        seed,
+        Arc::new(SystemClock),
+        max_arrival_bytes,
+    )
+    .with_context(|| format!("open record store {}", state_dir.display()))
 }
 
 /// The backend creates, changes the group of and removes its socket by path.

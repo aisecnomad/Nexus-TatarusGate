@@ -3607,7 +3607,11 @@ name = "tatarusctl"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
+ "http",
+ "http-body-util",
+ "hyper",
  "rustix",
  "serde",
  "serde_json",
