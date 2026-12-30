@@ -1838,6 +1838,7 @@ def check_file(
                 in_jobs = True
                 job_indent = None
                 job_field_indent = None
+                service_entry_indent = None
                 current_job = None
                 current_job_field = None
                 in_on = False
@@ -1845,6 +1846,7 @@ def check_file(
                 in_jobs = False
                 job_indent = None
                 job_field_indent = None
+                service_entry_indent = None
                 current_job = None
                 current_job_field = None
 
@@ -1861,6 +1863,7 @@ def check_file(
                         job_indent = line_indent
                         current_job = km.group("name")
                         job_field_indent = None
+                        service_entry_indent = None
                         current_job_field = None
                     elif job_field_indent is None or line_indent <= job_field_indent:
                         job_field_indent = line_indent

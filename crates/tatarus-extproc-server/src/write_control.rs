@@ -1039,7 +1039,6 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
         };
         let expires_at = consumed.subject.expires_at;
         let h_prefixed = consumed.expected_h.to_prefixed();
-<<<<<<< HEAD
         let staged = self.deployment.stage_remote_approved_write(
             consumed.registry_digest,
             consumed.subject.clone(),
@@ -1070,35 +1069,6 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             }
         }
         if staged.is_err() {
-=======
-        if self
-            .deployment
-            .stage_remote_approved_write(
-                consumed.registry_digest,
-                consumed.subject.clone(),
-                rules,
-                consumed.expected_h,
-                consumed.preview_digest,
-                &consumed.body,
-                effective_proof,
-            )
-            .is_err()
-        {
-            // Restore the pending ceremony if the failure was transient
-            // (e.g., staging capacity/duplicate) and the Registry and ticket
-            // expiry still hold, so a completed human approval is not lost.
-            let _ = self.deployment.with_live_registry(|live_registry, now| {
-                if consumed.registry_digest == *live_registry && consumed.subject.expires_at > now {
-                    let mut guard = self
-                        .pending
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard
-                        .entry(ticket_id.clone())
-                        .or_insert_with(|| CeremonySlot::Pending(Box::new(consumed)));
-                }
-            });
->>>>>>> origin/pr/576
             return error_reply(StatusCode::CONFLICT, "staging_refused");
         }
 
