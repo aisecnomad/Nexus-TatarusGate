@@ -1,18 +1,29 @@
-# Compare against reviewed coverage or, until recorded, measure the pinned
-# source alongside the candidate. Builds use separate checkout and target
-# directories. No run writes back to the repository.
+# Measure the candidate and compare it to the coverage policy at the PR base.
+# If the baseline is still being bootstrapped, measure its pinned source on
+# the same runner. Compare the exports on a separate runner.
 name: Coverage
 
 on:
   workflow_dispatch:
   pull_request:
     paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - 'tests/fixtures/**'
+      - 'tests/support/**'
+      - 'contracts/jcs/corpus/**'
+      - 'examples/envoy-baseline/**'
+      - 'tools/agentbom/fixtures/reviewed-tool-pins.json'
       - '.github/workflows/coverage.yml'
       - 'tools/ci/coverage-baseline.json'
       - 'tools/ci/coverage_ratchet.py'
       - 'tools/ci/tests/test_coverage_ratchet.py'
       - 'tools/ci/cargo-llvm-cov.lock'
       - 'tools/ci/fetch_cargo_llvm_cov.sh'
+      - 'tools/ci/read_lock.sh'
   schedule:
     # Wednesday 03:41 UTC: clear of the Monday Verified CI and Saturday fuzz
     # schedules, so a slow instrumented build contends with nothing.
@@ -24,15 +35,15 @@ permissions:
 defaults:
   run:
     shell: bash
-    working-directory: candidate
 
 concurrency:
   group: coverage-${{ github.ref }}
-  # A weekly run interrupted loses an hour of instrumented measurement; let
-  # each run finish.
-  cancel-in-progress: false
+  # Measure the latest revision of each PR and let scheduled/manual runs finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  COVERAGE_POLICY_REF: ${{ github.event.pull_request.base.sha || github.sha }}
+  RUSTUP_TOOLCHAIN: '1.100.0'
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   # No -D warnings here on purpose: the lint and doc lanes carry the warnings
@@ -42,19 +53,22 @@ env:
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
 jobs:
-  coverage:
-    name: Workspace line coverage
+  measure:
+    name: Measure workspace line coverage
     runs-on: ubuntu-24.04
     timeout-minutes: 150
-    permissions:
-      contents: read
+    outputs:
+      reference_commit: ${{ steps.plan.outputs.reference_commit }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the coverage policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.COVERAGE_POLICY_REF }}
           persist-credentials: false
-          path: candidate
+          path: policy
       - name: Identify the reviewed reference
         id: plan
+        working-directory: policy
         run: |
           set -euo pipefail
           plan="$(python3 -I tools/ci/coverage_ratchet.py --plan --baseline tools/ci/coverage-baseline.json)"
@@ -78,10 +92,10 @@ jobs:
           mkdir -m 700 "$rustup_home"
           printf 'RUSTUP_HOME=%s\n' "$rustup_home" >> "$GITHUB_ENV"
           export RUSTUP_HOME="$rustup_home"
-          rustup toolchain install 1.100.0 --profile minimal --component llvm-tools-preview --no-self-update
-          rustup default 1.100.0
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component llvm-tools-preview --no-self-update
           cargo --version
       - name: Fetch the pinned cargo-llvm-cov and verify its checksum
+        working-directory: policy
         run: bash tools/ci/fetch_cargo_llvm_cov.sh "$RUNNER_TEMP/cargo-llvm-cov"
       - name: Measure the locked bootstrap reference
         if: steps.plan.outputs.reference_commit != ''
@@ -95,34 +109,63 @@ jobs:
           "$RUNNER_TEMP/cargo-llvm-cov/cargo-llvm-cov" llvm-cov --workspace --locked --json --output-path "$GITHUB_WORKSPACE/coverage-reference.json"
           # Reclaim instrumented targets before building the candidate.
           cargo clean --locked
+      - name: Check out the candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: candidate
       - name: Measure the locked workspace
+        working-directory: candidate
         run: |
           set -euo pipefail
           unset NETWORK RUST_LOG LOG_FORMAT
           "$RUNNER_TEMP/cargo-llvm-cov/cargo-llvm-cov" llvm-cov --workspace --locked --json --output-path "$GITHUB_WORKSPACE/coverage-full.json"
-      - name: Compare against the reviewed baseline
-        env:
-          REFERENCE: ${{ steps.plan.outputs.reference_commit }}
-        run: |
-          set -euo pipefail
-          args=()
-          if [[ -n "$REFERENCE" ]]; then
-            args+=(--reference "$GITHUB_WORKSPACE/coverage-reference.json"
-                   --reference-commit "$(git -C "$GITHUB_WORKSPACE/reference" rev-parse HEAD)")
-          fi
-          python3 -I tools/ci/coverage_ratchet.py --current "$GITHUB_WORKSPACE/coverage-full.json" \
-            --baseline tools/ci/coverage-baseline.json --summary "$GITHUB_STEP_SUMMARY" "${args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         with:
           name: coverage-json
           path: coverage-full.json
           if-no-files-found: error
           retention-days: 30
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ always() && steps.plan.outputs.reference_commit != '' }}
+        if: ${{ !cancelled() && steps.plan.outputs.reference_commit != '' }}
         with:
           name: coverage-reference-json
           path: coverage-reference.json
           if-no-files-found: error
           retention-days: 30
+
+  compare:
+    name: Workspace line coverage
+    needs: measure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the coverage policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COVERAGE_POLICY_REF }}
+          persist-credentials: false
+          path: policy
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-json
+          path: ${{ runner.temp }}/coverage/current
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.measure.outputs.reference_commit != ''
+        with:
+          name: coverage-reference-json
+          path: ${{ runner.temp }}/coverage/reference
+      - name: Compare against the reviewed baseline
+        env:
+          REFERENCE: ${{ needs.measure.outputs.reference_commit }}
+        working-directory: policy
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "$REFERENCE" ]]; then
+            args+=(--reference "$RUNNER_TEMP/coverage/reference/coverage-reference.json"
+                   --reference-commit "$REFERENCE")
+          fi
+          python3 -I tools/ci/coverage_ratchet.py --current "$RUNNER_TEMP/coverage/current/coverage-full.json" \
+            --baseline tools/ci/coverage-baseline.json --summary "$GITHUB_STEP_SUMMARY" "${args[@]}"

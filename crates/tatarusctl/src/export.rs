@@ -78,6 +78,7 @@ use tokio::time::Instant;
 
 use crate::reconcile::{
     AuditOutput, ByteBudget, CONFIG_LIMIT, Identity, Peer, json, private_directory, read,
+    scan_copy_budget,
 };
 
 /// The ordinary export keeps the original 16 MiB output ceiling.
@@ -114,6 +115,8 @@ struct Config {
     state_dir: PathBuf,
     max_copies: u64,
     large_scan_max_bytes: Option<u64>,
+    #[serde(default)]
+    require_free_copies: u64,
     deadline_ms: u64,
     /// Reads under the test-environment custody profile. Evaluation roots only.
     #[serde(default)]
@@ -438,6 +441,21 @@ async fn run_within(args: Args, limit: usize) -> Result<()> {
     // Each refusal names the input it is about, and nothing that input holds.
     let config: Config =
         json(&args.config, CONFIG_LIMIT).context("cannot use the configuration")?;
+    let budget = crate::reconcile::ScanBudget::new(
+        config.max_copies,
+        config.deadline_ms,
+        config.large_scan_max_bytes,
+    )?;
+    let limit = limit.min(if config.large_scan_max_bytes.is_some() {
+        LARGE_EXPORT_LIMIT
+    } else {
+        EXPORT_LIMIT
+    });
+    let scan_copies = scan_copy_budget(
+        config.max_copies,
+        config.require_free_copies,
+        config.deadline_ms,
+    )?;
     // Without a slash at the end, which would make the check below follow a link.
     let output: PathBuf = args.output.components().collect();
     ensure!(output.is_absolute(), "output must be an absolute path");
@@ -461,16 +479,6 @@ async fn run_within(args: Args, limit: usize) -> Result<()> {
         "the export must be outside the state directory"
     );
     let run_output = AuditOutput::new(&output, &output_parent)?;
-    let budget = crate::reconcile::ScanBudget::new(
-        config.max_copies,
-        config.deadline_ms,
-        config.large_scan_max_bytes,
-    )?;
-    let limit = limit.min(if config.large_scan_max_bytes.is_some() {
-        LARGE_EXPORT_LIMIT
-    } else {
-        EXPORT_LIMIT
-    });
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let now = clock.now();
     // Either custody is accepted: the command verifies under these roots and signs nothing.
@@ -539,7 +547,7 @@ async fn run_within(args: Args, limit: usize) -> Result<()> {
         "export identity is not the enrolled reader"
     );
     let transport = MtlsTransport::new(Client::new(identity));
-    let reader = UnionReader::new(replication, &roots, &grants, config.max_copies)
+    let reader = UnionReader::new(replication, &roots, &grants, scan_copies)
         .with_profile(profile)
         .with_byte_limit(budget.wal_bytes)
         .require_access_document(applied.0, applied.1);
@@ -2525,6 +2533,20 @@ mod tests {
                 .len(),
             2
         );
+
+        // Reserving one of seven copies admits the same complete listing.
+        config["max_copies"] = json!(7);
+        config["require_free_copies"] = json!(1);
+        rig.export(&config, "with-headroom").await.unwrap();
+        assert_eq!(
+            rig.listing("with-headroom")["verified"],
+            rig.listing("within-budget")["verified"]
+        );
+
+        config["require_free_copies"] = json!(2);
+        let error = rig.refused(&config, "insufficient-headroom").await;
+        assert!(error.to_string().contains("record budget"), "{error:#}");
+        assert!(!rig.path("insufficient-headroom").exists());
         rig.stop().await;
     }
 }

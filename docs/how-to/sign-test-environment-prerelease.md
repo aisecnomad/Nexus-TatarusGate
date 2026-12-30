@@ -24,7 +24,7 @@ provides no signature.
 
 Only the signing job receives an OIDC token. A separate read-only job checks
 both Sigstore bundles and the distribution before retaining the final
-signature artifact. No release is published.
+signature as a workflow artifact.
 
 ## Verify a download
 

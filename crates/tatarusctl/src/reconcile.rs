@@ -175,6 +175,8 @@ struct Config {
     receipt_stream: PathBuf,
     max_copies: u64,
     large_scan_max_bytes: Option<u64>,
+    #[serde(default)]
+    require_free_copies: u64,
     deadline_ms: u64,
     #[serde(default)]
     test_environment_evaluation_custody: bool,
@@ -293,6 +295,27 @@ pub(crate) fn json<T: serde::de::DeserializeOwned>(path: &Path, maximum: usize) 
         &read(path, maximum)?,
         &Limits::new(maximum, 32, 1_000_000),
     )?)
+}
+
+/// Reserve room in the full-history scan budget for a planned batch of appends.
+/// The union reader checks the remaining allowance against every replica's head
+/// before fetching records.
+pub(crate) fn scan_copy_budget(
+    max_copies: u64,
+    require_free_copies: u64,
+    deadline_ms: u64,
+) -> Result<u64> {
+    ensure!(
+        (1..=10_000).contains(&max_copies) && (1..=120_000).contains(&deadline_ms),
+        "invalid scan budget or deadline"
+    );
+    max_copies
+        .checked_sub(require_free_copies)
+        .with_context(|| {
+            format!(
+                "required free WAL copies ({require_free_copies}) exceed max_copies ({max_copies})"
+            )
+        })
 }
 
 impl WitnessStore {
@@ -785,6 +808,11 @@ async fn run_within(args: Args, report_limit: usize) -> Result<()> {
             .is_none_or(|id| id == &config.identity.spiffe_id),
         "configured audit SPIFFE ID differs from --expected-identity"
     );
+    let scan_copies = scan_copy_budget(
+        config.max_copies,
+        config.require_free_copies,
+        config.deadline_ms,
+    )?;
     ensure!(args.output.is_absolute(), "output must be an absolute path");
     let witness_path = config.witness_dir.canonicalize()?;
     let checkpoint_store = args
@@ -941,7 +969,7 @@ async fn run_within(args: Args, report_limit: usize) -> Result<()> {
         _ => anyhow::bail!("previous checkpoint and independent pin are required"),
     };
     let transport = MtlsTransport::new(Client::new(identity));
-    let reader = UnionReader::new(replication, &roots, &grants, config.max_copies)
+    let reader = UnionReader::new(replication, &roots, &grants, scan_copies)
         .with_profile(profile)
         .with_byte_limit(budget.wal_bytes)
         .require_access_document(applied.0, applied.1);
@@ -1558,7 +1586,7 @@ mod tests {
         assert!(mismatch.to_string().contains("--expected-identity"));
         assert!(!witness_dir.join("audit.lock").exists());
         assert!(!store_dir.path().join("store.lock").exists());
-        let initial = Args {
+        let initialize = || Args {
             config: config_file.clone(),
             expected_identity: Some(caller.clone()),
             output: first.clone(),
@@ -1568,7 +1596,20 @@ mod tests {
             auto_chain: false,
             checkpoint_store: Some(store_dir.path().to_path_buf()),
         };
-        run(initial).await.unwrap();
+        let mut reservation = config.clone();
+        reservation["require_free_copies"] = serde_json::json!(101);
+        fs::write(&config_file, canonical_bytes_of(&reservation).unwrap()).unwrap();
+        let error = run(initialize()).await.unwrap_err();
+        assert!(error.to_string().contains("exceed max_copies"), "{error:#}");
+        assert!(!first.exists());
+        assert!(!witness_dir.join("audit.lock").exists());
+        assert!(!store_dir.path().join("store.lock").exists());
+
+        // An empty log fits when the full copy budget is reserved.
+        reservation["require_free_copies"] = serde_json::json!(100);
+        fs::write(&config_file, canonical_bytes_of(&reservation).unwrap()).unwrap();
+        run(initialize()).await.unwrap();
+        fs::write(&config_file, canonical_bytes_of(&config).unwrap()).unwrap();
 
         let scheduled = || Args {
             config: config_file.clone(),

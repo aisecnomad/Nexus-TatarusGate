@@ -1,6 +1,6 @@
 # TatarusGate engineering chart
 
-Version `0.1.0-pre.1a.1` installs a stock Envoy gateway for one buffered `POST /mcp` route, the external processor, the connector and its record store, the Token Service, three receipt WAL replicas and the revocation authority. The standalone binaries support the governed read pilot. Approval staging for reversible writes still requires a trusted embedded processor host. The pre-release chart supplies neither that host nor release qualification. [Release 1a contract](../../../docs/release-contract.md) · [Annotation pilot](../../../docs/how-to/qualify-the-read-pilot.md#enroll-the-optional-annotation-task)
+Version `0.1.0-pre.1a.1` installs a stock Envoy gateway for one buffered `POST /mcp` route, the external processor, the connector and its record store, the Token Service, three receipt WAL replicas and the revocation authority. The base chart configures a governed read path that requires commissioned identities and admitted callers. The standalone processor can stage reversible writes through the optional write-authority listener and the Token Service-hosted Approval Desk. Deployment qualification for this path remains open. [Processor write authority](#processor-write-authority) · [Release 1a contract](../../../docs/release-contract.md)
 
 ## What runs
 
@@ -165,7 +165,7 @@ device access. See [Hardware audit signing](../../../docs/how-to/run-the-token-s
 
 ## Optional parts that need services of your own
 
-The approval verifier, hosted Desk, task-grant counter and scheduled reconciliation are off by default. A successful chart render or TCP probe does not establish approval or a successful write. The processor still needs a trusted intake client, and approval-bound minting requires hardware custody for the receipt WAL.
+The approval verifier, hosted Desk, processor write authority, task-grant counter and scheduled reconciliation are off by default. Qualification of the write claims requires an approved write through deployed services.
 
 Keep the verifier and the reconciliation off in a deployment that you [qualify](../../../docs/how-to/qualify-release-1a.md#the-cluster-record). The checker refuses every Pod in the release namespace that the image inventory of the build does not list, including the finished Pod of a job.
 
@@ -188,13 +188,19 @@ Set `tokend.approvalDesk.enabled` to true and configure the [Token Service](../.
 - Provision a distinct Secret named by `tokend.approvalDesk.codeMasterSecret` (default `<release>-tokend-approval-code-master`). The chart stages its `code-master.key` at `/run/tatarus/approval/code-master.key`. Supply 32 random bytes or 64 hex characters.
 - Set the namespace and Pod selectors and port in `externalDependencies.notifier`. Pin the independent notifier identity in the service configuration.
 - For a shared counter, configure `externalDependencies.postgres` with both selectors and the PostgreSQL port. Keep processor access off unless its grant writer also needs this database.
-- Configure `tokend.approvalDesk.intakeCallers` with both `namespaceLabels` and `podLabels`. The separate `allowProcessorIntake` switch grants network access only. Leave it off unless the processor needs that access.
+- For external intake callers, configure `tokend.approvalDesk.intakeCallers` with both `namespaceLabels` and `podLabels`. The separate `allowProcessorIntake` switch grants the processor network access to the Desk. Authorize its mTLS identity for intake in the Token Service configuration when using processor write authority.
 - For the chart's browser verifier, set `approvalVerifier.useTokendDesk` to true and leave the separate Desk service, identity and external selectors empty. For an external verifier, set both selectors in `tokend.approvalDesk.ceremonyCallers`.
 - In production, select each external caller namespace by `kubernetes.io/metadata.name`. Keep intake, ceremony, token entry, WAL readers and the release in distinct namespaces. Match the caller identities to their mTLS roles. Keep each ticket on one Token Service instance through redemption.
 
+### Processor write authority
+
+Enable `processor.writeAuthority.enabled` together with `tokend.approvalDesk.enabled` and `tokend.approvalDesk.allowProcessorIntake`. The processor installs signed task grants, submits approval holds to the Desk, and stages a write only after it confirms the human approval. Use an HTTPS relying-party origin and set `processor.writeAuthority.approvalRpId` to its host. Configure separate mTLS identities and both namespace and Pod selectors for the task-grant and ceremony callers. These callers reach the dedicated write-authority listener on port 9444 by default. The processor serves Envoy separately on port 9443.
+
+Provide a trusted grant issuer, approval verifier, independent notification service and durable counters for the deployment. Approval-bound minting through these standalone services requires hardware-custody receipt signing in both the processor and the Token Service. The processor keeps installed grants and pending ceremonies in memory. Reinstall grants and begin fresh ceremonies after restarting it. [Approval service setup](../../../docs/how-to/service-approval-ceremony.md#standalone-verifier-service-and-token-servicehosted-desk) · [Hardware audit keys](#hardware-audit-keys) · [Task-grant limits](../../../docs/kernel/known-limits.md#task-grants)
+
 ### Task-grant counter
 
-`grantCounter.mode` chooses where the processor counts what a task grant has used up: `dir` in a private directory on its own volume, for a single writer, or `postgres` in a database that several processors share. The chart installs no signed annotation task and no annotation authority. The processor accepts only a task grant that fixes every argument to one value, so no call reaches the counter today and neither mode is evidence that a limit was enforced.
+`grantCounter.mode` selects `dir` for a single writer on a private volume or `postgres` for processors that share a database. The write-authority listener accepts signed grants from the configured grant issuer. When a granted call uses a cumulative limit, the processor charges it against the configured counter. Reinstalling a grant after a restart keeps its prior charges. [Task-grant limits](../../../docs/kernel/known-limits.md#task-grants)
 
 For `postgres`, first apply [`replay.sql`](../../../crates/tatarus-exchange-proof/sql/replay.sql) and then [`grant_counter.sql`](../../../crates/tatarus-exchange-proof/sql/grant_counter.sql) as the migration owner ([token proof replay](../../../docs/how-to/token-proof-replay.md)). Give the processor its own role with nothing but schema usage and execute on `debit_grant`. For WebAuthn, give the [authenticator counter](../../../docs/how-to/service-approval-ceremony.md) its own writer role distinct from both the replay and grant writers. A failed or uncertain transaction refuses the operation. The next request may reconnect, without replaying the transaction.
 
