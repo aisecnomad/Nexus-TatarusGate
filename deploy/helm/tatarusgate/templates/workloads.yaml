@@ -119,6 +119,9 @@ spec:
 {{- $tokendDeskCfg := ($root.Values.tokend | default dict).approvalDesk | default dict }}
 {{- $tokendDesk := and (eq $roleName "tokend") ($tokendDeskCfg.enabled | default false) }}
 {{- $tokendDeskPort := int ($tokendDeskCfg.port | default 8444) }}
+{{- $procWriteCfg := ($root.Values.processor | default dict).writeAuthority | default dict }}
+{{- $procWrite := and $processor ($procWriteCfg.enabled | default false) }}
+{{- $procWritePort := int ($procWriteCfg.port | default 9444) }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -139,6 +142,9 @@ spec:
     - {name: tls, port: {{ $role.port }}, targetPort: tls, protocol: TCP}
     {{- if $tokendDesk }}
     - {name: desk, port: {{ $tokendDeskPort }}, targetPort: desk, protocol: TCP}
+    {{- end }}
+    {{- if $procWrite }}
+    - {name: write-authority, port: {{ $procWritePort }}, targetPort: write-authority, protocol: TCP}
     {{- end }}
 ---
 apiVersion: apps/v1
@@ -288,8 +294,13 @@ spec:
             - {name: tls, containerPort: {{ $role.port }}, protocol: TCP}
             {{- if $tokendDesk }}
             - {name: desk, containerPort: {{ $tokendDeskPort }}, protocol: TCP}
-          startupProbe: {tcpSocket: {port: desk}, periodSeconds: 5, failureThreshold: 36}
             {{- end }}
+            {{- if $procWrite }}
+            - {name: write-authority, containerPort: {{ $procWritePort }}, protocol: TCP}
+            {{- end }}
+          {{- if $tokendDesk }}
+          startupProbe: {tcpSocket: {port: desk}, periodSeconds: 5, failureThreshold: 36}
+          {{- end }}
           readinessProbe: {tcpSocket: {port: tls}, periodSeconds: 5}
           securityContext: {{ include "tg.lockdown" $ctx | nindent 12 }}
           resources: {{ $root.Values.resources | toJson }}

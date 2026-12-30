@@ -71,8 +71,8 @@ pub use egress::{
     bounded_reason, freshness_label,
 };
 pub use engine::{
-    DecisionEngine, EngineAllowed, EngineCallRequest, EngineDecision, EngineDecisionRecord,
-    EvaluationOutput, RecordedOutcome, derive_arg_zones,
+    ApprovalAssessment, DecisionEngine, EngineAllowed, EngineCallRequest, EngineDecision,
+    EngineDecisionRecord, EvaluationOutput, RecordedOutcome, derive_arg_zones,
 };
 pub use envelope::{
     AuthorizedDispatch, DispatchSeal, EnvelopeError, MAX_ENVELOPE_REPLAY_ENTRIES,

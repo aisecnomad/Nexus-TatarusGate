@@ -666,6 +666,41 @@ pub enum EngineDecision {
     },
 }
 
+/// Non-mutating pre-dispatch policy assessment produced by
+/// [`crate::SharedEngine::assess_for_approval`].
+///
+/// Runs Gate 4 (canonical argument validation, schema projection, `arg_zones`,
+/// `RecordCheck`, `VerifiedTaskGrant` assessment, and exact `policy_version`
+/// digest computation) plus Gate 5a (Cedar) and Gate 5b (external advisor)
+/// without mutating budgets, behaviour counters, open operations, or durable
+/// grant counters.
+pub enum ApprovalAssessment {
+    /// Policy already permits the call under the active grant and rules.
+    Allow {
+        /// Exact policy bundle version digest enforced by Gate 5 at dispatch.
+        policy_version: Sha256Digest,
+    },
+    /// Cedar and/or the external advisor hold the call for human approval.
+    Hold {
+        /// Exact policy bundle version digest enforced by Gate 5 at dispatch.
+        policy_version: Sha256Digest,
+        /// Cedar holds, when Cedar held the call.
+        cedar_holds: Option<Holds>,
+        /// Advisor hold, when the external advisor narrowed to a hold.
+        advisor_hold: Option<Box<AdvisorHold>>,
+    },
+    /// Call is refused by Gate 4, Cedar, or the external advisor.
+    Deny {
+        /// Canonical refusal.
+        refusal: Refusal,
+    },
+    /// External advisor timed out or was unavailable (fail-closed, retryable).
+    Outage {
+        /// Canonical refusal (`DependencyUnavailable`).
+        refusal: Refusal,
+    },
+}
+
 /// Complete Engine evaluation output pairing the [`EngineDecision`] with its
 /// [`EngineDecisionRecord`] (`RMP-050`).
 pub struct EvaluationOutput {
@@ -1134,6 +1169,27 @@ impl DecisionEngine {
         Arc::clone(&self.rules.policy_store)
     }
 
+    /// Computes the exact policy bundle version digest bound into dispatch
+    /// permits and approval subjects for a call from `actor_namespace` to
+    /// `backend_namespace`.
+    #[must_use]
+    pub fn policy_version_for(
+        &self,
+        actor_namespace: &Namespace,
+        backend_namespace: &Namespace,
+    ) -> Option<Sha256Digest> {
+        let store = &self.rules.policy_store;
+        let platform = Namespace::parse("platform").ok()?;
+        let mut versions = BTreeMap::from([(platform, store.floor_version().0)]);
+        for team in BTreeSet::from([actor_namespace.clone(), backend_namespace.clone()]) {
+            let version = store.team_version(&team)?;
+            if versions.insert(team, version.0).is_some() {
+                return None;
+            }
+        }
+        versions_digest(&versions)
+    }
+
     /// Read-only access to the identity-keyed [`BudgetLedger`].
     #[must_use]
     pub const fn budgets(&self) -> &BudgetLedger {
@@ -1393,6 +1449,56 @@ impl Evaluation {
             rules: Arc::clone(rules),
             facts,
             ruling,
+        }
+    }
+
+    /// Runs Gate 4 (validation, projection, `arg_zones`, `RecordCheck`,
+    /// `task_grant`, and exact `policy_version`), Gate 5a (Cedar), and Gate 5b
+    /// (advisor) without mutating budgets, behaviour counters, or open
+    /// operations.
+    pub(crate) fn assess_for_approval(
+        self,
+        req: &EngineCallRequest<'_>,
+        advisor: &mut dyn PolicyAdvisorPort,
+        now: UnixMillis,
+    ) -> ApprovalAssessment {
+        let call = match self.rules.validate_call(req, now, false) {
+            Ok(call) => call,
+            Err(reason) => {
+                return ApprovalAssessment::Deny {
+                    refusal: req.refusal(reason, Stage::Validate),
+                };
+            }
+        };
+        let policy_version = call.binding.policy_version;
+        let mut facts = EvaluationFacts::new(self.rules.policy_store.floor_version());
+        facts.task_grant_digest = call.input.context.task_grant.digest;
+        match self.rules.authorize(req, &call.input, advisor, &mut facts) {
+            Continue(permit) => {
+                if !call.covered_by(&permit) {
+                    return ApprovalAssessment::Deny {
+                        refusal: req.refusal(Reason::PolicyError, Stage::Authorize),
+                    };
+                }
+                ApprovalAssessment::Allow { policy_version }
+            }
+            Break(EngineDecision::Hold {
+                cedar_holds,
+                advisor_hold,
+                ..
+            }) => ApprovalAssessment::Hold {
+                policy_version,
+                cedar_holds,
+                advisor_hold,
+            },
+            Break(EngineDecision::Outage { refusal, .. }) => ApprovalAssessment::Outage { refusal },
+            Break(EngineDecision::Deny { refusal, .. })
+            | Break(EngineDecision::BudgetDenied { refusal, .. }) => {
+                ApprovalAssessment::Deny { refusal }
+            }
+            Break(EngineDecision::Allow(_)) => ApprovalAssessment::Deny {
+                refusal: req.refusal(Reason::PolicyError, Stage::Authorize),
+            },
         }
     }
 }

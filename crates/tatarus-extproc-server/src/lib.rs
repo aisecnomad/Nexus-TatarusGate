@@ -63,6 +63,7 @@ pub mod peer;
 pub mod pending;
 pub mod proto;
 pub mod service;
+pub mod write_control;
 
 pub use gateway::{
     BackendResponse, CallParts, Gateway, LocalAnswer, RequestSink, ResponseHooks, RouteSettings,

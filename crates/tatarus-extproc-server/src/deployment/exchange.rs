@@ -96,6 +96,7 @@ pub trait ExchangeSource: Send + Sync + 'static {
 /// The Token Service's exchange endpoint, for each call.
 pub struct TokenServiceExchange {
     annotation: Option<Arc<tatarus_token_service::annotation::AnnotationGrant>>,
+    reversible_writes: bool,
     client: TokenServiceClient,
     identity: Arc<IdentitySource>,
     runtime: Handle,
@@ -107,6 +108,7 @@ impl fmt::Debug for TokenServiceExchange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TokenServiceExchange")
             .field("deadline", &self.deadline)
+            .field("reversible_writes", &self.reversible_writes)
             .finish_non_exhaustive()
     }
 }
@@ -119,6 +121,15 @@ impl TokenServiceExchange {
         grant: Arc<tatarus_token_service::annotation::AnnotationGrant>,
     ) -> Self {
         self.annotation = Some(grant);
+        self
+    }
+
+    /// Opt in to exchanging approval-bound credentials for Registry-assured
+    /// reversible additive writes when the processor's write-authority control
+    /// plane is enabled. Disabled by default.
+    #[must_use]
+    pub const fn with_reversible_writes(mut self, enabled: bool) -> Self {
+        self.reversible_writes = enabled;
         self
     }
 
@@ -141,6 +152,7 @@ impl TokenServiceExchange {
         let client = TokenServiceClient::new(Client::new(identity.clone()), address, service);
         Self {
             annotation: None,
+            reversible_writes: false,
             client,
             identity,
             runtime,
@@ -169,7 +181,8 @@ impl ExchangeSource for TokenServiceExchange {
         else {
             return ServicePort::NoActor;
         };
-        let mut routes = RegistryRoutes::new(call.trust.registry.clone(), self.clock.clone());
+        let mut routes = RegistryRoutes::new(call.trust.registry.clone(), self.clock.clone())
+            .with_reversible_writes(self.reversible_writes);
         if let Some(grant) = &self.annotation {
             routes = routes.with_annotation(grant.clone());
         }

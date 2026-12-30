@@ -288,11 +288,43 @@ and point it at `tatarus-tokend`'s opt-in `approval_desk` listener (`APR-007`,
    Keep the service closed on ambiguity. Mixing encodings would create
    separate counters for the same credential.
 
-Run the shared counter and hosted Desk tests locally.
+4. Enable the processor's opt-in write-authority control plane on a dedicated
+   mTLS listener distinct from Envoy `ext_proc` (`--write-authority-listen`,
+   mutually exclusive with `--engineering-approval-pilot`):
+   - Pass `--approval-desk-address <release>-tokend:8444` (pinned to
+     `--token-service` and distinct from `--token-service-address`),
+     `--approval-origin`, `--approval-rp-id`, and disjoint repeatable
+     `--task-grant-caller` and `--write-ceremony-caller` SPIFFE allowlists.
+   - The processor serves three mTLS endpoints:
+     - `POST /v1/task-grants` (only `--task-grant-caller`): verifies a
+       WebAuthn-signed `SignedTaskGrant` against the signed Registry and
+       relying party and installs it into the live `Deployment`.
+     - `POST /v1/write-ceremonies` (only `--write-ceremony-caller`): verifies
+       the caller's mTLS identity and sender-constrained delegation JWT,
+       assesses the canonical MCP request against the processor's own signed
+       Registry, live revocation replica, relationship gate, and Cedar
+       `PolicyStore` without mutating budgets or counters, derives the holding
+       rules and exact `policy_version`, and registers the ticket with
+       `tokend`'s hosted Approval Desk over pinned mTLS.
+     - `POST /v1/write-ceremonies/{ticket_id}/commit` (same caller SPIFFE ID
+       and pod UID): queries `tokend:8444` for terminal `Approved` state,
+       rechecks revocation, registry digest, and `policy_version`, and stages
+       the exact preview-bound write for single-use MCP dispatch. No
+       `tatarus_approval::Ticket` ever crosses a network boundary.
+   - In the composite Helm chart (`deploy/helm/tatarusgate`), enable
+     `processor.writeAuthority.enabled: true` alongside
+     `tokend.approvalDesk.enabled: true` and
+     `tokend.approvalDesk.allowProcessorIntake: true`. NetworkPolicies admit
+     `taskGrantCallers` and `writeCeremonyCallers` strictly to the
+     write-authority port (default `9444`) and never to Envoy port `9443`.
+
+Run the shared counter, hosted Desk, and multi-service processor
+write-authority tests locally.
 
 ```sh
 cargo test --locked -p tatarus-approval-verifier --test shared_counter
 cargo test --locked -p tatarus-tokend --test deployed_write_ceremony
+cargo test --locked -p tatarus-extproc-server --test deployed_write_path
 ```
 
 The positive exchange test uses a software stand-in for hardware custody.

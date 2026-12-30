@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 511 of 3,889 requirements have an entry (451 of 2,757 security-critical): 6 full and 505 partial, over 1091 named tests.
+Branch `main`. 514 of 3,889 requirements have an entry (454 of 2,757 security-critical): 6 full and 508 partial, over 1096 named tests.
 
 ## By section
 
@@ -23,7 +23,7 @@ Branch `main`. 511 of 3,889 requirements have an entry (451 of 2,757 security-cr
 | Identity and trust | IDN | 152 | 0 | 25 |
 | Delegation | DEL | 124 | 3 | 48 |
 | Authorization and policy | POL | 142 | 0 | 53 |
-| Human approval | APR | 129 | 3 | 31 |
+| Human approval | APR | 129 | 3 | 34 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 12 |
 | Inspection | INS | 248 | 0 | 14 |
 | Data protection | DAT | 172 | 0 | 1 |
@@ -3380,18 +3380,60 @@ Partial; security-critical; components at level library, none.
 Tests:
 - `tatarus-pap::bundles_and_rollout::shadow_diff_staged_rollout_auto_rollback_and_fifteen_minute_freshness_window`
 
+### APR-006: The Token Service stores each ticket with the canonical request, preview, H, holding rules and approvers
+
+Partial; security-critical; components at level library.
+
+**Shows.** When configured with `approval_desk`, `tatarus-tokend` hosts `DeskApi` (`LocalDesk`) on a dedicated mTLS listener separate from `/v1/token/exchange` and stores each registered approval ticket with the canonical request subject, preview digest, request digest `H`, holding rules and eligible approvers. In the multi-service test, the processor derives the holding rules and exact `policy_version` from its signed Registry and Cedar store, registers the ticket over pinned mTLS to `tokend:8444`, and confirms the stored ticket and independent notice match `H`.
+
+**Does not show.** Persistent ticket storage across Token Service restarts (tickets remain in memory of the hosting `tatarus-tokend` process) and live multi-pod Kubernetes deployment qualification.
+
+Tests:
+- `tatarus-tokend::deployed_write_ceremony::hosted_approval_desk_runs_mtls_ceremony_hands_off_in_process_and_enforces_sign_count`
+- `tatarus-extproc-server::deployed_write_path::deployed_write_path_end_to_end_across_separate_mtls_services`
+
+### APR-007: The Token Service mints the challenge
+
+Partial; security-critical; components at level library.
+
+**Shows.** The Token Service–hosted `DeskApi` mints every single-use WebAuthn challenge for its held tickets behind disjoint `intake_callers` and `ceremony_callers` mTLS allowlists. Unauthorized callers and callers holding overlapping roles are refused with 403. `RemoteDesk` on the Approval Verifier fetches pages and challenges from `tokend:8444` over pinned mTLS, and the processor write-authority control plane never mints challenges or signs assertions itself.
+
+**Does not show.** Browser execution of the signing page script against a live Kubernetes deployment and independent IdP session binding on the signing origin.
+
+Tests:
+- `tatarus-tokend::deployed_write_ceremony::hosted_approval_desk_config_validation_and_preflight_refusals`
+- `tatarus-tokend::deployed_write_ceremony::hosted_approval_desk_runs_mtls_ceremony_hands_off_in_process_and_enforces_sign_count`
+- `tatarus-extproc-server::deployed_write_path::deployed_write_path_end_to_end_across_separate_mtls_services`
+- `tatarus-extproc-server::deployed_write_path::deployed_write_path_adversarial_security_boundaries`
+
+### APR-009: The Token Service verifies every assertion and marks it used
+
+Partial; security-critical; components at level library.
+
+**Shows.** The Token Service–hosted desk verifies each ES256 WebAuthn assertion against the enrolled approver credential in the signed Registry, enforces monotonic `signCount` progression, hands the opaque approved `Ticket` strictly in-process into `TokenEndpoint::hold_approval_ticket` without serializing approved tickets over the wire, records durable `ApprovalUse` and `MintRecord` entries on the Receipt WAL before releasing the short-lived write token, and refuses replay or human-denied ceremonies.
+
+**Does not show.** Production PostgreSQL synchronous replication of `authenticator_counter` across zones and live browser WebAuthn hardware authenticator qualification.
+
+Tests:
+- `tatarus-tokend::deployed_write_ceremony::hosted_approval_desk_runs_mtls_ceremony_hands_off_in_process_and_enforces_sign_count`
+- `tatarus-tokend::deployed_write_ceremony::hosted_desk_in_process_handoff_redeems_at_exchange_and_writes_durable_approval_use`
+- `tatarus-extproc-server::deployed_write_path::deployed_write_path_end_to_end_across_separate_mtls_services`
+- `tatarus-extproc-server::deployed_write_path::deployed_write_path_adversarial_security_boundaries`
+
 ### APR-011: The Approval Verifier serves the only page on the relying-party origin and runs the ceremony
 
 Partial; security-critical; components at level library.
 
-**Shows.** `OriginApp` serves `GET /t/{ticket}` on the relying-party origin over TLS, to a client that presents no certificate. The test asserts a `Content-Security-Policy` with `default-src 'none'`, a hashed `script-src` and `frame-ancestors 'none'`. It also asserts an `X-Frame-Options` of `DENY`, a `Cache-Control` of `no-store`, a `Referrer-Policy` of `no-referrer` and a `Strict-Transport-Security` header. The page is rendered from the typed `PageModel`, whose code widget has no variant that can carry the entry code, and the origin and ceremony tests assert that the code string is absent from the page. An unknown ticket, a traversal path and the root path answer 404, and a `DELETE` on the page answers 405. The ceremony is run by the desk behind the origin. The ceremony test drives `LocalDesk` directly. The desk API test registers a ticket through the mTLS intake route and runs the ceremony through `RemoteDesk` against the desk API. Each issues a challenge, verifies a valid assertion against the Registry's approver credential, records the approval and reports the ticket's progress.
+**Shows.** `OriginApp` serves `GET /t/{ticket}` on the relying-party origin over TLS, to a client that presents no certificate. The test asserts a `Content-Security-Policy` with `default-src 'none'`, a hashed `script-src` and `frame-ancestors 'none'`. It also asserts an `X-Frame-Options` of `DENY`, a `Cache-Control` of `no-store`, a `Referrer-Policy` of `no-referrer` and a `Strict-Transport-Security` header. The page is rendered from the typed `PageModel`, whose code widget has no variant that can carry the entry code, and the origin and ceremony tests assert that the code string is absent from the page. An unknown ticket, a traversal path and the root path answer 404, and a `DELETE` on the page answers 405. When `tatarus-tokend` is configured with `approval_desk`, the Token Service itself hosts `DeskApi` on a separate mTLS listener (`APR-006`, `APR-007`, `APR-009`), hands approved tickets in-process into `TokenEndpoint`, and `RemoteDesk` on the Verifier reads the ticket, mints challenges, and submits WebAuthn assertions against the Token Service desk while the processor drives intake and commit staging over its opt-in mTLS write-authority control plane.
 
-**Does not show.** No test enumerates the paths the origin serves. Read from `OriginApp::handle`, they are the signing page and its two `POST` routes, `GET /spc-instrument.png` always and, when an enrolment desk is attached, the enrolment page and its two `POST` routes (`APR-017`). So the signing page is the only page on the origin only when no enrolment desk is attached. The listed tests do not post to the origin's challenge or assertion routes, and no test sends a valid assertion through the origin's assertion route. The TLS 1.3-only listener, the hashed style source and `form-action 'none'` are read from the source, and no test listed here asserts them. The reference deployment co-locates the `LocalDesk` with the page in one process. In the specification the Token Service holds the ticket (`APR-006`) and mints the challenge (`APR-007`), and the page reads the ticket from it. That deployment is not built. The Token Service hosts no desk, and `RemoteDesk` is tested only against the Verifier's own `DeskApi` in front of a `LocalDesk`. So the verification's step that the page loads a ticket by reading it from the Token Service is not shown. Enrolment at the origin and Secure Payment Confirmation are covered by `APR-017` and `APR-077`. No browser executes the page's script in CI.
+**Does not show.** No test enumerates the paths the origin serves. Read from `OriginApp::handle`, they are the signing page and its two `POST` routes, `GET /spc-instrument.png` always and, when an enrolment desk is attached, the enrolment page and its two `POST` routes (`APR-017`). So the signing page is the only page on the origin only when no enrolment desk is attached. The listed tests do not post to the origin's challenge or assertion routes, and no test sends a valid assertion through the origin's assertion route. The TLS 1.3-only listener, the hashed style source and `form-action 'none'` are read from the source, and no test listed here asserts them. Enrolment at the origin and Secure Payment Confirmation are covered by `APR-017` and `APR-077`. No browser executes the page's script in CI, and live multi-pod Kubernetes qualification remains an operator deployment step.
 
 Tests:
 - `tatarus-approval-verifier::origin_http::the_page_is_served_with_a_strict_policy_and_without_the_entry_code`
 - `tatarus-approval-verifier::desk_api::the_engine_registers_a_ticket_and_the_verifier_runs_the_ceremony_through_the_remote_desk`
 - `tatarus-approval-verifier::ceremony::a_destructive_call_is_approved_in_entry_mode_with_the_code_from_the_notice`
+- `tatarus-tokend::deployed_write_ceremony::hosted_approval_desk_runs_mtls_ceremony_hands_off_in_process_and_enforces_sign_count`
+- `tatarus-extproc-server::deployed_write_path::deployed_write_path_end_to_end_across_separate_mtls_services`
 
 ### APR-017: Authenticators are enrolled at the Verifier's origin after phishing-resistant IdP sign-in
 
