@@ -114,8 +114,13 @@ authenticated transaction in memory. Only the resulting boolean
 runner reports a fixed message and keeps raw Pod logs out of the build log.
 
 Only the commissioned receipt and diagnostic report belong in the diagnostics
-artifact. Raw inventories stay in the temporary working directory. The separate
-reproducibility job builds the five programs twice and compares them. The
+artifact. Raw inventories stay in the temporary working directory. A successful
+receipt is written only together with the completed diagnostic report, so a
+failed or interrupted exercise publishes neither; a refused read still leaves
+its `success: false` receipt. The artifact is unsigned and cannot be
+recomputed from its contents: it is an operator diagnostic record, not
+independently verifiable qualification evidence, and it authorizes no claim.
+The separate reproducibility job builds the five programs twice and compares them. The
 chart's service image holds the first set. Both builds share one runner, so they
 are no evidence of builder independence.
 
