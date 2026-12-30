@@ -281,10 +281,9 @@ def stage(path, data):
 def export(db, plan, window, boundary, output):
     require(window["complete_population"], "missing or failed minutes, check status")
     source, boundary_pin = review.document(boundary)
-    measured(source, plan, "tatarus.drill-boundary.v1", {"observed_ms", "boundary"})
     start = window["start_ms"]
-    require(count(source["observed_ms"]) and start <= source["observed_ms"] < window["end_exclusive_ms"],
-            "boundary observations outside selected window")
+    # Even a legacy production store needs a new, explicitly profiled v2 receipt.
+    drills.boundary_observations(source, plan.candidate, plan.profile, start, window["end_exclusive_ms"])
     private_location(output)
     with TemporaryDirectory(dir=output.parent) as work:
         root = Path(work)
@@ -294,7 +293,7 @@ def export(db, plan, window, boundary, output):
             offset = start + index * minutes * MINUTE
             pins.append(stage(root / f"RC-6.{index:02d}", day(db, plan, offset)))
         manifest = {"start_ms": start, "deadline_ns": plan.deadline, "days": pins,
-                    "boundary": source["boundary"], "profile": plan.profile}
+                    "boundary_receipt": source, "profile": plan.profile}
         # Use the actual release evaluator, including every gateway, boundary and p99 check.
         results = review.observations("RC-6", manifest, plan.candidate, root, False, plan.profile)
         capture = {"schema": "tatarus.capture.v1", "candidate": plan.candidate, "scope": "measured",

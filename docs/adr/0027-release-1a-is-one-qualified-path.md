@@ -68,8 +68,8 @@ Two rows of the guarantee table promise more than any mechanism delivers:
      new effect, stream end, and arrival at the resource.
 
 5. **A pilot write needs a fresh heartbeat.** On the Release 1a path a write is refused once the
-   node is `Restricted`, with no partition mode and no override. Reads continue as the freshness
-   ladder allows.
+   node is `Restricted`, with no partition mode and no override. [0036](0036-release-1a-requires-a-current-heartbeat.md) supersedes the original
+   read exception. The gateway also refuses reads at this boundary.
 
 6. **Evidence is described as what the code does.** The floor check is behavioural probes plus a
    structural subsumption check, which is sound and incomplete, and is not an SMT analysis.
