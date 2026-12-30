@@ -37,6 +37,10 @@ class CheckerChecklist(unittest.TestCase):
                         day = fixtures.day(candidate, 60_000, 60)
                         capture["observations"].update(
                             start_ms=60_000, profile=PROFILE, days=[fixtures.write(root / "RC-6.00", day)])
+                        with self.assertRaisesRegex(ValueError, "unexpected fields"):
+                            stage_claim(root, candidate, claim, source, fixtures.write(source, capture),
+                                        deployment=root / "deployment", image_inventory=root / "images")
+                        capture["observations"].pop("renewals_sha256")
                 pin = fixtures.write(source, capture)
                 staged = stage_claim(root, candidate, claim, source, pin,
                                      deployment=root / "deployment", image_inventory=root / "images")
