@@ -96,15 +96,24 @@ The chart defaults to manual refresh. [Restage both files](../../helm/tatarusgat
 
 The pull-request rehearsal also measures reads from the commissioned checker Pod.
 Its `commissioned-read.json` artifact contains `read_latency` for healthy operation
-and for each WAL replica paused in turn. Each condition offers 100 reads, one
-every 1150 ms (staying under the gateway's 120 discovery requests/min per caller
-limit for fresh MCP handshakes), with four workers. Each read obtains a fresh root, negotiates an
+and for each WAL replica paused in turn. Healthy operation uses one batch of
+100 reads. Each replica gets five separate pauses of 20 measured reads apiece.
+The paused process cannot drain its TCP accept queue. Bounding each pause
+leaves room for the mandatory TLS probe after sampling. The driver verifies
+the same task, the other two replicas and TLS behavior around every pause,
+then verifies recovery before continuing. A replica counts only if all five
+corresponding control reads succeed. This measures repeated short outages.
+A sustained two-minute outage needs a separate assessment.
+
+Within each batch, four workers offer a read every 1150 ms. Each session
+uses two of the caller's 120 discovery requests per minute.
+Each read obtains a fresh root, negotiates an
 MCP session, calls the tool and checks the seeded record. Latencies start at
 the scheduled offer and include queueing, DNS, TLS and response verification
 inside the Pod. Each ordered sample contains elapsed nanoseconds and a terminal
 outcome. Each scheduled read has a ten-second deadline. A queued read that
 has already expired records a timeout without minting a token. The nearest-rank
-p99 includes failed and timed-out reads. Use the
+p99 includes all 100 samples per condition, including failed and timed-out reads. Use the
 success count alongside it. An interrupted batch produces no measurement.
 This fixture characterizes one workload. Release qualification also requires
 a matched baseline, the full dependency matrix and budgets fixed in advance.

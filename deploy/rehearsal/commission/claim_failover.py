@@ -14,7 +14,7 @@ import subprocess
 import time
 
 import qualify_kind as diagnostic
-from read_smoke import TXN
+from read_smoke import LATENCY_ATTEMPTS, LATENCY_CONCURRENCY, LATENCY_SPACING_NS, PAUSED_BATCH_SIZE, TXN
 
 commission = diagnostic.commission
 
@@ -149,17 +149,24 @@ def _read(kube, fixture, uids, digest, *options, timeout=45):
     return None
 
 
-def read_latency(kube, fixture, uids, digest):
-    """Allowlist public observations and recompute p99 over every scheduled attempt."""
+def read_latency(kube, fixture, uids, digest, *, paused=False):
+    """Only terminal outcomes and their durations can leave the checker."""
+    options = ("--paused-batch",) if paused else ()
     payload, _ = diagnostic.commissioned_client(
-        kube, fixture, uids, "--record-body-sha256", digest, "--sample-read-latency", timeout=180
+        kube, fixture, uids, "--record-body-sha256", digest, "--sample-read-latency", *options, timeout=180
     )
     _require(isinstance(payload, dict) and payload.keys() == {"samples"})
     samples = payload["samples"]
-    _require(isinstance(samples, list) and len(samples) == 100)
+    _require(isinstance(samples, list) and len(samples) == (PAUSED_BATCH_SIZE if paused else LATENCY_ATTEMPTS))
     for row in samples:
         _require(isinstance(row, list) and len(row) == 2 and type(row[0]) is int
                  and 0 < row[0] <= 180_000_000_000 and row[1] in ("ok", "failed", "timeout"))
+    return samples
+
+
+def _summary(samples):
+    # Take the nearest rank over all outcomes, never a percentile of percentiles.
+    _require(len(samples) == LATENCY_ATTEMPTS == 100)
     durations = sorted(row[0] for row in samples)
     return {"samples": samples, "successes": sum(row[1] == "ok" for row in samples),
             "p99_ns": durations[98]}
@@ -183,50 +190,64 @@ def run(kube, fixture, uids, *, measure_latency=False):
         measurements = {}
         if measure_latency:
             stage = "healthy read latency"
-            measurements["normal"] = read_latency(kube, fixture, uids, digest)
+            measurements["normal"] = _summary(read_latency(kube, fixture, uids, digest))
+        # A paused process cannot drain the listener's bounded accept queue.
+        # Re-establish identity, reachability and recovery around every batch.
+        batches = LATENCY_ATTEMPTS // PAUSED_BATCH_SIZE if measure_latency else 1
         served = recovered = 0
         for role, target in targets.items():
             node, task = target
-            stage = "task identity before pause"
-            _require(target == _target(ns, nodes, uids, role) and _state(target) == "RUNNING")
-            paused_or_ambiguous = True
-            try:
-                stage = "pause"
+            samples, during, after = [], [], []
+            for _ in range(batches):
+                stage = "task identity before pause"
+                _require(target == _target(ns, nodes, uids, role) and _state(target) == "RUNNING")
+                paused_or_ambiguous = True
                 try:
-                    _tasks(node, "pause", task)
-                except subprocess.TimeoutExpired:
-                    raise
-                except Exception:
-                    paused_or_ambiguous = _state(target) != "RUNNING"
-                    raise
-                stage = "paused service"
-                _check(ns, role, target, True)
-                _require(all(_state(other) == "RUNNING" for other in targets.values() if other != target))
-                stage = "read during pause"
-                served += _read(kube, fixture, uids, digest) is not None
-                if measure_latency:
-                    stage = "read latency during verified pause"
-                    measurements[role] = read_latency(kube, fixture, uids, digest)
-                _require(all(_state(other) == "RUNNING" for other in targets.values() if other != target))
-                _check(ns, role, target, True)
-            finally:
-                # A timed-out or ambiguous pause can have taken effect. Always
-                # attempt to resume unless pause failed synchronously and CRI
-                # confirms the task is still RUNNING.
-                if paused_or_ambiguous:
-                    previous, stage = stage, "resume"
-                    _tasks(node, "resume", task)
-                    stage = previous
-            stage = "restored service"
-            _check(ns, role, target, False)
-            _require(target == _target(ns, nodes, uids, role))
-            stage = "read after resume"
-            recovered += _read(kube, fixture, uids, digest) is not None
+                    stage = "pause"
+                    try:
+                        _tasks(node, "pause", task)
+                    except subprocess.TimeoutExpired:
+                        raise
+                    except Exception:
+                        paused_or_ambiguous = _state(target) != "RUNNING"
+                        raise
+                    stage = "paused service"
+                    _check(ns, role, target, True)
+                    _require(all(_state(other) == "RUNNING" for other in targets.values() if other != target))
+                    stage = "read during pause"
+                    during.append(_read(kube, fixture, uids, digest) is not None)
+                    if measure_latency:
+                        stage = "read latency during verified pause"
+                        samples.extend(read_latency(kube, fixture, uids, digest, paused=True))
+                    stage = "other replica states after reads"
+                    _require(all(_state(other) == "RUNNING" for other in targets.values() if other != target))
+                    stage = "paused TLS probe after reads"
+                    _check(ns, role, target, True)
+                finally:
+                    # A timed-out or ambiguous pause can have taken effect. Always
+                    # attempt to resume unless pause failed synchronously and CRI
+                    # confirms the task is still RUNNING.
+                    if paused_or_ambiguous:
+                        previous, stage = stage, "resume"
+                        _tasks(node, "resume", task)
+                        stage = previous
+                stage = "restored service"
+                _check(ns, role, target, False)
+                _require(target == _target(ns, nodes, uids, role))
+                stage = "read after resume"
+                after.append(_read(kube, fixture, uids, digest) is not None)
+            # Each replica counts only if every one of its probes succeeded.
+            served += all(during)
+            recovered += all(after)
+            if measure_latency:
+                measurements[role] = _summary(samples)
         result = {"scope": "single-wal-pause", "replicas_exercised": len(targets),
                 "reads_during_pause": served, "reads_after_resume": recovered}
         if measure_latency:
             result["read_latency"] = {
-                "profile": "fresh-root-session-seeded-read", "concurrency": 4, "spacing_ns": 1_150_000_000,
+                "profile": "fresh-root-session-seeded-read", "concurrency": LATENCY_CONCURRENCY,
+                "spacing_ns": LATENCY_SPACING_NS, "paused_batches_per_replica": batches,
+                "samples_per_pause": PAUSED_BATCH_SIZE,
                 "conditions": measurements,
             }
         return result
