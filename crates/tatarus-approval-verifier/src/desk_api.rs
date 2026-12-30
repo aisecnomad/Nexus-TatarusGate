@@ -130,11 +130,9 @@ impl DeskApi {
     {
         let (mut parts, body) = request.into_parts();
         strip_untrusted_headers(&mut parts.headers, &[]);
-        let path = parts.uri.path().to_owned();
-        let segments: Vec<&str> = path
-            .split('/')
-            .filter(|segment| !segment.is_empty())
-            .collect();
+        let Some(segments) = parse_path_segments(&parts.uri) else {
+            return error(StatusCode::NOT_FOUND, "no_such_route");
+        };
         let caller = peer.spiffe_id();
         if self.holds_two_roles(caller) {
             return error(StatusCode::FORBIDDEN, "caller_not_allowed");
@@ -313,7 +311,53 @@ where
                 error(StatusCode::BAD_REQUEST, "body_unreadable")
             }
         })?;
-    serde_json::from_slice(&bytes).map_err(|_| error(StatusCode::BAD_REQUEST, "malformed"))
+    parse_json_object(&bytes).map_err(|()| error(StatusCode::BAD_REQUEST, "malformed"))
+}
+
+/// Splits a request URI path into exact non-empty segments, rejecting query
+/// strings, missing leading slashes, double slashes (`//`), and trailing
+/// slashes.
+pub(crate) fn parse_path_segments(uri: &http::Uri) -> Option<Vec<&str>> {
+    if uri.query().is_some() {
+        return None;
+    }
+    let path = uri.path();
+    let stripped = path.strip_prefix('/')?;
+    if stripped.is_empty() {
+        return None;
+    }
+    let segments: Vec<&str> = stripped.split('/').collect();
+    if segments.iter().any(|segment| segment.is_empty()) {
+        return None;
+    }
+    Some(segments)
+}
+
+/// Reads `bytes` as one JSON object into `T`, refusing positional JSON arrays,
+/// non-object roots, and trailing bytes.
+fn parse_json_object<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ()> {
+    struct ObjectOnly<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for ObjectOnly<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    use serde::Deserializer as _;
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let value = de
+        .deserialize_map(ObjectOnly(std::marker::PhantomData))
+        .map_err(|_| ())?;
+    de.end().map_err(|_| ())?;
+    Ok(value)
 }
 
 /// A JSON answer.
@@ -336,4 +380,56 @@ pub(crate) fn error(status: StatusCode, code: &str) -> Response<Full<Bytes>> {
         http::HeaderValue::from_static("application/json"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_path_segments_accepts_canonical_paths_and_rejects_anomalies() {
+        let valid = "/v1/tickets/apr-00000000-0000-4000-8000-000000000001/page"
+            .parse::<http::Uri>()
+            .unwrap();
+        assert_eq!(
+            parse_path_segments(&valid),
+            Some(vec![
+                "v1",
+                "tickets",
+                "apr-00000000-0000-4000-8000-000000000001",
+                "page"
+            ])
+        );
+        for bad in [
+            "/",
+            "/v1//tickets",
+            "/v1/tickets/",
+            "/v1/tickets?extra=1",
+            "/v1/enrolments?",
+        ] {
+            let uri = bad.parse::<http::Uri>().unwrap();
+            assert_eq!(parse_path_segments(&uri), None, "must reject {bad}");
+        }
+        assert!("v1/tickets".parse::<http::Uri>().is_err());
+    }
+
+    #[test]
+    fn parse_json_object_rejects_arrays_primitives_and_trailing_tokens() {
+        let ok: ChallengeRequest =
+            parse_json_object(br#"{"rule":"platform::a","decision":"approve"}"#).unwrap();
+        assert_eq!(ok.rule, "platform::a");
+        for bad in [
+            br#"["platform::a","approve"]"#.as_slice(),
+            br#"{"rule":"platform::a","decision":"approve"} trailing"#.as_slice(),
+            br#"{"rule":"platform::a","decision":"approve"}{}"#.as_slice(),
+            br#""just-a-string""#.as_slice(),
+            br#"null"#.as_slice(),
+            br#"123"#.as_slice(),
+        ] {
+            assert!(
+                parse_json_object::<ChallengeRequest>(bad).is_err(),
+                "must reject malformed root/trailing input"
+            );
+        }
+    }
 }

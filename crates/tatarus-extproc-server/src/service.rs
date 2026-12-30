@@ -1049,19 +1049,36 @@ impl<G: Gateway> Stream<G> {
                     trailer = ?kept,
                     "a request trailer Envoy keeps from a processor; call refused unsent"
                 );
-                if let Some((sent, _hooks)) = self.sent.take() {
-                    let (mut refused, record) = sent.not_sent().await.into_parts();
-                    if let Some(debt) = refused.take_debt() {
-                        self.server.gateway.settle(debt);
-                    }
-                    self.server.gateway.outcome_recorded(record);
-                }
-                Step::Last(immediate(
-                    &EnvoyImmediateResponse::from_refusal(Refusal::new(
-                        Reason::MalformedRequest,
-                        Stage::Validate,
-                    )),
-                    self.request_id.as_ref(),
+                let unrecorded = if let Some((sent, _hooks)) = self.sent.take() {
+                    let operation = sent.operation().clone();
+                    let gateway = Arc::clone(&self.server.gateway);
+                    let task = tokio::spawn(async move {
+                        let (mut refused, record) = sent.not_sent().await.into_parts();
+                        let receipt_unrecorded = refused
+                            .take_debt()
+                            .is_some_and(|debt| !gateway.settle_with_receipt(debt));
+                        let unrecorded =
+                            receipt_unrecorded || matches!(&record, OutcomeRecord::Unrecorded(_));
+                        gateway.outcome_recorded(record);
+                        unrecorded
+                    });
+                    let failed = task.await.unwrap_or_else(|error| {
+                        tracing::error!(%error, operation = %operation, "recording an unsent call failed");
+                        true
+                    });
+                    failed.then_some(operation)
+                } else {
+                    None
+                };
+                Step::Last(reported(
+                    immediate(
+                        &EnvoyImmediateResponse::from_refusal(Refusal::new(
+                            Reason::MalformedRequest,
+                            Stage::Validate,
+                        )),
+                        self.request_id.as_ref(),
+                    ),
+                    unrecorded.as_ref(),
                 ))
             }
         }
@@ -1280,12 +1297,20 @@ impl<G: Gateway> Stream<G> {
         drop(self.waiting.take());
         if let Some((sent, _hooks)) = self.sent.take() {
             // Forwarded, and the stream ended before the response: the
-            // backend may or may not have acted.
-            let (mut refused, record) = sent.no_answer().await.into_parts();
-            if let Some(debt) = refused.take_debt() {
-                self.server.gateway.settle(debt);
+            // backend may or may not have acted. Detach so outer cancellation
+            // cannot drop outcome recording.
+            let operation = sent.operation().clone();
+            let gateway = Arc::clone(&self.server.gateway);
+            let task = tokio::spawn(async move {
+                let (mut refused, record) = sent.no_answer().await.into_parts();
+                if let Some(debt) = refused.take_debt() {
+                    gateway.settle_with_receipt(debt);
+                }
+                gateway.outcome_recorded(record);
+            });
+            if let Err(error) = task.await {
+                tracing::error!(%error, operation = %operation, "recording an abandoned backend outcome failed");
             }
-            self.server.gateway.outcome_recorded(record);
         }
         if let Some(sender) = self.sender.take() {
             sender.finish(status).await;

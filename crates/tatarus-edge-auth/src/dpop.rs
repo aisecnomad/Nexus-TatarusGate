@@ -24,7 +24,7 @@ use serde::Deserialize;
 use tatarus_core::limits::implementation::PROOF_MAX_AGE;
 use tatarus_core::{KeyId, UnixMillis};
 use tatarus_crypto::jws::{JwsError, split_compact, verify_compact_pinned};
-use tatarus_crypto::{PublicKey, b64url_encode, sha256};
+use tatarus_crypto::{PublicKey, b64url_encode, constant_time_eq, sha256};
 
 use crate::json::{numeric_date_member, parse_object, string_member};
 use crate::uri::HttpsUri;
@@ -241,7 +241,12 @@ pub fn verify_proof(
     if issued_at > now.plus(MAX_PROOF_AHEAD) || issued_at < now.minus(PROOF_MAX_AGE) {
         return Err(ProofRefusal::OutOfWindow);
     }
-    if claims.ath.as_deref() != Some(token_hash(request.access_token).as_str()) {
+    let expected_ath = token_hash(request.access_token);
+    if !claims
+        .ath
+        .as_deref()
+        .is_some_and(|presented| constant_time_eq(presented.as_bytes(), expected_ath.as_bytes()))
+    {
         return Err(ProofRefusal::WrongTokenHash);
     }
     Ok(VerifiedProof {
