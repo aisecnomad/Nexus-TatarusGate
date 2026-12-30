@@ -549,6 +549,8 @@ pub struct World {
     pub registry_version: u64,
     pub authority: Mutex<Authority>,
     pub replica: Arc<Mutex<Replica>>,
+    /// Distinct consumer of the signed feed used at the mint boundary.
+    pub mint_view: Arc<tatarus_tokend::ReplicaView>,
     pub pki: Pki,
     pub replicas: Arc<Replicas>,
     pub clock: Arc<ManualClock>,
@@ -581,9 +583,8 @@ impl World {
         Self::new_at(NOW)
     }
 
-    /// Generate Registry, catalog and policy inputs at an explicit time.
-    /// The scripted WAL transport retains its fixed test clock; exporters create
-    /// their own current transport identities instead of using that harness.
+    /// Generate Registry, catalog, policy and WAL inputs at one explicit time.
+    /// Subprocess tests use a recent issue time for peers running SystemClock.
     pub fn new_at(now: UnixMillis) -> Self {
         let dir = TempDir::new().unwrap();
         let clock = Arc::new(ManualClock::new(now));
@@ -654,24 +655,28 @@ impl World {
             signing_key_from_seed(&FRESHNESS_SEED).unwrap(),
         )
         .unwrap();
-        let mut replica = Replica::new(
-            CLUSTER,
-            signing_key_from_seed(&ENTRY_SEED).unwrap().public_key(),
-            signing_key_from_seed(&FRESHNESS_SEED).unwrap().public_key(),
-        )
-        .unwrap();
-        let now_ms = u64::try_from(now.0).unwrap();
-        replica
-            .apply_heartbeat(
-                &authority.heartbeat(now_ms).unwrap(),
-                now_ms,
-                Instant::now(),
+        let subscriber = || {
+            Replica::new(
+                CLUSTER,
+                signing_key_from_seed(&ENTRY_SEED).unwrap().public_key(),
+                signing_key_from_seed(&FRESHNESS_SEED).unwrap().public_key(),
             )
+            .unwrap()
+        };
+        let mut replica = subscriber();
+        let mint_view = Arc::new(tatarus_tokend::ReplicaView::new(subscriber()));
+        let now_ms = u64::try_from(now.0).unwrap();
+        let heartbeat = authority.heartbeat(now_ms).unwrap();
+        replica
+            .apply_heartbeat(&heartbeat, now_ms, Instant::now())
+            .unwrap();
+        mint_view
+            .apply_heartbeat(&heartbeat, now_ms, Instant::now())
             .unwrap();
 
         // The WAL replicas and the node that signs for this gateway.
-        let pki = Pki::new(KeyCustody::Hardware);
-        let replicas = Replicas::new(vec![Mode::Ack, Mode::Ack, Mode::Ack]);
+        let pki = Pki::new_at(KeyCustody::Hardware, now);
+        let replicas = Replicas::new_at(vec![Mode::Ack, Mode::Ack, Mode::Ack], now);
 
         // Transport identities: the agent's certificate names its pod.
         let ca = DevCa::generate(&domain()).unwrap();
@@ -702,6 +707,7 @@ impl World {
             registry_version: 1,
             authority: Mutex::new(authority),
             replica: Arc::new(Mutex::new(replica)),
+            mint_view,
             pki,
             replicas,
             clock,
@@ -1178,6 +1184,9 @@ impl World {
         self.clock.advance(Duration::from_millis(1));
         let now_ms = u64::try_from(self.clock.now().0).unwrap();
         let heartbeat = self.authority.lock().unwrap().heartbeat(now_ms).unwrap();
+        self.mint_view
+            .apply_heartbeat(&heartbeat, now_ms, Instant::now())
+            .unwrap();
         self.replica
             .lock()
             .unwrap()
@@ -1193,13 +1202,14 @@ impl World {
         let record = authority.kill(kill).unwrap();
         let mut replica = self.replica.lock().unwrap();
         replica.apply_entry(&record).unwrap();
+        self.mint_view.apply_entry(&record).unwrap();
         let now_ms = u64::try_from(self.now.0).unwrap().saturating_add(1_000);
+        let heartbeat = authority.heartbeat(now_ms).unwrap();
+        self.mint_view
+            .apply_heartbeat(&heartbeat, now_ms, Instant::now())
+            .unwrap();
         replica
-            .apply_heartbeat(
-                &authority.heartbeat(now_ms).unwrap(),
-                now_ms,
-                Instant::now(),
-            )
+            .apply_heartbeat(&heartbeat, now_ms, Instant::now())
             .unwrap();
     }
 }

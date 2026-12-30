@@ -35,9 +35,10 @@ pub use auth::{
 pub use broker::{
     ApprovalHasher, CredentialReleaseRequest, DEFAULT_VAULT_RETRY_AFTER_SECS, ExternalVaultPort,
     InMemoryExternalVault, MAX_MODEL_LEASES, MAX_SINGLE_USE_PROOF_LIFETIME,
-    MAX_TRACKED_CALL_HANDLES, MAX_TRACKED_PER_TENANT, MODEL_ROUTE_OUTAGE_LEASE, RawVaultReply,
-    ReleaseOutcome, RouteKind, StoredVaultSecret, VAULT_DEADLINE, VaultBroker, VaultDenyReason,
-    VaultError, VaultOutage, VerifiedCredentialReleaseRequest,
+    MAX_TRACKED_CALL_HANDLES, MAX_TRACKED_PER_TENANT, MODEL_ROUTE_OUTAGE_LEASE,
+    PendingVaultRelease, RawVaultReply, ReleaseOutcome, RouteKind, StoredVaultSecret,
+    VAULT_DEADLINE, VaultBroker, VaultDenyReason, VaultError, VaultOutage,
+    VerifiedCredentialReleaseRequest,
 };
 pub use credential::{
     CredentialError, CredentialKind, DEFAULT_MAX_CREDENTIAL_TTL, EgressCredential,

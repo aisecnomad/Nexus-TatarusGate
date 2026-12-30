@@ -19,7 +19,7 @@ use common::deployment::{
 };
 use common::envoy::{
     Harness, check_request, eventually, request_body, request_headers, response_body,
-    response_headers, tag_of,
+    response_headers, response_headers_entries, tag_of,
 };
 use tatarus_canon::Value;
 use tatarus_core::{Outcome, RouteId, UnixMillis};
@@ -1390,5 +1390,114 @@ async fn one_caller_is_answered_at_most_120_times_a_minute() {
     let (status, body) = answered(&mut envoy, &world, &headers, &discover).await;
     assert_eq!(status, 429);
     assert_eq!(refusal_reason(&body), "rate_limited");
+    harness.stop().await;
+}
+
+/// Signed `RouteBehaviour` widens an opted-in `batched_reads` read tool up to its
+/// signed `max_identical_calls` ceiling, enforces that signed ceiling, and
+/// `RouteResponse::read` rejects duplicate `content-type` or `content-encoding`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_behaviour_loosens_reads_only_and_response_rejects_ambiguous_headers() {
+    let mut world = World::new();
+    world.route_behaviour = Some(tatarus_registry::RouteBehaviour {
+        max_identical_calls: Some(4),
+        max_calls_per_window: Some(12),
+        ..tatarus_registry::RouteBehaviour::default()
+    });
+    let token = world.credential();
+    let (harness, gateway) = serve(&mut world, Some(600)).await;
+    let mut file = world.registry_file(Some(600));
+    file.version = file.version.saturating_add(1);
+    let read_tool = file
+        .backends
+        .iter_mut()
+        .flat_map(|backend| backend.tools.iter_mut())
+        .find(|tool| tool.name.as_str() == READ_TOOL)
+        .unwrap();
+    *read_tool = read_tool.clone().with_batched_reads();
+    world.reload_registry(&gateway, &file);
+
+    let mut envoy = harness.envoy().await;
+    let session = session_of(&mut envoy, &world, &token).await;
+
+    // Identical read succeeds up to 4 times under the signed loosened profile.
+    for id in 1..=4 {
+        let (_response, tag) = admitted(&mut envoy, &world, &token, &session).await;
+        let mut stream = envoy.process().await;
+        stream.send(&request_headers(&tag, "/mcp")).await;
+        continued_request_headers(stream.next().await.expect("a headers response"));
+        stream
+            .send(&request_body(&tools_call(READ_TOOL, "inv-2026-001", id)))
+            .await;
+        replaced(stream.next().await.expect("a body response"));
+        stream.send(&response_headers("200")).await;
+        continued_response_headers(stream.next().await.expect("a response headers response"));
+        stream
+            .send(&response_body(&backend_result(id, false)))
+            .await;
+        released_body(stream.next().await.expect("a response body response"));
+        assert_eq!(stream.finish().await, 0);
+    }
+
+    // Backend response carrying duplicate content-type is withheld cleanly (503).
+    let (_response, tag) = admitted(&mut envoy, &world, &token, &session).await;
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    continued_request_headers(stream.next().await.expect("a headers response"));
+    stream
+        .send(&request_body(&tools_call(READ_TOOL, "inv-2026-002", 5)))
+        .await;
+    replaced(stream.next().await.expect("a body response"));
+    stream
+        .send(&response_headers_entries(
+            "200",
+            &[
+                ("content-type", "application/json"),
+                ("content-type", "text/plain"),
+            ],
+        ))
+        .await;
+    continued_response_headers(stream.next().await.expect("a response headers response"));
+    stream.send(&response_body(&backend_result(5, false))).await;
+    let (status, _) = immediate_status(&stream.next().await.expect("a response body response"));
+    assert_eq!(status, 503);
+    assert_eq!(stream.finish().await, 0);
+
+    // Response carrying content-encoding is likewise withheld (503).
+    let (_response, tag) = admitted(&mut envoy, &world, &token, &session).await;
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    continued_request_headers(stream.next().await.expect("a headers response"));
+    stream
+        .send(&request_body(&tools_call(READ_TOOL, "inv-2026-003", 6)))
+        .await;
+    replaced(stream.next().await.expect("a body response"));
+    stream
+        .send(&response_headers_entries(
+            "200",
+            &[
+                ("content-type", "application/json"),
+                ("content-encoding", "gzip"),
+            ],
+        ))
+        .await;
+    continued_response_headers(stream.next().await.expect("a response headers response"));
+    stream.send(&response_body(&backend_result(6, false))).await;
+    let (status, _) = immediate_status(&stream.next().await.expect("a response body response"));
+    assert_eq!(status, 503);
+    assert_eq!(stream.finish().await, 0);
+
+    // The 5th identical call to inv-2026-001 hits max_identical_calls = 4 and fails closed (403).
+    let (_response, tag) = admitted(&mut envoy, &world, &token, &session).await;
+    let mut stream = envoy.process().await;
+    stream.send(&request_headers(&tag, "/mcp")).await;
+    continued_request_headers(stream.next().await.expect("a headers response"));
+    stream
+        .send(&request_body(&tools_call(READ_TOOL, "inv-2026-001", 7)))
+        .await;
+    let (status, body) = immediate_status(&stream.next().await.expect("a body response"));
+    assert_eq!(status, 403, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(stream.finish().await, 0);
+
     harness.stop().await;
 }

@@ -188,12 +188,24 @@ const WRITER: &str = "SELECT ssl AND version = 'TLSv1.3' AND client_dn IS NOT NU
     AND COALESCE(has_function_privilege(current_user,
         to_regprocedure('tatarus_proof.advance_authenticator_counter(text,bytea,bigint)'),
         'EXECUTE'), false) = $3::bool
+    AND ($1::bool OR NOT COALESCE(has_function_privilege(current_user,
+        to_regprocedure('tatarus_proof.consume_federated(bytea,bigint)'),
+        'EXECUTE'), false))
+    AND ($1::bool OR NOT COALESCE(has_function_privilege(current_user,
+        to_regprocedure('tatarus_proof.reserve_mint(bytea,bytea,bytea,bytea,numeric,numeric,bigint,bigint)'),
+        'EXECUTE'), false))
     AND NOT has_function_privilege(current_user, 'tatarus_proof.collect(bigint)', 'EXECUTE')
     AND NOT has_schema_privilege(current_user, 'tatarus_proof', 'CREATE')
     AND NOT has_table_privilege(current_user, 'tatarus_proof.nonce', 'DELETE,TRUNCATE,TRIGGER')
     AND NOT has_table_privilege(current_user, 'tatarus_proof.collection', 'DELETE,TRUNCATE,TRIGGER')
     AND NOT has_any_column_privilege(current_user, 'tatarus_proof.nonce', 'SELECT,INSERT,UPDATE,REFERENCES')
     AND NOT has_any_column_privilege(current_user, 'tatarus_proof.collection', 'SELECT,INSERT,UPDATE,REFERENCES')
+    AND NOT COALESCE(has_table_privilege(current_user, to_regclass('tatarus_proof.limited_mint'), 'DELETE,TRUNCATE,TRIGGER'), false)
+    AND NOT COALESCE(has_any_column_privilege(current_user, to_regclass('tatarus_proof.limited_mint'), 'SELECT,INSERT,UPDATE,REFERENCES'), false)
+    AND NOT COALESCE(has_table_privilege(current_user, to_regclass('tatarus_proof.grant_debit'), 'DELETE,TRUNCATE,TRIGGER'), false)
+    AND NOT COALESCE(has_any_column_privilege(current_user, to_regclass('tatarus_proof.grant_debit'), 'SELECT,INSERT,UPDATE,REFERENCES'), false)
+    AND NOT COALESCE(has_table_privilege(current_user, to_regclass('tatarus_proof.authenticator_counter'), 'DELETE,TRUNCATE,TRIGGER'), false)
+    AND NOT COALESCE(has_any_column_privilege(current_user, to_regclass('tatarus_proof.authenticator_counter'), 'SELECT,INSERT,UPDATE,REFERENCES'), false)
     FROM pg_catalog.pg_stat_ssl JOIN pg_catalog.pg_roles r ON r.rolname = current_user
     WHERE pid = pg_catalog.pg_backend_pid()";
 

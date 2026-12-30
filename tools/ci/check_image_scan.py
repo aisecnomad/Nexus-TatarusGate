@@ -113,8 +113,8 @@ def load_exceptions(
     return envoy_indexed, base_indexed, pin
 
 
-def _read_envoy_pin_stdlib(text: str) -> str:
-    """Minimal strict parser for `images.envoy` when PyYAML is absent."""
+def _read_image_pin_stdlib(text: str, image_key: str) -> str:
+    """Minimal strict parser for `images.<image_key>` when PyYAML is absent."""
     in_images = False
     images_indent: int | None = None
     found: str | None = None
@@ -143,30 +143,34 @@ def _read_envoy_pin_stdlib(text: str) -> str:
             continue
         key, _, rest = stripped.partition(":")
         key = key.strip()
-        if key != "envoy":
+        if key != image_key:
             continue
-        require(found is None, "duplicate images.envoy in values.yaml")
+        require(found is None, f"duplicate images.{image_key} in values.yaml")
         val = rest.strip()
         if val.startswith(("'", '"')):
             quote = val[0]
             end = val.find(quote, 1)
-            require(end > 0, "unterminated quote in images.envoy")
+            require(end > 0, f"unterminated quote in images.{image_key}")
             trailing = val[end + 1 :].strip()
-            require(not trailing or trailing.startswith("#"), "unexpected trailing tokens in images.envoy")
+            require(not trailing or trailing.startswith("#"), f"unexpected trailing tokens in images.{image_key}")
             found = val[1:end]
         else:
             found = val.split("#", 1)[0].strip()
-    require(found is not None, "missing images.envoy in values.yaml")
+    require(found is not None, f"missing images.{image_key} in values.yaml")
     return found
 
 
-def read_envoy_pin(values_path: Path) -> str:
-    require(not values_path.is_symlink() and values_path.is_file(), "invalid envoy values.yaml path")
+def _read_envoy_pin_stdlib(text: str) -> str:
+    return _read_image_pin_stdlib(text, "envoy")
+
+
+def read_image_pin(values_path: Path, image_key: str) -> str:
+    require(not values_path.is_symlink() and values_path.is_file(), f"invalid {image_key} values.yaml path")
     text = values_path.read_text(encoding="utf-8")
     try:
         import yaml  # type: ignore[import-not-found]
     except ModuleNotFoundError:
-        envoy = _read_envoy_pin_stdlib(text)
+        pinned = _read_image_pin_stdlib(text, image_key)
     else:
         class _UniqueKeyLoader(yaml.SafeLoader):
             pass
@@ -188,12 +192,20 @@ def read_envoy_pin(values_path: Path) -> str:
         require(isinstance(parsed, dict), "invalid values.yaml root")
         images = parsed.get("images")
         require(isinstance(images, dict), "missing images map in values.yaml")
-        envoy = images.get("envoy")
+        pinned = images.get(image_key)
     require(
-        isinstance(envoy, str) and IMAGE_PIN_RE.fullmatch(envoy) is not None,
-        "images.envoy in values.yaml must be pinned by sha256 digest",
+        isinstance(pinned, str) and IMAGE_PIN_RE.fullmatch(pinned) is not None,
+        f"images.{image_key} in values.yaml must be pinned by sha256 digest",
     )
-    return envoy
+    return pinned
+
+
+def read_envoy_pin(values_path: Path) -> str:
+    return read_image_pin(values_path, "envoy")
+
+
+def read_opa_pin(values_path: Path) -> str:
+    return read_image_pin(values_path, "opa")
 
 
 def validate_database(database: Path, now: datetime) -> tuple[dict, str, datetime]:
@@ -361,6 +373,77 @@ def check_envoy_report(
     return row, safe
 
 
+def check_opa_report(
+    opa_scan: Path,
+    opa_values: Path,
+    opa_manifest_digest: str | None,
+    opa_config_digest: str | None,
+    updated: datetime,
+    now: datetime,
+) -> tuple[dict, bool]:
+    pinned_ref = read_opa_pin(opa_values)
+    repo, _pinned_digest = pinned_ref.split("@", 1)
+    report, pin = read_measurement(opa_scan, None)
+    results = validate_report_envelope(report, updated, now, "opa")
+
+    metadata = report.get("Metadata")
+    require(isinstance(metadata, dict), "opa: missing Metadata")
+    image_id = metadata.get("ImageID")
+    require(
+        isinstance(image_id, str) and DIGEST_RE.fullmatch(image_id) is not None,
+        "opa: missing or invalid Metadata.ImageID",
+    )
+    if opa_config_digest is not None:
+        require(
+            DIGEST_RE.fullmatch(opa_config_digest) is not None,
+            "invalid --opa-config-digest",
+        )
+        require(
+            image_id == opa_config_digest,
+            f"opa: Metadata.ImageID ({image_id}) does not match expected config digest ({opa_config_digest})",
+        )
+    repo_digests = metadata.get("RepoDigests") or []
+    require(isinstance(repo_digests, list), "opa: invalid Metadata.RepoDigests")
+    short_repo = repo.removeprefix("docker.io/")
+    allowed_refs = {pinned_ref, f"{short_repo}@{_pinned_digest}"}
+    if opa_manifest_digest is not None:
+        require(
+            DIGEST_RE.fullmatch(opa_manifest_digest) is not None,
+            "invalid --opa-manifest-digest",
+        )
+        allowed_refs.add(f"{repo}@{opa_manifest_digest}")
+        allowed_refs.add(f"{short_repo}@{opa_manifest_digest}")
+    artifact_name = report.get("ArtifactName")
+    matched = any(ref in allowed_refs for ref in repo_digests) or (
+        isinstance(artifact_name, str) and artifact_name in allowed_refs
+    )
+    require(
+        matched,
+        f"opa: scan subject ({artifact_name!r}, {repo_digests!r}) does not match pinned {pinned_ref}",
+    )
+
+    go_results = [
+        row
+        for row in results
+        if row.get("Class") == "lang-pkgs"
+        and row.get("Type") == "gobinary"
+        and isinstance(row.get("Target"), str)
+        and row["Target"].lstrip("/") == "opa"
+    ]
+    require(len(go_results) == 1, "opa: Go binary dependency inventory (/opa) was not scanned")
+
+    # Zero exceptions are permitted on the OPA sidecar image.
+    counts, _applied, safe = tally_findings(results, exceptions=None)
+    row = {
+        "pinned_image": pinned_ref,
+        "image_config_digest": image_id,
+        "scan_sha256": pin,
+        "findings": {key: counts[key] for key in sorted(SEVERITIES)},
+        "no_high_or_critical": safe,
+    }
+    return row, safe
+
+
 def check(
     distribution: Path,
     scans: Path,
@@ -371,6 +454,10 @@ def check(
     envoy_values: Path | None = None,
     envoy_manifest_digest: str | None = None,
     envoy_config_digest: str | None = None,
+    opa_scan: Path | None = None,
+    opa_values: Path | None = None,
+    opa_manifest_digest: str | None = None,
+    opa_config_digest: str | None = None,
     exceptions_path: Path | None = None,
 ) -> dict:
     manifest, distribution_pin = read_measurement(distribution / "distribution.json", None)
@@ -494,6 +581,27 @@ def check(
         rows["envoy"] = envoy_row
         passed = passed and envoy_safe
 
+    requires_opa = "opa_image" in manifest
+    if requires_opa or opa_scan is not None or opa_values is not None:
+        require(
+            opa_scan is not None and opa_values is not None,
+            "both --opa-scan and --opa-values are required when OPA is pinned or scanned",
+        )
+        require(
+            opa_manifest_digest is not None and opa_config_digest is not None,
+            "both --opa-manifest-digest and --opa-config-digest are required when scanning OPA",
+        )
+        opa_row, opa_safe = check_opa_report(
+            opa_scan,
+            opa_values,
+            opa_manifest_digest,
+            opa_config_digest,
+            updated,
+            now,
+        )
+        rows["opa"] = opa_row
+        passed = passed and opa_safe
+
     summary = {
         "schema": "tatarusgate/engineering-image-scan/v1",
         "release_authorized": False,
@@ -520,6 +628,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--envoy-values", type=Path, default=None)
     parser.add_argument("--envoy-manifest-digest", default=None)
     parser.add_argument("--envoy-config-digest", default=None)
+    parser.add_argument("--opa-scan", type=Path, default=None)
+    parser.add_argument("--opa-values", type=Path, default=None)
+    parser.add_argument("--opa-manifest-digest", default=None)
+    parser.add_argument("--opa-config-digest", default=None)
     parser.add_argument("--exceptions", type=Path, default=None)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -534,6 +646,10 @@ def main(argv: list[str] | None = None) -> int:
             envoy_values=args.envoy_values,
             envoy_manifest_digest=args.envoy_manifest_digest,
             envoy_config_digest=args.envoy_config_digest,
+            opa_scan=args.opa_scan,
+            opa_values=args.opa_values,
+            opa_manifest_digest=args.opa_manifest_digest,
+            opa_config_digest=args.opa_config_digest,
             exceptions_path=args.exceptions,
         )
         with args.output.open("x", encoding="utf-8") as output:

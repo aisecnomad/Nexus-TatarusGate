@@ -129,6 +129,10 @@ impl ApprovalDesk {
         self.tickets.len().saturating_add(self.pending.len())
     }
 
+    pub(crate) fn ticket_state(&self, id: &TicketId) -> Option<&TicketState> {
+        self.tickets.get(id).map(Ticket::state)
+    }
+
     /// Check the service's own route, the current signed Registry and the
     /// immutable ceremony before consuming an intent, ticket or call budget.
     pub(crate) fn check_payment(

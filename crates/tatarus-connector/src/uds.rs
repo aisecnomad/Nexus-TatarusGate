@@ -24,13 +24,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_TYPE};
-use http::{HeaderValue, Method, Request, Response, StatusCode};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
+use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::OperationId;
-use tatarus_crypto::constant_time_eq;
+use tatarus_crypto::{b64url_decode_strict, b64url_encode, constant_time_eq};
 use tatarus_net::{
     ClientError, PeerCredPolicy, ServerLimits, ShutdownReport, UdsClient, UdsError, UdsListener,
     UdsPeer, empty_response, json_response, read_limited_within, serve_uds,
@@ -38,8 +39,8 @@ use tatarus_net::{
 use zeroize::Zeroizing;
 
 use crate::backend::{
-    BackendError, BackendFuture, BackendPort, CommitEvidence, JournalEntry, MemoryBackend,
-    WriteContext,
+    ArrivalAttribution, BackendError, BackendFuture, BackendPort, CommitEvidence, JournalEntry,
+    MemoryBackend, WriteContext,
 };
 use crate::record::{Annotation, IdempotencyKey, NoteId, NoteText, Record, RecordId};
 
@@ -47,6 +48,22 @@ use crate::record::{Annotation, IdempotencyKey, NoteId, NoteText, Record, Record
 /// ([`crate::record::MAX_RECORD_BODY_BYTES`], [`crate::record::MAX_NOTES_PER_RECORD`])
 /// serialises inside it.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// Authenticated connector-to-backend UDS header carrying verified call
+/// attribution (canonical RFC 8785 JSON, strict unpadded base64url).
+pub const ARRIVAL_ATTRIBUTION_HEADER: &str = "x-tatarus-arrival-attribution";
+
+const MAX_ATTRIBUTION_HEADER_BYTES: usize = 2048;
+const ATTRIBUTION_JSON_LIMITS: Limits = Limits::new(1536, 4, 16);
+
+/// Options controlling the backend Unix socket server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackendServerOptions {
+    /// When true, refuse any `GET /records/{id}` or `POST /records/{id}/notes`
+    /// request that does not carry a valid `x-tatarus-arrival-attribution`
+    /// header.
+    pub require_attribution: bool,
+}
 
 /// Why a credential is not acceptable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -128,6 +145,47 @@ struct ErrorBody {
     error: String,
 }
 
+fn encode_attribution_header(
+    attribution: &ArrivalAttribution,
+) -> Result<HeaderValue, BackendError> {
+    let canonical = canonical_bytes_of(attribution).map_err(|_| BackendError::Unavailable)?;
+    if canonical.len() > ATTRIBUTION_JSON_LIMITS.max_bytes {
+        return Err(BackendError::Unavailable);
+    }
+    let encoded = b64url_encode(&canonical);
+    if encoded.len() > MAX_ATTRIBUTION_HEADER_BYTES {
+        return Err(BackendError::Unavailable);
+    }
+    HeaderValue::from_str(&encoded).map_err(|_| BackendError::Unavailable)
+}
+
+fn decode_attribution_header(headers: &HeaderMap) -> Result<Option<ArrivalAttribution>, ()> {
+    let header_name = HeaderName::from_static(ARRIVAL_ATTRIBUTION_HEADER);
+    let mut values = headers.get_all(&header_name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    // Refuse duplicate attribution headers to prevent smuggling or parser drift.
+    if values.next().is_some() {
+        return Err(());
+    }
+    let raw_str = first.to_str().map_err(|_| ())?;
+    if raw_str.is_empty() || raw_str.len() > MAX_ATTRIBUTION_HEADER_BYTES {
+        return Err(());
+    }
+    let decoded = b64url_decode_strict(raw_str).map_err(|_| ())?;
+    if decoded.len() > ATTRIBUTION_JSON_LIMITS.max_bytes {
+        return Err(());
+    }
+    let attribution: ArrivalAttribution =
+        parse_as(&decoded, &ATTRIBUTION_JSON_LIMITS).map_err(|_| ())?;
+    let canonical = canonical_bytes_of(&attribution).map_err(|_| ())?;
+    if canonical.as_slice() != decoded.as_slice() {
+        return Err(());
+    }
+    Ok(Some(attribution))
+}
+
 // ---------------------------------------------------------------------------
 // The backend process
 // ---------------------------------------------------------------------------
@@ -151,10 +209,38 @@ pub async fn serve_backend<S>(
 where
     S: Future<Output = ()>,
 {
+    serve_backend_with_options(
+        listener,
+        policy,
+        limits,
+        store,
+        credential,
+        BackendServerOptions::default(),
+        shutdown,
+    )
+    .await
+}
+
+/// Serves `store` on `listener` with explicit [`BackendServerOptions`].
+///
+/// # Errors
+/// As [`serve_uds`].
+pub async fn serve_backend_with_options<S>(
+    listener: UdsListener,
+    policy: PeerCredPolicy,
+    limits: ServerLimits,
+    store: Arc<MemoryBackend>,
+    credential: Arc<BackendCredential>,
+    options: BackendServerOptions,
+    shutdown: S,
+) -> Result<ShutdownReport, UdsError>
+where
+    S: Future<Output = ()>,
+{
     let handler = move |request: Request<Incoming>, _peer: UdsPeer| {
         let store = store.clone();
         let credential = credential.clone();
-        async move { handle_backend(request, &store, &credential).await }
+        async move { handle_backend(request, &store, &credential, options).await }
     };
     serve_uds(listener, policy, limits, handler, shutdown).await
 }
@@ -163,6 +249,7 @@ async fn handle_backend(
     request: Request<Incoming>,
     store: &Arc<MemoryBackend>,
     credential: &BackendCredential,
+    options: BackendServerOptions,
 ) -> Response<Full<Bytes>> {
     let (parts, body) = request.into_parts();
     let presented = parts
@@ -184,7 +271,16 @@ async fn handle_backend(
             let Ok(id) = RecordId::parse(id) else {
                 return error(StatusCode::BAD_REQUEST, "bad_record_id");
             };
-            at_store(store, move |store| store.read_now(&id)).await
+            let Ok(attribution) = decode_attribution_header(&parts.headers) else {
+                return error(StatusCode::BAD_REQUEST, "bad_attribution");
+            };
+            if options.require_attribution && attribution.is_none() {
+                return error(StatusCode::BAD_REQUEST, "missing_attribution");
+            }
+            at_store(store, move |store| {
+                store.read_attributed_now(&id, attribution.as_ref())
+            })
+            .await
         }
         (&Method::GET, ["commits", operation]) => {
             let Ok(operation) = OperationId::parse(operation) else {
@@ -199,6 +295,12 @@ async fn handle_backend(
             let Ok(id) = RecordId::parse(id) else {
                 return error(StatusCode::BAD_REQUEST, "bad_record_id");
             };
+            let Ok(attribution) = decode_attribution_header(&parts.headers) else {
+                return error(StatusCode::BAD_REQUEST, "bad_attribution");
+            };
+            if options.require_attribution && attribution.is_none() {
+                return error(StatusCode::BAD_REQUEST, "missing_attribution");
+            }
             let deadline = deadline_after(Duration::from_secs(10));
             let Ok(bytes) = read_limited_within(body, MAX_BODY_BYTES, deadline).await else {
                 return error(StatusCode::PAYLOAD_TOO_LARGE, "body");
@@ -206,9 +308,21 @@ async fn handle_backend(
             let Ok(write) = serde_json::from_slice::<WriteBody>(&bytes) else {
                 return error(StatusCode::BAD_REQUEST, "bad_body");
             };
+            if let Some(attr) = &attribution
+                && (attr.operation != write.evidence.operation
+                    || attr.request_digest != write.evidence.request_digest)
+            {
+                return error(StatusCode::BAD_REQUEST, "attribution_mismatch");
+            }
             let context = WriteContext(write.evidence);
             at_store(store, move |store| {
-                store.annotate_now(&id, write.text, write.key, &context)
+                store.annotate_attributed_now(
+                    &id,
+                    write.text,
+                    write.key,
+                    &context,
+                    attribution.as_ref(),
+                )
             })
             .await
         }
@@ -310,7 +424,13 @@ impl UdsBackend {
     /// transport or protocol error when the lookup could not be verified.
     pub async fn commit(&self, operation: &OperationId) -> Result<JournalEntry, BackendError> {
         let entry: JournalEntry = self
-            .call(Method::GET, format!("/commits/{operation}"), None, false)
+            .call(
+                Method::GET,
+                format!("/commits/{operation}"),
+                None,
+                None,
+                false,
+            )
             .await?;
         if entry.evidence.operation != *operation {
             return Err(BackendError::Malformed);
@@ -323,6 +443,7 @@ impl UdsBackend {
         method: Method,
         path: String,
         body: Option<Vec<u8>>,
+        attribution: Option<&ArrivalAttribution>,
         write: bool,
     ) -> Result<T, BackendError> {
         let credential = self
@@ -333,6 +454,12 @@ impl UdsBackend {
             .method(method)
             .uri(path)
             .header(AUTHORIZATION, credential);
+        if let Some(attr) = attribution {
+            request = request.header(
+                HeaderName::from_static(ARRIVAL_ATTRIBUTION_HEADER),
+                encode_attribution_header(attr)?,
+            );
+        }
         if body.is_some() {
             request = request.header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
@@ -376,29 +503,14 @@ impl UdsBackend {
             _ => Err(BackendError::Malformed),
         }
     }
-}
 
-impl BackendPort for UdsBackend {
-    fn resolve(&self, operation: &OperationId) -> BackendFuture<'_, JournalEntry> {
-        let operation = operation.clone();
-        Box::pin(async move {
-            self.commit(&operation)
-                .await
-                .map_err(|_| BackendError::OutcomeUnknown)
-        })
-    }
-
-    fn read(&self, id: &RecordId) -> BackendFuture<'_, Record> {
-        let path = format!("/records/{id}");
-        Box::pin(async move { self.call(Method::GET, path, None, false).await })
-    }
-
-    fn annotate(
+    fn send_annotate(
         &self,
         id: &RecordId,
         text: NoteText,
         key: IdempotencyKey,
         context: &WriteContext,
+        attribution: Option<ArrivalAttribution>,
     ) -> BackendFuture<'_, Annotation> {
         let id = id.clone();
         let write = WriteBody {
@@ -410,7 +522,7 @@ impl BackendPort for UdsBackend {
             let path = format!("/records/{id}/notes");
             let body = serde_json::to_vec(&write).map_err(|_| BackendError::Unavailable)?;
             match self
-                .call::<Annotation>(Method::POST, path, Some(body), true)
+                .call::<Annotation>(Method::POST, path, Some(body), attribution.as_ref(), true)
                 .await
             {
                 Ok(result) if result.record == id => Ok(result),
@@ -428,6 +540,56 @@ impl BackendPort for UdsBackend {
                 Err(error) => Err(error),
             }
         })
+    }
+}
+
+impl BackendPort for UdsBackend {
+    fn resolve(&self, operation: &OperationId) -> BackendFuture<'_, JournalEntry> {
+        let operation = operation.clone();
+        Box::pin(async move {
+            self.commit(&operation)
+                .await
+                .map_err(|_| BackendError::OutcomeUnknown)
+        })
+    }
+
+    fn read(&self, id: &RecordId) -> BackendFuture<'_, Record> {
+        let path = format!("/records/{id}");
+        Box::pin(async move { self.call(Method::GET, path, None, None, false).await })
+    }
+
+    fn read_attributed(
+        &self,
+        id: &RecordId,
+        attribution: &ArrivalAttribution,
+    ) -> BackendFuture<'_, Record> {
+        let path = format!("/records/{id}");
+        let attribution = attribution.clone();
+        Box::pin(async move {
+            self.call(Method::GET, path, None, Some(&attribution), false)
+                .await
+        })
+    }
+
+    fn annotate(
+        &self,
+        id: &RecordId,
+        text: NoteText,
+        key: IdempotencyKey,
+        context: &WriteContext,
+    ) -> BackendFuture<'_, Annotation> {
+        self.send_annotate(id, text, key, context, None)
+    }
+
+    fn annotate_attributed(
+        &self,
+        id: &RecordId,
+        text: NoteText,
+        key: IdempotencyKey,
+        context: &WriteContext,
+        attribution: &ArrivalAttribution,
+    ) -> BackendFuture<'_, Annotation> {
+        self.send_annotate(id, text, key, context, Some(attribution.clone()))
     }
 }
 
@@ -492,13 +654,24 @@ mod tests {
                 async move {
                     if request.method() == Method::POST {
                         writes.fetch_add(1, Ordering::SeqCst);
-                        let result = handle_backend(request, &store, &credential).await;
+                        let result = handle_backend(
+                            request,
+                            &store,
+                            &credential,
+                            BackendServerOptions::default(),
+                        )
+                        .await;
                         result.map(|_| Either::Left(LostReply))
                     } else {
                         lookups.fetch_add(1, Ordering::SeqCst);
-                        handle_backend(request, &store, &credential)
-                            .await
-                            .map(Either::Right)
+                        handle_backend(
+                            request,
+                            &store,
+                            &credential,
+                            BackendServerOptions::default(),
+                        )
+                        .await
+                        .map(Either::Right)
                     }
                 }
             }

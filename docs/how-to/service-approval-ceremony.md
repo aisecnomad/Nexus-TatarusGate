@@ -139,8 +139,10 @@ wrong-session refusals, failed notification and durable counter recovery.
 The network adapters contact separately authenticated loopback TLS peer
 fixtures; those fixtures do not establish real IdP authentication or delivery.
 A deployment must supply and qualify the peer services, origin isolation,
-relationship lookup and counter recovery. The standalone processor and Helm chart do
-not expose this host as a network approval service.
+relationship lookup and counter recovery. The embedded host API itself stays
+inside a trusted host binary; for standalone deployments, enable the opt-in
+multi-pod write-authority API documented below (unqualified for production
+without external IdP, notification, and hardware key custody).
 
 Reproduce the engineering exercise from the repository root with the pinned
 Rust toolchain and native build prerequisites:
@@ -322,7 +324,9 @@ and point it at `tatarus-tokend`'s opt-in `approval_desk` listener (`APR-007`,
      `tokend.approvalDesk.allowProcessorIntake: true`) and optionally set
      `processorWalPkcs11Config`. NetworkPolicies admit `taskGrantCallers`
      and `writeCeremonyCallers` strictly to the write-authority port (default
-     `9444`) and never to Envoy port `9443`.
+     `9444`) and never to Envoy port `9443`. The ceremony caller is the
+     agent. It may share the gateway `client` namespace. A task-grant issuer
+     must use a distinct namespace.
 
 Run the shared counter, hosted Desk, and multi-service processor
 write-authority control plane tests locally.

@@ -16,15 +16,18 @@ use std::time::Duration;
 
 use tatarus_canon::{Limits, Value, canonical_bytes_of, parse_as};
 use tatarus_core::{
-    ActionClass, BackendName, Clock, Effect, KeyCustody, ManualClock, Namespace, PersonId,
-    ResourceUri, ScopeName, Sha256Digest, SpiffeId, ToolName, TrustDomain, TrustTier, UnixMillis,
+    ActionClass, ActionClasses, BackendName, Clock, Effect, KeyCustody, ManualClock, Namespace,
+    OperationId, PersonId, PodUid, ResourceUri, ScopeName, Sha256Digest, SpiffeId, Subject,
+    ToolName, TraceId, TrustDomain, TrustTier, Txn, UnixMillis,
 };
 use tatarus_crypto::{RootKeyClass, SignatureAlgorithm, Signer, SigningKey, sha256};
+use tatarus_envoy::TokenExchangeRequest;
 use tatarus_extproc::{ExchangeRoutes, RegistryRoutes};
+use tatarus_pep::{Caller, PresentedToken, Target, TargetKind, TokenFacts};
 use tatarus_registry::pin::pin_tool_definition;
 use tatarus_registry::{
-    BackendEntry, Registry, RegistryFile, RemoteSaasMcpEntry, ReviewPolicy, ToolEntry,
-    sign_registry,
+    AgentEntry, BackendEntry, ImageRepository, Registry, RegistryFile, RemoteSaasMcpEntry,
+    ReviewPolicy, ToolEntry, UndoEvidence, sign_registry,
 };
 use tatarus_trust::{
     Role, TRUST_ROOTS_SCHEMA, TrustRoot, TrustRoots, TrustRootsDocument, TrustSigner, VersionGuard,
@@ -231,4 +234,176 @@ fn a_tool_of_a_quarantined_backend_has_no_scope_from_the_day_its_review_is_due()
             .scope_of(&name("erp"), &tool("get_invoice"))
             .is_some()
     );
+}
+
+fn reversible_tool(tool_name: &str, scope: &str) -> ToolEntry {
+    let approved = definition(tool_name);
+    ToolEntry::new(
+        tool(tool_name),
+        approved.clone(),
+        pin_tool_definition(&approved).unwrap(),
+        ScopeName::parse(scope).unwrap(),
+    )
+    .with_action_classes(vec![ActionClass::InternalRecord])
+    .with_effect(Effect::Additive)
+    .with_idempotent(true)
+}
+
+#[test]
+fn reversible_write_scope_is_opt_in_and_refuses_unsafe_tools() {
+    let owner = PersonId::parse("person:7f3a9c01").unwrap();
+    let image = sha256(b"records-image");
+    let review_due = T0.plus(REVIEW_AFTER);
+    let undo = reversible_tool("retract_note", "records:retract")
+        .with_effect(Effect::Destructive)
+        .with_idempotent(false);
+    let mut write = reversible_tool("append_note", "records:append");
+    write.preview_supported = Some(true);
+    write.backend_enforces_preview_digest = true;
+    write.idempotency_key_argument = Some("idempotency_key".to_owned());
+    write.undo_tool = Some(undo.name.clone());
+    write.undo_evidence = Some(UndoEvidence {
+        conformance_report: sha256(b"append and retract"),
+        forward_pin: write.pin.clone(),
+        undo_pin: undo.pin.clone(),
+        image_digest: image,
+        review_due_at: review_due,
+    });
+    let mut unsafe_write = reversible_tool("wipe_note", "records:append");
+    unsafe_write.preview_supported = Some(true);
+    unsafe_write.backend_enforces_preview_digest = true;
+    unsafe_write.idempotency_key_argument = Some("idempotency_key".to_owned());
+
+    let mut backend = backend("records", "https://records.internal/mcp", 1, false)
+        .with_image(
+            ImageRepository::parse("registry.example/records").unwrap(),
+            image,
+        )
+        .with_review(ReviewPolicy::new(owner.clone(), review_due));
+    backend.tools = vec![write, undo, unsafe_write];
+    let agent = AgentEntry::new(
+        name("agent"),
+        SpiffeId::parse(&format!("spiffe://{DOMAIN}/ns/finance/sa/agent")).unwrap(),
+        uri("https://agent.internal/mcp"),
+        owner,
+    )
+    .with_trust_tier(TrustTier::new(1).unwrap());
+    let file = RegistryFile::new(1, TrustDomain::parse(DOMAIN).unwrap(), T0)
+        .with_backend(backend)
+        .with_agent(agent);
+
+    let dir = TempDir::new().unwrap();
+    let root_issuer = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let reviewer_a = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let reviewer_b = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let not_after = T0.plus(VALID_FOR);
+    let roots_doc = TrustRootsDocument {
+        schema: TRUST_ROOTS_SCHEMA.to_owned(),
+        version: 1,
+        trust_domain: TrustDomain::parse(DOMAIN).unwrap(),
+        custody: KeyCustody::Hardware,
+        roots: vec![TrustRoot {
+            class: RootKeyClass::Issuer,
+            key: root_issuer.public_key(),
+            not_before: T0,
+            not_after,
+        }],
+        signers: vec![
+            TrustSigner {
+                subject: PersonId::parse("person:7f3a9c01").unwrap(),
+                key: reviewer_a.public_key(),
+                roles: BTreeSet::from([Role::RegistryReviewer]),
+                not_after,
+            },
+            TrustSigner {
+                subject: PersonId::parse("person:7f3a9c02").unwrap(),
+                key: reviewer_b.public_key(),
+                roles: BTreeSet::from([Role::RegistryReviewer]),
+                not_after,
+            },
+        ],
+    };
+    let roots_bytes = canonical_bytes_of(&roots_doc).unwrap();
+    let roots = TrustRoots::load(&roots_bytes, &sha256(&roots_bytes)).unwrap();
+    let signers: [&dyn Signer; 2] = [&reviewer_a, &reviewer_b];
+    let signed = sign_registry(&file, &signers).unwrap();
+    let signed_bytes = canonical_bytes_of(&signed).unwrap();
+    let guard = VersionGuard::open(&dir.path().join("versions")).unwrap();
+    let registry = Arc::new(Registry::load(&signed_bytes, &roots, &guard, T0).unwrap());
+    let clock = Arc::new(ManualClock::new(T0));
+    let closed = RegistryRoutes::new(Arc::clone(&registry), clock.clone());
+    let open = closed.clone().with_reversible_writes(true);
+
+    let caller = Caller::Workload {
+        id: SpiffeId::parse(&format!("spiffe://{DOMAIN}/ns/finance/sa/agent")).unwrap(),
+        instance: Some(PodUid::parse("pod-00000000-0000-4000-8000-0000000000a1").unwrap()),
+    };
+    let facts = TokenFacts::new(
+        Txn::parse("del-6c3e8b30-72f9-4e20-9d3c-8f4a2b6c0001").unwrap(),
+        Subject::parse("usr_0123456789abcdef").unwrap(),
+    );
+    let audience = uri("https://records.internal/mcp");
+    let digest = sha256(b"request");
+    let target = Target {
+        audience: Some(audience.clone()),
+        kind: TargetKind::Tool,
+        classes: ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord])),
+        effect: Effect::Additive,
+    };
+    let operation = OperationId::from_random([7; 16]);
+    let trace = TraceId::parse("00112233445566778899aabbccddeeff").unwrap();
+    let request = TokenExchangeRequest {
+        operation: &operation,
+        request_digest: &digest,
+        policy_version: digest,
+        registry_version: 1,
+        target: &target,
+        audience: &audience,
+        caller: Some(&caller),
+        subject_token: Some(PresentedToken::new("token")),
+        token: Some(&facts),
+        sender_cnf_thumbprint: &digest,
+        hops_left: 1,
+        trace_id: &trace,
+    };
+
+    assert_eq!(
+        closed.reversible_write_scope(&name("records"), &tool("append_note"), &request),
+        None,
+        "the default read path must not admit a reversible write"
+    );
+    assert_eq!(
+        open.reversible_write_scope(&name("records"), &tool("append_note"), &request),
+        Some(ScopeName::parse("records:append").unwrap())
+    );
+    assert_eq!(
+        open.scope_of(&name("records"), &tool("append_note")),
+        None,
+        "scope_of stays read-only even when reversible writes are enabled"
+    );
+    assert_eq!(
+        open.reversible_write_scope(&name("records"), &tool("wipe_note"), &request),
+        None,
+        "an additive tool without undo evidence stays irreversible"
+    );
+    assert_eq!(
+        open.reversible_write_scope(&name("records"), &tool("retract_note"), &request),
+        None
+    );
+    let no_pod = Caller::Workload {
+        id: caller_id(),
+        instance: None,
+    };
+    let unbound = TokenExchangeRequest {
+        caller: Some(&no_pod),
+        ..request.clone()
+    };
+    assert_eq!(
+        open.reversible_write_scope(&name("records"), &tool("append_note"), &unbound),
+        None
+    );
+}
+
+fn caller_id() -> SpiffeId {
+    SpiffeId::parse(&format!("spiffe://{DOMAIN}/ns/finance/sa/agent")).unwrap()
 }

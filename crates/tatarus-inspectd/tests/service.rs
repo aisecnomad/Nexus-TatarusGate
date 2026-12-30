@@ -928,3 +928,61 @@ async fn upstream_classifier_pin_mismatch_malformed_wrong_identity_and_timeout_f
     served_slow.stop().await;
     fake_slow.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn normalized_uppercase_secrets_never_leave_inspectd_for_upstream() {
+    let pki = Pki::new();
+    let expected_pin = detector_pin();
+    let fake = Fake::spawn(
+        &pki,
+        Arc::new(move |_path, body| {
+            let req: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let verdicts: Vec<serde_json::Value> = req["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|w| json!({"index": w["index"], "verdict": "clean", "score_bps": 100}))
+                .collect();
+            Reply::json(&json!({"pin": expected_pin, "verdicts": verdicts}))
+        }),
+    )
+    .await;
+
+    let served = Served::spawn(
+        &pki,
+        Options {
+            upstream_classifier: Some(fake.destination()),
+            ..Options::default()
+        },
+    )
+    .await;
+    let client = served.classifier(&pki, &pki.gateway, detector_pin());
+
+    // Avoid embedding literal test fixtures that trip gitleaks by joining prefixes at runtime.
+    let aws_secret = format!("key is {} end", ["AKIA", "IOSFODNN7EXAMPLE"].concat());
+    let pem_secret = format!(
+        "{}\nMIIEowIBAAKCAQEA\n{}",
+        ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat(),
+        ["-----END RSA ", "PRIVATE KEY-----"].concat(),
+    );
+
+    for secret in [&aws_secret, &pem_secret] {
+        let outcome = client.screen(&input("acme", secret)).await.unwrap();
+        assert_eq!(outcome.action, InspectionAction::Block);
+        assert!(matches!(
+            outcome.remote,
+            RemoteScreen::Verdict {
+                verdict: ContentClassifierVerdict::MaliciousBlock,
+                ..
+            }
+        ));
+    }
+    assert_eq!(
+        fake.requests(),
+        0,
+        "case-folded secrets from ClassifierClient must never leave inspectd to upstream"
+    );
+
+    served.stop().await;
+    fake.stop().await;
+}

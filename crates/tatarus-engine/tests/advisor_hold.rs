@@ -185,3 +185,43 @@ fn advisor_outage_records_a_digest_only_if_cedar_issued_a_permit() {
     assert!(engine.behaviour().counters(&txn).is_none());
     assert_eq!(engine.budgets().txn_call_count("tenant-a", &txn), 0);
 }
+
+#[test]
+fn advisor_self_user_hold_on_service_subject_denies_even_if_approved() {
+    let schema = refund_schema();
+    let mut engine = DecisionEngine::new(build_policy_store(&schema), BudgetLedger::default())
+        .with_advisor(true);
+    let trace = TraceId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let txn = Txn::parse("del-00000000-0000-4000-8000-000000000209").unwrap();
+    let mut req = make_request(
+        &schema,
+        &trace,
+        &txn,
+        "spiffe://corp.example/ns/finance/sa/nightly",
+        "tenant-a",
+        br#"{"amount_usd": 50.00}"#,
+        single_class(ActionClass::FinancialTransaction),
+        Effect::Additive,
+        true,
+    );
+    let mut advisor = ScriptedAdvisor {
+        next: Ok(AdvisorVerdict::RestrictHold {
+            rule_id: advisor_rule(),
+            approvers: Approvers::SelfUser,
+            approver_count: ApproverCount::One,
+        }),
+    };
+
+    let unapproved = engine.evaluate_call(&req, &mut advisor, T0);
+    let EngineDecision::Deny { refusal, .. } = unapproved.decision else {
+        panic!("expected PolicyError deny for SelfUser advisor hold on service subject");
+    };
+    assert_eq!(refusal.reason, Reason::PolicyError);
+
+    req.approved_rules = VerifiedApprovals::from_verified_assertions([advisor_rule()]);
+    let with_fact = engine.evaluate_call(&req, &mut advisor, T0);
+    let EngineDecision::Deny { refusal, .. } = with_fact.decision else {
+        panic!("approved_rules must not clear a SelfUser advisor hold on a service subject");
+    };
+    assert_eq!(refusal.reason, Reason::PolicyError);
+}

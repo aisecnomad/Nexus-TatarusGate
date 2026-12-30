@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import revocation_capture as capture
-from test_qualify_1a import boundary, day, deploy, write
+from test_qualify_1a import boundary, day, deploy, renewal_bundle, write, write_renewals
 
 
 class RevocationCapture(unittest.TestCase):
@@ -37,7 +37,7 @@ class RevocationCapture(unittest.TestCase):
         self.row = day(self.candidate, self.start, 1)["drills"][0]
         self.receipt = {"profile": profile, "schema": "tatarus.drill-minute.v1", "scope": "measured",
                         "candidate": self.candidate, "deadline_ns": 200, "drill": self.row}
-        self.boundaries = {"profile": profile, "schema": "tatarus.drill-boundary.v1", "scope": "measured",
+        self.boundaries = {"profile": profile, "schema": "tatarus.drill-boundary.v2", "scope": "measured",
                            "candidate": self.candidate, "observed_ms": self.start, "boundary": boundary()}
         self.submit("roster", self.roster)
 
@@ -69,7 +69,16 @@ class RevocationCapture(unittest.TestCase):
 
     def export(self, refusal=None):
         write(self.source, self.boundaries)
-        return self.cli("export", "--output", self.output, "--boundary", self.source, refusal=refusal)
+        options = []
+        if self.candidate["deployment_sha256"] == self.deployment.sha256 and self.store.name == "production":
+            source = self.root / "renewals"
+            minutes = (capture.drills.profile.PRODUCTION_DRILL_DAYS
+                       * capture.drills.profile.PRODUCTION_DRILL_MINUTES)
+            write_renewals(source, renewal_bundle(self.candidate, self.start, minutes, armed=False))
+            options = ["--renewals", source, "--deployment", self.root / "deployment",
+                       "--image-inventory", self.root / "images"]
+        return self.cli("export", "--output", self.output, "--boundary", self.source,
+                        *options, refusal=refusal)
 
     def test_a_series_starts_only_for_the_manifest_of_the_named_build(self):
         self.assertEqual(self.candidate, {"commit": "b"*40, "environment": "fixture",
@@ -248,6 +257,10 @@ class RevocationCapture(unittest.TestCase):
             self.assertEqual(report["start_ms"], self.start + first*capture.MINUTE)
             self.assertEqual(report["end_exclusive_ms"], self.start + (first + 1440)*capture.MINUTE)
         self.assertTrue(self.cli("status")["complete_population"])
+        write(self.source, self.boundaries)
+        self.cli("export", "--output", self.output, "--boundary", self.source,
+                 refusal="needs renewal evidence")
+        self.assertFalse(self.output.exists())
         self.boundaries["observed_ms"] = self.end
         self.export("outside selected window")
         self.boundaries["observed_ms"] = self.start
@@ -260,7 +273,11 @@ class RevocationCapture(unittest.TestCase):
         data, _ = capture.review.document(self.output / "RC-6.capture", report["capture_sha256"])
         self.assertEqual(data["profile"], "production")
         self.assertEqual(data["observations"]["profile"], "production")
+        self.assertEqual(data["observations"]["boundary_receipt"], self.boundaries)
         self.assertEqual(len(data["observations"]["days"]), 30)
+        self.assertEqual(data["observations"]["renewals_sha256"],
+                         capture.digest((self.output / "RC-6.renewals").read_bytes()))
+        self.assertEqual(report["measurements"]["renewal_evidence"]["snapshots"], 121)
         final, _ = capture.review.document(self.output / "RC-6.29", data["observations"]["days"][-1])
         self.assertEqual(final["drills"][-1]["commit_ms"], self.end - 60_000)
 
@@ -292,6 +309,26 @@ class RevocationCapture(unittest.TestCase):
             self.submit("record", dict(self.receipt, profile=profile), "unexpected fields")
         self.assertEqual(self.cli("status")["records"], 1)
         self.export("missing or failed")
+
+    def test_legacy_minutes_still_require_a_new_profiled_boundary_for_export(self):
+        with contextlib.closing(capture.open_store(self.store)) as db, db:
+            db.execute("ALTER TABLE plan DROP COLUMN profile")
+        self.start = self.end - 2 * capture.MINUTE
+        del self.receipt["profile"]
+        self.populate(2)
+        self.boundaries["observed_ms"] = self.start
+        del self.boundaries["profile"]
+        with (patch.object(capture.drills.profile, "PRODUCTION_DRILL_DAYS", 1),
+              patch.object(capture.drills.profile, "PRODUCTION_DRILL_MINUTES", 2)):
+            self.export("unexpected fields")
+            self.boundaries["profile"] = "test-environment"
+            self.export("profile differs")
+            self.assertFalse(self.output.exists())
+            self.boundaries["profile"] = "production"
+            report = self.export()
+        self.assertTrue(report["legacy_store"])
+        data, _ = capture.review.document(self.output / "RC-6.capture", report["capture_sha256"])
+        self.assertEqual(data["observations"]["boundary_receipt"], self.boundaries)
 
     def test_profile_binding_survives_reopen_and_rejects_cross_profile_or_untagged_inputs(self):
         for selected, other in (("production", "test-environment"), ("test-environment", "production")):
@@ -402,6 +439,13 @@ class RevocationCapture(unittest.TestCase):
         self.boundaries["profile"] = "production"
         self.export("profile differs")
         self.boundaries["profile"] = "test-environment"
+        self.boundaries["schema"] = "tatarus.drill-boundary.v1"
+        self.export("expected measurements")
+        self.boundaries["schema"] = "tatarus.drill-boundary.v2"
+        self.boundaries["boundary"]["read_probes"]["west"]["stale"]["new"]["stale_freshness"] = 0
+        self.export("fail closed on freshness")
+        self.assertFalse(self.output.exists())
+        self.boundaries["boundary"] = boundary()
         self.boundaries["boundary"]["stale"]["age_ms"] = 5001
         self.export("five-second boundary")
         self.assertFalse(self.output.exists())
@@ -418,6 +462,7 @@ class RevocationCapture(unittest.TestCase):
         manifest = data["observations"]
         self.assertEqual(data["profile"], "test-environment")
         self.assertEqual(manifest["profile"], "test-environment")
+        self.assertEqual(manifest["boundary_receipt"], self.boundaries)
         self.assertEqual(len(manifest["days"]), 1)
         rows, _ = capture.review.document(self.output / "RC-6.00", manifest["days"][0])
         self.assertEqual([row["commit_ms"] for row in rows["drills"]],

@@ -118,9 +118,9 @@ impl ReplicaView {
         inner.replica.apply_entry(record)?;
         match selector_of(&record.body.payload) {
             Some(selector) => {
-                let mut next = (*inner.set).clone();
-                next.insert(selector);
-                inner.set = Arc::new(next);
+                // During replay no mint holds a snapshot. Copy only when
+                // another reader still owns the previous immutable set.
+                Arc::make_mut(&mut inner.set).insert(selector);
             }
             None => {
                 // The authority refuses such an entry at admission, so this is a

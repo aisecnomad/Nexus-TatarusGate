@@ -14,6 +14,46 @@ BUILDER = (WORKFLOWS / "engineering-distribution.yml").read_text()
 
 
 class ReadDiagnostics(unittest.TestCase):
+    def test_owner_preflight_uses_runner_identity_and_rejects_untrusted_dispatches(self):
+        preflight, diagnostics = CALLER.split("\n  diagnostics:\n", 1)
+        self.assertIn("    needs: preflight\n", diagnostics)
+        self.assertNotIn("uses:", preflight)
+        script = textwrap.dedent(preflight.split("        run: |\n", 1)[1])
+        owner = {
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REF_PROTECTED": "true",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_REPOSITORY": "aisecnomad/Nexus-TatarusGate",
+            "GITHUB_REPOSITORY_ID": "1481738990",
+            "GITHUB_REPOSITORY_OWNER": "aisecnomad",
+            "GITHUB_REPOSITORY_OWNER_ID": "193167434",
+            "GITHUB_ACTOR": "aisecnomad",
+            "GITHUB_ACTOR_ID": "193167434",
+            "GITHUB_TRIGGERING_ACTOR": "aisecnomad",
+        }
+
+        def accepted(env):
+            result = subprocess.run(["bash", "--noprofile", "--norc", "-c", script],
+                                    env=env, capture_output=True, timeout=5, check=False)
+            return result.returncode == 0
+
+        self.assertTrue(accepted(owner))
+        self.assertTrue(accepted(dict(owner, GITHUB_REF="refs/heads/test-environment/candidate")))
+        self.assertTrue(accepted(dict(owner, GITHUB_TRIGGERING_ACTOR_ID="193167434")))
+        for key in owner:
+            with self.subTest(missing=key):
+                self.assertFalse(accepted({k: v for k, v in owner.items() if k != key}))
+        for key, value in (
+            ("GITHUB_ACTOR_ID", "1"), ("GITHUB_ACTOR", "another-user"),
+            ("GITHUB_TRIGGERING_ACTOR", "another-user"), ("GITHUB_TRIGGERING_ACTOR_ID", "1"),
+            ("GITHUB_TRIGGERING_ACTOR_ID", ""), ("GITHUB_REF_PROTECTED", "false"),
+            ("GITHUB_REF", "refs/heads/feature"), ("GITHUB_REF", "refs/tags/test-environment/candidate"),
+            ("GITHUB_REPOSITORY_ID", "1"), ("GITHUB_REPOSITORY_OWNER_ID", "1"),
+            ("GITHUB_REPOSITORY", "elsewhere/Nexus-TatarusGate"), ("GITHUB_EVENT_NAME", "pull_request"),
+        ):
+            with self.subTest(changed=key, value=value):
+                self.assertFalse(accepted({**owner, key: value}))
+
     def test_string_input_is_preserved_until_argparse(self):
         for source in (CALLER, BUILDER):
             declaration = source.split("      sample_minutes:\n", 1)[1].split("\n\n", 1)[0]
@@ -111,12 +151,15 @@ class ReadDiagnostics(unittest.TestCase):
             pins = {"record_sha256": "7" * 64}
             cases = []
             for claim in ("RC-2", "RC-3"):
-                report["claims"][claim]["evidence_check"] = "requires-joint-review"
-                result = {"outcome": "pass", "candidate": candidate, "level": "deployed"}
-                index = {"claim": claim, "capture_sha256": "3" * 64, "result": result}
+                report["claims"][claim]["evidence_check"] = "missing-index"
+                proposal = {"schema": "tatarus.machine-proposal.v1", "claim": claim,
+                            "producer": "ci-collector", "status": "proposed",
+                            "profile": "test-environment", "candidate": candidate,
+                            "capture_sha256": "3" * 64, "release_authorized": False}
                 cases.append({"claim": claim, "candidate": candidate, "profile": "test-environment",
-                              "index": index, "capture_sha256": index["capture_sha256"], "observations": policy,
-                              "cluster": pins, "release_authorized": False})
+                              "proposal": proposal, "capture_sha256": proposal["capture_sha256"],
+                              "proposal_sha256": "4" * 64,
+                              "observations": policy, "cluster": pins, "release_authorized": False})
             rehearsal = {"claim": "RC-8", "accepted": False, "scope": "rehearsal", "custody": "same-host",
                          "release_authorized": False, "review": policy}
             report["policy_review"] = {"schema": "tatarus.test-environment-review.v1", "profile": "test-environment",
@@ -140,7 +183,10 @@ class ReadDiagnostics(unittest.TestCase):
                                      (wal, "replicas_exercised", 2), (wal, "reads_during_pause", 4),
                                      (receipt, "floor_sha256", "e" * 64),
                                      (cases[0], "cluster", {}), (cases[1], "capture_sha256", "e" * 64),
-                                     (cases[0]["index"]["result"], "level", "library"),
+                                     (cases[0], "proposal_sha256", "not-a-sha256"),
+                                     (cases[0]["proposal"], "status", "pass"),
+                                     (cases[0]["proposal"], "profile", "production"),
+                                     (cases[0]["proposal"], "release_authorized", True),
                                      (cases[1], "candidate", {}), (rehearsal, "accepted", True),
                                      (report["claims"]["RC-2"], "evidence_check", "receipt-adapters-disabled"),
                                      (report, "claims", {}), (report, "accepted_claims", 1),

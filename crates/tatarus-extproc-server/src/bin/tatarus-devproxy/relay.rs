@@ -293,6 +293,9 @@ impl Relay {
         let initialized =
             canonical_bytes_of(&json!({"jsonrpc":"2.0", "method":"notifications/initialized"}))?;
         let response = self.send(initialized, Some(&session), deadline).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(Err(empty_response(UNAVAILABLE)));
+        }
         if let Some(refused) = local_refusal(&response) {
             return Ok(Err(refused));
         }

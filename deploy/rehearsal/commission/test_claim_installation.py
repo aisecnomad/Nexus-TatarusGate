@@ -27,6 +27,7 @@ class InstalledChart(unittest.TestCase):
                                      drill_timing=True)
         fixtures.write(self.root / "values.json", settings)
         self.values = {**fixtures.values(), **settings, "processorWalPkcs11Config": ""}
+        self.values["images"] = {**fixtures.values()["images"], **settings["images"]}
         self.values["storage"]["className"] = ""
         (self.fixture / "trust-root-sha256.txt").write_text(fixtures.ROOTS)
         (self.fixture / "wal-access-sha256.txt").write_text(fixtures.ACCESS)
@@ -43,7 +44,6 @@ class InstalledChart(unittest.TestCase):
             if role == "processor":
                 args = pod["spec"]["containers"][0]["args"]
                 args[args.index("--wal-access-version") + 1] = str(settings["walAccess"]["version"])
-                args += ["--node-key", "/run/tatarus/identity/node.key"]
             if role == "revocation":
                 pod["spec"]["containers"][0]["args"].append("--drill-timing")
         fixtures.write(self.fixture / "pod-uids.json", self.uids)

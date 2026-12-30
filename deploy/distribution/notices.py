@@ -208,6 +208,8 @@ def main():
         output.extend((f"===== Rust license file {license_file.name} =====",
                        license_file.read_text(encoding="utf-8")))
     notices = "\n".join(output) + "\n"
+    targets = [p.resolve() for p in (args.output, args.inventory, args.cyclonedx) if p is not None]
+    require(len(set(targets)) == len(targets), "output, inventory, and cyclonedx paths must be distinct")
     write_atomic(args.output, notices)
     if args.inventory:
         inventory = {"target": TARGET, "services": SERVICES, "dependency_edges": ["normal", "build"],

@@ -64,8 +64,9 @@ def exchange(host, port, identity, peer, path, body=None, headers=None):
 class Sessions(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory(prefix="tatarus-kind-diagnostic-")))
+        (root / "kubeconfig").touch(mode=0o600)
         self.fixture = root / "fixture"
-        self.fixture.mkdir()
+        self.fixture.mkdir(mode=0o700)
         self.uids = {session.commission.CHECKER: UID}
         (self.fixture / "pod-uids.json").write_text(json.dumps(self.uids))
         self.kube = session.cluster_kube(root / "kubeconfig", "kind-tg-read-0123456789abcdef")
@@ -163,6 +164,42 @@ class Sessions(unittest.TestCase):
             self.monitor()
         self.spawn.assert_not_called()
 
+    def test_close_kills_and_reaps_child_even_when_stdin_close_fails(self):
+        self.program = (
+            "import json, time\n"
+            f"print(json.dumps({{'txn': {TXN!r}}}), flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        monitor = self.monitor()
+        monitor.__enter__()
+        monitor.read()
+        child = self.children[-1]
+        real_stdin_close = child.stdin.close
+
+        def broken_stdin_close():
+            real_stdin_close()
+            raise OSError("broken pipe")
+
+        child.stdin.close = broken_stdin_close
+        with self.assertRaisesRegex(RuntimeError, "^" + session.REFUSED + "$"):
+            monitor.__exit__(None, None, None)
+        self.assertIsNotNone(child.poll())
+        self.assertTrue(child.stdout.closed and child.stdin.closed)
+
+    def test_world_readable_or_symlinked_config_is_refused(self):
+        kubeconfig = self.fixture.parent / "kubeconfig"
+        kubeconfig.chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, "^" + session.REFUSED + "$"):
+            self.monitor()
+        kubeconfig.unlink()
+        other = self.fixture.parent / "real-kubeconfig"
+        other.touch(mode=0o600)
+        kubeconfig.symlink_to(other)
+        with self.assertRaisesRegex(RuntimeError, "^" + session.REFUSED + "$"):
+            self.monitor()
+        self.spawn.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
+

@@ -40,10 +40,36 @@ kind or loopback runs are rehearsals unless the checker is invoked with
 The [commissioning runner](../../deploy/rehearsal/commission/README.md)
 uses the test-environment checker for RC-2 and then RC-3 during distribution
 CI. Review the public `policy-review.json` for the exact run and candidate.
-Check the installed floor against the candidate, both index digests and the
-matching cluster, deployment and program identities. Keep results for
-different installations separate. The runner leaves release authorization
-false. The complete qualification still requires the following procedure.
+The runner writes each measured capture and a machine proposal
+(`tatarus.machine-proposal.v1`, `producer` `ci-collector`, `status`
+`proposed`). That proposal is not a reviewer index. `qualify_1a.py` accepts
+only a file named `RC-2` or `RC-3` with schema `tatarus.release-evidence.v1`
+and a passing result. Copying the proposal onto that name fails the checker.
+
+Two maintainers review the capture, the proposal digests, the installed
+floor, and the matching cluster, deployment and program identities. After
+both accept the same candidate, they write the reviewer index described in
+[Check Release 1a observations](qualify-release-1a.md#files-in-proofs).
+Keep results for different installations separate. The runner leaves
+release authorization false and does not edit `acceptance.json`. The
+complete qualification still requires the following procedure.
+
+## Interpret the write pilot receipt
+
+After the RC-8 publication exercise, the distribution job runs an
+[isolated write pilot](../../deploy/rehearsal/commission/README.md#run-the-isolated-write-pilot)
+in a separate Pod on the same cluster. Check that `approved-write-pilot.json`
+and `policy-review.json` agree on the candidate and connector. The test
+uses the packaged connector and backend, synthetic identities, a simulated
+WebAuthn client and in-process WAL transport. It exercises a real commit
+to a disposable record store, replay refusal, process recovery and retraction.
+After restart, the backend arrival must match the operation, request digest,
+transaction, destination and authenticated gateway. Retraction must leave the
+original arrival intact. Treat unavailable history as inconclusive. To detect
+offline truncation across restarts, retain a trusted head separately.
+Keep that receipt separate from deployed claim captures. The commissioned
+read service stays read-only. A formal annotation requires the chart route,
+the human ceremony and the independent observations below.
 
 ## Ordered steps
 
@@ -98,11 +124,13 @@ false. The complete qualification still requires the following procedure.
    RC-6 observations and in the RC-10 plan before fixing its digest. The
    commissioned fixture runs a read. The write cases require a separate
    approval pilot and a configured test deployment. Leave those claims open
-   until their full path has run. Keep failed runs. The pilot needs OPA and
-   the receipt ledger beside the processor, and the
-   [cluster record](qualify-release-1a.md#the-cluster-record) refuses those
-   containers today ([limit QL-4](../kernel/known-limits.md#release-artifacts-and-qualification)),
-   so no claim can count from such a deployment yet.
+   until their full path has run. Keep failed runs. The
+   [cluster record](qualify-release-1a.md#the-cluster-record) can verify OPA
+   and receipt-ledger sidecars for a deployment with `securityAdaptersConfig`
+   ([QL-4](../kernel/known-limits.md#release-artifacts-and-qualification)).
+   The default commissioning floor check still requires a single processor
+   container. Retain a separate inventory and verify the mounted floor on the
+   actual deployment with both sidecars before claiming that route.
 
    If the pilot accepts Envoy traffic from a separate Pod, pass
    `--test-environment-approval-listen` and set `--listen` to the specific

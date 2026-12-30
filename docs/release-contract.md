@@ -56,6 +56,10 @@ the pinned Envoy binary. They use test identities, local WAL replicas with in-pr
 a file-backed store on a peer-checked Unix socket. The write pilot reopens the store to verify the
 original commit, the single note and the subsequent retraction. The
 [Docker pilot](getting-started.md#isolated-docker-pilot) runs inside one container.
+The [isolated Kubernetes pilot](../deploy/rehearsal/commission/README.md#run-the-isolated-write-pilot)
+restarts the packaged backend process after an approved annotation and checks
+that only one note survived. It uses a simulated authenticator and fixture WAL
+transport within a separate Pod. The chart's human approval path remains open.
 The separate [namespace experiment](traceability/envoy-isolated/README.md) at `f910b7d`
 used three network namespaces on one host. Envoy and the connector shared a namespace
 and the record handler ran in memory. Deployment isolation, full-route recovery and
@@ -188,7 +192,7 @@ claimed.
 |---|---|---|
 | Last mint | After the kill is durable, no token is minted for the killed identity in the cluster where it was issued | A token minted for that identity after the commit |
 | Last dispatch, connected node | Under 1 s at the 99th percentile from the commit to the last dispatch intent, over every pair of drill and gateway in a rolling 30 days, with the slowest gateway published beside it | A drill pair outside the figure that was dropped, or a percentile over the bound |
-| Longest window, disconnected node | A node whose last heartbeat is 5 s old admits no write of any kind, no high-impact call and no new delegation, and starts no new tree. A read on a tree that was live before the heartbeat was lost continues. A node that has never verified a heartbeat admits nothing | A write, a high-impact call or a new tree admitted by a node whose last heartbeat is 5 s old or more |
+| Longest window, disconnected node | A gateway with no verified heartbeat or one at least 5 s old refuses all calls, including reads on existing trees. | Any admitted call at or beyond that boundary, or without a verified heartbeat |
 | At the resource | No request is dispatched after the last dispatch above. One dispatched before it can still be in transit, so the last arrival at the backend is at most that figure plus the call deadline of the route, and it is published as a figure of its own | A request counted by the fixture backend later than the last dispatch plus the call deadline |
 
 - A request in transit when the kill commits is inside the arrival figure, not an exception to
@@ -197,12 +201,14 @@ claimed.
 - Outside every figure: work the backend accepted before the kill. Token expiry does not undo a
   committed effect. The deployment record states, for the connector's backend, whether an accepted
   call can be cancelled.
-- Today: the 5 s rule is applied by `tatarus-pep` at both of its revocation reads and pinned by
-  `a_node_with_a_stale_heartbeat_writes_nothing_however_small` in
-  `crates/tatarus-pep/tests/fail_closed.rs`. The specification's ladder, which lets an additive
-  internal write on a live tree continue for 15 minutes, is kept as `Freshness::permits` and is
-  not what the path applies ([deviation D16](kernel/deviations.md)). It is pinned by
-  `crates/tatarus-revocation/tests/freshness.rs`.
+- [ADR 0036](adr/0036-release-1a-requires-a-current-heartbeat.md) applies to both profiles.
+  The [gateway](../crates/tatarus-extproc-server/src/deployment/ports.rs) checks the replica
+  at admission and again before dispatch. The test
+  `release_reads_require_a_current_heartbeat_even_on_a_live_tree` exercises a signed
+  heartbeat with a controlled observation clock. The shared enforcement library retains
+  its own ladder for other consumers ([D16](kernel/deviations.md)).
+- [Boundary evidence](how-to/qualify-release-1a.md#rc-6-drill-series) must include a
+  positive control and actual freshness refusals on every gateway.
 - [Gateway](../crates/tatarus-extproc-server/tests/inputs.rs) and
   [Token Service](../crates/tatarus-tokend/tests/revocation_view.rs) tests exercise recovery of
   revocation state after restart. The local drills under `examples/` supply no 30-day deployment

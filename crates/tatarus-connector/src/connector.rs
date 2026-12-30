@@ -423,10 +423,21 @@ impl Connector {
             Err(rejected) => return rejected.reply(None),
         };
         let arguments = verified.call().arguments();
-        tracing::debug!(
+        let attribution = crate::backend::ArrivalAttribution {
+            operation: pending.authorized.operation.clone(),
+            txn: pending.authorized.txn.clone(),
+            request_digest: pending.authorized.request_digest,
+            audience: self.authorizer.resource().resource_uri().clone(),
+            gateway: peer.spiffe_id().clone(),
+            gateway_pod: peer.pod_uid().cloned(),
+            gateway_thumbprint: *peer.certificate_thumbprint(),
+        };
+        tracing::info!(
             tool = tool.name(),
-            txn = %pending.authorized.txn,
-            peer = %peer.spiffe_id(),
+            operation = %attribution.operation,
+            txn = %attribution.txn,
+            audience = %attribution.audience,
+            gateway = %attribution.gateway,
             "tool call authorised"
         );
         match tool {
@@ -441,7 +452,7 @@ impl Connector {
                     Ok(authorized) => authorized,
                     Err(failure) => return refusal_reply(Some(&id), &failure.refusal()),
                 };
-                match self.backend.read(&record_id).await {
+                match self.backend.read_attributed(&record_id, &attribution).await {
                     Ok(record) => tool_result(&id, &record, false),
                     Err(error) => {
                         if matches!(
@@ -498,7 +509,9 @@ impl Connector {
                         .and_then(|entry| entry.replay(&record_id, &note, &key, context.evidence()))
                         .map_err(|_| BackendError::OutcomeUnknown)
                 } else {
-                    self.backend.annotate(&record_id, note, key, &context).await
+                    self.backend
+                        .annotate_attributed(&record_id, note, key, &context, &attribution)
+                        .await
                 };
                 match result {
                     Ok(annotation) => tool_result(&id, &annotation, false),

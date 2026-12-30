@@ -163,8 +163,11 @@ class ContainerApproval(unittest.TestCase):
         def sign(command, **kwargs):
             self.assertEqual(command[1:5], ["sign-blob", "--yes", "--oidc-provider=github-actions", "--bundle"])
             self.assertTrue(kwargs["check"])
-            bundle = {"mediaType": img.gate.BUNDLE_TYPE, "messageSignature": {"signature": "AAAA"},
-                      "test_digest": img.gate.sha256_file(Path(command[6]))}
+            bundle = services.distribution.make_fulcio_bundle(
+                self.request["repository_id"],
+                self.request["owner_id"],
+                extra={"test_digest": img.gate.sha256_file(Path(command[6]))},
+            )
             Path(command[5]).write_bytes(candidate.encode(bundle))
 
         reviewed.rename(self.root / "stage")

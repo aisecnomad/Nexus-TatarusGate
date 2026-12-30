@@ -94,6 +94,40 @@ Start the WAL replicas, revocation authority and Token Service. Fetch `GET /v1/t
 
 The chart defaults to manual refresh. [Restage both files](../../helm/tatarusgate/README.md#refresh-working-certificates) after each key rotation or Token Service restart. The `kind_read.py` rehearsal explicitly sets `refreshWorkingCertificates: true` so both programs follow key changes automatically. This allows the entire connector Pod, including the backend and init containers, to reach the Token Service and cluster DNS.
 
+The pull-request rehearsal also measures reads from the commissioned checker Pod.
+Its `commissioned-read.json` artifact contains `read_latency` for healthy operation
+and for each WAL replica paused in turn. Healthy operation uses one batch of
+100 reads. Each replica gets five separate pauses of 20 measured reads apiece.
+The paused process cannot drain its TCP accept queue. Bounding each pause
+leaves room for the mandatory TLS probe after sampling. The driver verifies
+the same task, the other two replicas and TLS behavior around every pause,
+then verifies recovery before continuing. A replica counts only if all five
+corresponding control reads succeed. This measures repeated short outages.
+A sustained two-minute outage needs a separate assessment.
+
+Within each batch, four workers offer a read every 1150 ms. Each session
+uses two of the caller's 120 discovery requests per minute.
+Each read obtains a fresh root, negotiates an
+MCP session, calls the tool and checks the seeded record. Latencies start at
+the scheduled offer and include queueing, DNS, TLS and response verification
+inside the Pod. Each ordered sample contains elapsed nanoseconds and a terminal
+outcome. Each scheduled read has a ten-second deadline. A queued read that
+has already expired records a timeout without minting a token. The nearest-rank
+p99 includes all 100 samples per condition, including failed and timed-out reads. Use the
+success count alongside it. An interrupted batch produces no measurement.
+This fixture characterizes one workload. Release qualification also requires
+a matched baseline, the full dependency matrix and budgets fixed in advance.
+[RC-10 measurement procedure](../../../docs/how-to/measure-route-latency.md)
+
+After the inventory and outage checks, the same PR rehearsal stops the verified
+Token Service container in the disposable kind cluster. It waits for exactly
+one kubelet restart on the original Pod, then obtains a fresh grant and checks
+the seeded record through Envoy. The client verifies both reads, and the driver
+requires different authenticated transaction IDs before and after the restart.
+The IDs remain private. The receipt records elapsed time through that
+successful read. This recovery exercises the existing Pod identity and volume.
+A replacement Pod with a new identity needs separate commissioning.
+
 The source-only smoke client uses the Python standard library. Run it from the authorized client workload with access to the engineering client SVIDs under `$IDENTITIES`. Its `--keys` form emits the public certificate list. Its read form reports the HTTP statuses and whether the returned record ID matched.
 
 ```bash
@@ -241,10 +275,13 @@ The runner checks both certificate digests against the issued leaves and
 joins the token IDs and times to the audited mints.
 
 The runner checks the full installation before and after the calls and
-runs the test-environment checker on each claim in order. Only the public
-summary and digests leave the private working directory. Recheck the
-candidate, build, installation pins and control outcomes before recording
-a result. The diagnostic workflow and the full release gate stay separate.
+runs the test-environment checker on each claim in order. It publishes the
+capture and a machine proposal. It does not write the reviewer index named
+`RC-2` or `RC-3`. Only the public summary and digests leave the private
+working directory. Two maintainers recheck the candidate, build,
+installation pins and control outcomes, then write that index if they
+accept the capture. The diagnostic workflow and the full release gate stay
+separate.
 
 The same run records a tool-list decision for each of the two registered
 tools and exercises a successor publication after RC-3. This uses the
@@ -253,3 +290,34 @@ packaged CLI and two temporary same-host policy signers. The separate
 the two input hashes, signed envelope hashes, and the refusal mechanism and digest of each of the three counterexamples.
 See [the RC-8 procedure](../../../docs/how-to/qualify-test-environment-1a.md#review-the-rc-8-publication-exercise)
 for the evidence a reviewer must keep and how to separate signer custody.
+
+## Run the isolated write pilot
+
+On a PR or push the workflow also passes `--write-envoy "$envoy"` with
+the stock Linux amd64 binary. The runner compares its bytes to the
+[pinned digest](../../../examples/envoy-baseline/main.go) before it can run.
+This mode requires the RC-2 and RC-3 measurements and the RC-8 rehearsal
+from the first installation. It does not change the installed read route.
+
+The runner verifies the service archive, preserves its filesystem layers
+and appends the candidate's test executable and Envoy. It imports this
+new image by digest into one worker on the same disposable cluster. Only
+the pilot Pod uses it. The Pod has a read-only root, an empty scratch
+volume, no mounted service account token and deny-all network policy.
+The processor, supervisor, Token Service, identity provider and notification
+fixture run in the test harness. The approval uses a simulated authenticator.
+Stock Envoy, the packaged connector and its durable record backend run as
+separate processes in the Pod.
+
+The [test](../../../crates/tatarus-extproc-server/tests/token_exchange/approved/processes.rs)
+checks the approved note, repeats the request, and requires a gate 5
+refusal. It kills and restarts the backend, compares the saved commitment
+and single effect with the approved bytes, checks the fixture log recovery
+and retracts the note. A replaced Pod, restart, image change, skipped test
+or missing result fails the check.
+
+Retain `approved-write-pilot.json` with `policy-review.json`. Compare their
+candidate and connector digests. The pilot receipt identifies its separate
+image and test. It contains no approval bytes or process logs. This is
+engineering evidence only. A formal write still requires an actual human
+approval and the [configured chart and WAL path](../../../docs/how-to/qualify-test-environment-1a.md).

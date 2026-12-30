@@ -38,6 +38,7 @@ duplicate JSON keys, missing inputs and changed signed membership fail.
 | `witness_dir` | Pre-created owner-only directory, normally mode `0700`, retained independently of WAL data and scan output. Protect it from deletion, rollback and substitution. |
 | `receipt_stream` | Protected JSON array of signed receipt events described below, at most 16 MiB and 10,000 events. |
 | `max_copies` | Between 1 and 10,000, counting all replica copies, including duplicates. Exceeding the bound fails the scan. |
+| `require_free_copies` | Optional. Defaults to zero. Reserves this many copies from `max_copies` when checking the sum of the replica heads. A positive reservation requires the current full history to fit in the remaining budget. |
 | `deadline_ms` | One network scan deadline between 1 and 120,000 ms. Missing replicas cannot be silently omitted. |
 | `test_environment_evaluation_custody` | Defaults to `false`. Only the [test-environment approval pilot](qualify-test-environment-1a.md) uses `true`. Use a separate witness directory and check the profile in the report. A production checkpoint cannot continue a test history. |
 
@@ -45,6 +46,15 @@ The configuration and trusted files must be owned by the audit account
 and protected from group or other writes. Configure exactly one checkpoint
 source. The auditor checks its public key against the active pinned ledger
 roots and verifies the resulting signature before advancing the witness.
+
+Before a planned workload, count its expected WAL records across all
+replicas, including copies of the same record, and set
+`require_free_copies` for a preflight scan. A scan with insufficient
+headroom fails before reading record pages and leaves the output and
+witness pin untouched. Use the regular audit configuration during the
+workload. The preflight measures current headroom and does not hold it
+against concurrent appends. The receipt stream, output size and scan
+deadline have separate limits.
 
 For hardware custody, provision a dedicated P-256 signing pair labelled
 `tatarus.root.ledger_checkpoint` in a separate partition for the audit
@@ -158,6 +168,7 @@ keys, missing inputs and changed signed membership fail.
 | `replicas` | Array of `host`, `port` and `identity` objects containing every replica in the signed membership, exactly once. A quorum subset is insufficient. |
 | `state_dir` | Pre-created owner-only directory, mode `0700`, kept between runs and used by one run at a time. It holds the access-document version guard, so a later run refuses an older access document. Protect it from deletion, rollback and substitution. Do not share the auditor's witness directory. |
 | `max_copies` | Between 1 and 10,000, counting all replica copies, including duplicates. Exceeding the bound fails the read. |
+| `require_free_copies` | Optional. Defaults to zero. Applies the same planned-copy headroom check as `reconcile-wal`. |
 | `deadline_ms` | One network read deadline between 1 and 120,000 ms. Missing replicas cannot be silently omitted. |
 | `test_environment_evaluation_custody` | Optional. Defaults to `false`. Only a reader of the [test-environment approval pilot](qualify-test-environment-1a.md) uses `true`. Roots that declare hardware custody refuse it. Give that deployment its own `state_dir` and check the `profile` of the listing. |
 

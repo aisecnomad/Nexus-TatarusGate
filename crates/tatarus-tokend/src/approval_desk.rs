@@ -159,6 +159,25 @@ impl ApprovalHandoff for EndpointApprovalHandoff {
             .hold_approval_ticket(ticket)
             .map_err(|_| HandoffRefused)
     }
+
+    fn handed_off_state(
+        &self,
+        ticket: &tatarus_core::TicketId,
+        _now: tatarus_core::UnixMillis,
+    ) -> tatarus_approval_verifier::HandoffTicketState {
+        use tatarus_approval::TicketState;
+        use tatarus_approval_verifier::{HandoffTicketState, StateWire};
+
+        match self.endpoint.approval_ticket_state(ticket) {
+            Some(TicketState::Pending) => HandoffTicketState::Known(StateWire::Pending),
+            Some(TicketState::Approved) => HandoffTicketState::Known(StateWire::Approved),
+            Some(TicketState::Denied { .. }) => HandoffTicketState::Known(StateWire::Denied),
+            Some(TicketState::Expired) => HandoffTicketState::Known(StateWire::Expired),
+            Some(TicketState::Void(_)) => HandoffTicketState::Known(StateWire::Void),
+            Some(TicketState::Redeemed { .. }) => HandoffTicketState::Known(StateWire::Redeemed),
+            None => HandoffTicketState::EvictedOrUnavailable,
+        }
+    }
 }
 
 impl ApprovalDeskFiles {
@@ -381,7 +400,7 @@ impl PreparedApprovalDesk {
             identity,
             ServerTlsPolicy {
                 allowed_trust_domains: BTreeSet::from([roots.trust_domain().clone()]),
-                require_pod_uid: false,
+                require_pod_uid: true,
             },
         )
         .context("configure approval desk mutual TLS")?;
@@ -465,6 +484,10 @@ fn verify_identities(
             "approval_desk peer SPIFFE ID must differ from the Token Service identity"
         );
     }
+    ensure!(
+        !intake.contains(notifier) && !ceremony.contains(notifier),
+        "approval_desk.notifier.identity must differ from intake_callers and ceremony_callers"
+    );
     Ok(())
 }
 
