@@ -146,7 +146,7 @@ tatarusctl export-wal --config /run/tatarus/config/export.json --output /export/
 
 The command writes `records.json` in that directory. It exits 0 only when every record it read verified and no replica reports damage. The listing holds identifiers and digests and is not signed. Keep it with the same care as the generated inputs.
 
-To rebuild the source-only handoff, run the distribution builder or archive the five listed paths from the clean source checkout.
+To rebuild the source-only handoff, run the distribution builder or archive the listed paths from the clean source checkout.
 
 ```bash
 tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s --format=%ct HEAD)" --mode=0644 \
@@ -154,9 +154,15 @@ tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s -
   deploy/rehearsal/commission/README.md deploy/rehearsal/commission/read_smoke.py \
   deploy/rehearsal/commission/kind_read.py deploy/rehearsal/commission/qualify_kind.py \
   deploy/rehearsal/commission/qualify_claims.py deploy/rehearsal/commission/claim_revocation.py \
+  deploy/rehearsal/commission/claim_policy.py deploy/rehearsal/commission/claim_review.py \
+  deploy/rehearsal/commission/write_image.py deploy/rehearsal/commission/write_pilot.py \
+  deploy/rehearsal/commission/claim_delegation.py deploy/rehearsal/commission/claim_publication.py \
+  deploy/rehearsal/commission/claim_installation.py deploy/rehearsal/commission/claim_failover.py \
+  deploy/rehearsal/commission/claim_session.py deploy/rehearsal/commission/claim_private.py \
   deploy/rehearsal/commission/claim_captures.py deploy/rehearsal/commission/claim_journal.py \
   deploy/rehearsal/commission/claim_collect.py deploy/rehearsal/commission/claim_write.py \
-  deploy/rehearsal/commission/claim_floor.py deploy/rehearsal/commission/calico.lock.json | gzip -n > engineering-fixture-source.tar.gz
+  deploy/rehearsal/commission/claim_floor.py deploy/rehearsal/commission/calico.lock.json \
+  | gzip -n > engineering-fixture-source.tar.gz
 tar -tzf engineering-fixture-source.tar.gz
 ```
 
