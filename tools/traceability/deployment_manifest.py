@@ -38,6 +38,7 @@ FIELDS = {"schema", "release", "namespace", "kubernetes_version", "chart_sha256"
 # inputRevision to restart the Pods that read them.
 RENEWED = frozenset({
     "identitySecrets", "configMaps", "backendCredentialSecret", "backendSeedConfigMap",
+    "opaPolicyConfigMap",
     "tokenKeyStoreSecret", "envoyClientSecret", "inputRevision",
     "tokend.approvalDesk.codeMasterSecret",
     "approvalVerifier.identitySecret", "approvalVerifier.originSecret",
@@ -88,19 +89,23 @@ def lasting(values, parent=()):
     return result
 
 
-def read_images(inventory: bytes) -> tuple[str, str, dict, dict]:
-    """Return the commit, the chart digest, the image of every container and the programs of a build."""
+def read_images(inventory: bytes) -> tuple[str, str, dict, dict, dict]:
+    """Return the commit, chart digest, base containers, adapter containers, and programs of a build."""
     record = cluster_record.parse(inventory)
     try:
         commits = {record["binary_source_commit"], record["packaging_source_commit"]}
         chart = record["files"][f"tatarusgate-{record['version']}.tgz"]["sha256"]
         containers = {workload: {name: cluster_record.image_digest(image) for name, image in images.items()}
                       for workload, images in record["containers"].items()}
+        adapters = {name: cluster_record.image_digest(image)
+                    for name, image in record["security_adapter_containers"].items()}
         programs = record["programs"]
         binaries = {path[4:]: entry["sha256"] for path, entry in record["files"].items()
                     if path.startswith("bin/")}
         services = cluster_record.image_digest(record["oci_image"])
         index = cluster_record.image_digest(record["envoy_index"])
+        opa_index = cluster_record.image_digest(record["opa_index"])
+        opa_image = cluster_record.image_digest(record["opa_image"])
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError("the image inventory is not the distribution.json of a build") from error
     require(len(commits) == 1 and all(hex_value(commit, 40) for commit in commits),
@@ -111,15 +116,22 @@ def read_images(inventory: bytes) -> tuple[str, str, dict, dict]:
     require(programs == binaries, "the programs in the image inventory differ from the build's binaries")
     require(containers and all(images and None not in images.values() for images in containers.values()),
             "the image inventory lists a container without an image digest")
+    require(adapters and None not in adapters.values(),
+            "the image inventory lists a security adapter container without an image digest")
     # Both the manifest and the Pod inventory could omit the same workload. Check
     # against the build recipe, independently of anything the collector supplied.
     envoy = containers.get("gateway", {}).get("gateway")
-    require(services and envoy and services != envoy and containers == build_record.containers(services, envoy),
+    require(services and envoy and opa_image and len({services, envoy, opa_image}) == 3
+            and containers == build_record.containers(services, envoy)
+            and adapters == build_record.adapter_containers(services, opa_image),
             "the image inventory does not list the chart's exact containers and image roles")
-    require(index and index not in (services, envoy)
+    require(index and index not in (services, envoy, opa_image)
             and record["envoy_index"].partition("@")[0] == record["containers"]["gateway"]["gateway"].partition("@")[0],
             "the image inventory needs distinct Envoy index and platform image digests from the same repository")
-    return commits.pop(), chart, containers, programs
+    require(opa_index and opa_index not in (services, envoy, opa_image, index)
+            and record["opa_index"].partition("@")[0] == record["opa_image"].partition("@")[0],
+            "the image inventory needs distinct OPA index and platform image digests from the same repository")
+    return commits.pop(), chart, containers, adapters, programs
 
 
 def describe(inventory: bytes, values, nodes, release: str, namespace: str) -> bytes:
@@ -142,7 +154,7 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
             "expected the exact file that deployment_manifest.py writes")
     require(record["image_inventory_sha256"] == hashlib.sha256(inventory).hexdigest(),
             "the manifest names another image inventory")
-    commit, chart, containers, programs = read_images(inventory)
+    commit, chart, containers, adapter_containers, programs = read_images(inventory)
     require(record["chart_sha256"] == chart, "the manifest names another chart than the image inventory")
     values = record["values"]
     require(lasting(values) == values, "the values hold a null or a name that a renewal replaces")
@@ -158,7 +170,12 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError("the values are incomplete; save them with helm get values --all") from error
     require(not switched_on, f"a qualified deployment keeps {' and '.join(switched_on)} off")
-    require(images == {"services": containers["processor"]["processor"], "envoy": containers["gateway"]["gateway"]},
+    opa_index = cluster_record.image_digest(cluster_record.parse(inventory)["opa_index"])
+    allowed_opa = {adapter_containers["opa"]} if adapters else {adapter_containers["opa"], opa_index}
+    require(images.keys() == {"services", "envoy", "opa"}
+            and images["services"] == containers["processor"]["processor"]
+            and images["envoy"] == containers["gateway"]["gateway"]
+            and images["opa"] in allowed_opa,
             "the values name other images than the image inventory")
     require(hex_value(roots, 64) and hex_value(pin, 64) and positive_integer(version)
             and "0" * 64 not in (roots, pin),
@@ -170,7 +187,7 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
             "revocation drill timing requires an isolated evaluation deployment")
     require(isinstance(enabled, bool) and type(port) is int and 1024 <= port <= 65535 and port != 8443,
             "the approval Desk needs a boolean switch and a valid port distinct from the token port")
-    # What tg.roleArgs in the chart makes of these values.
+    # What tg.roleArgs and workloads.yaml in the chart make of these values.
     trusted = ["--trust-roots-sha256", roots]
     options = {
         "processor": [
@@ -178,8 +195,25 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
             ["--security-adapters", "/run/tatarus/config/" + adapters] if adapters else ["--evaluation-adapters"],
         ],
         "connector": [trusted],
+        "backend": [["--require-attribution"]],
         "tokend": [["--expected-token-port", "8443"]],
     }
+    if adapters:
+        containers = {workload: dict(roles) for workload, roles in containers.items()}
+        containers["processor"].update(adapter_containers)
+        options["opa"] = [
+            ["--server"],
+            ["--addr=unix:///run/opa/private/opa.sock"],
+            ["--unix-socket-perm=660"],
+            ["--skip-version-check"],
+            ["/run/opa/policy"],
+        ]
+        options["receipt-ledger"] = [
+            ["serve"],
+            trusted,
+            ["--processor-uid", "10011"],
+            ["--socket-group", "12001"],
+        ]
     if "processorWalPkcs11Config" in values:
         signer = values["processorWalPkcs11Config"]
         require(isinstance(signer, str) and (not signer or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}", signer)),

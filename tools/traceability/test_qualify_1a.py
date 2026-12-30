@@ -102,6 +102,8 @@ def node(name, **changes):
 SERVICES = "registry.invalid/tatarusgate@sha256:" + "5" * 64
 ENVOY = "registry.invalid/envoy@sha256:" + "6" * 64
 ENVOY_INDEX = "registry.invalid/envoy@sha256:" + "a" * 64
+OPA = "registry.invalid/opa@sha256:" + "4" * 64
+OPA_INDEX = "registry.invalid/opa@sha256:" + "c" * 64
 ROOTS, ACCESS = "7" * 64, "8" * 64
 ADAPTERS = "security-adapters.json"
 IMAGES = {
@@ -111,6 +113,12 @@ IMAGES = {
     "tokend": {"stage-inputs": SERVICES, "tokend": SERVICES},
     "revocation": {"stage-inputs": SERVICES, "revocation": SERVICES},
     **{f"wal-{index}": {"stage-inputs": SERVICES, "wal": SERVICES} for index in range(3)},
+}
+ADAPTER_IMAGES = {
+    "stage-opa": SERVICES,
+    "stage-receipt-ledger": SERVICES,
+    "opa": OPA,
+    "receipt-ledger": SERVICES,
 }
 
 
@@ -127,12 +135,14 @@ def distribution(commit="b" * 40):
             "files": {"tatarusgate-1.tgz": {"bytes": 1, "sha256": "9" * 64},
                       **{f"bin/{name}": {"bytes": len(program(name)), "sha256": digest}
                          for name, digest in digests.items()}},
-            "containers": IMAGES, "oci_image": SERVICES, "envoy_index": ENVOY_INDEX, "programs": digests}
+            "containers": IMAGES, "security_adapter_containers": ADAPTER_IMAGES,
+            "oci_image": SERVICES, "envoy_index": ENVOY_INDEX,
+            "opa_index": OPA_INDEX, "opa_image": OPA, "programs": digests}
 
 
 def values(*, armed=False):
     """What `helm get values --all -o json` prints, as far as the checks read it."""
-    return {"images": {"services": SERVICES, "envoy": ENVOY}, "trustRootsSha256": ROOTS,
+    return {"images": {"services": SERVICES, "envoy": ENVOY, "opa": OPA}, "trustRootsSha256": ROOTS,
             "walAccess": {"version": 3, "sha256": ACCESS}, "securityAdaptersConfig": ADAPTERS if armed else "",
             "tokend": {"approvalDesk": {"enabled": False, "port": 8444}},
             "evaluationAdapters": not armed, "storage": {"size": "1Gi"}, "inputRevision": "1",
@@ -147,14 +157,30 @@ def pod(workload, on, *, armed=False):
               "app.kubernetes.io/component": role}
     if replica:
         labels["tatarusgate.io/replica"] = replica
-    listed = [{"name": name, "image": image} for name, image in IMAGES.get(workload, {}).items()]
-    binaries = {"gateway": "envoy", "processor": "tatarus-extproc-server", "connector": "tatarus-connector",
-                "backend": "tatarus-connector", "tokend": "tatarus-tokend", "wal": "tatarus-wald"}
+    role_images = dict(IMAGES.get(workload, {}))
+    if workload == "processor" and armed:
+        role_images.update(ADAPTER_IMAGES)
+    listed = [{"name": name, "image": image} for name, image in role_images.items()]
+    binaries = {
+        "gateway": "/usr/local/bin/envoy",
+        "processor": "/usr/local/bin/tatarus-extproc-server",
+        "opa": "/opa",
+        "receipt-ledger": "/usr/local/bin/tatarusctl",
+        "connector": "/usr/local/bin/tatarus-connector",
+        "backend": "/usr/local/bin/tatarus-connector",
+        "tokend": "/usr/local/bin/tatarus-tokend",
+        "wal": "/usr/local/bin/tatarus-wald",
+    }
     for container in listed:
         name = container["name"]
-        container["command"] = ["/usr/local/bin/" + binaries.get(name, "tatarusctl")]
+        container["command"] = [binaries.get(name, "/usr/local/bin/tatarusctl")]
         container["args"] = (["stage-runtime"] if name.startswith("stage-") else
-                             {"gateway": ["-c", "/etc/tatarus/envoy.yaml"], "backend": ["backend"]}.get(name, ["serve"]))
+                             {"gateway": ["-c", "/etc/tatarus/envoy.yaml"],
+                              "opa": ["run", "--server", "--addr=unix:///run/opa/private/opa.sock",
+                                      "--unix-socket-perm=660", "--skip-version-check", "/run/opa/policy"],
+                              "receipt-ledger": ["receipt-ledger", "serve", "--trust-roots-sha256", ROOTS,
+                                                 "--processor-uid", "10011", "--socket-group", "12001"],
+                              "backend": ["backend", "--require-attribution"]}.get(name, ["serve"]))
         if name == "tokend":
             container["args"] += ["--expected-token-port", "8443"]
         if container["name"] in ("processor", "connector"):

@@ -385,12 +385,35 @@ class Containers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             armed = deploy(Path(directory), armed=True)
         nodes, pods = inventory()
-        with self.assertRaisesRegex(ValueError, "^processor is not started with the manifest's --security-adapters$"):
+        with self.assertRaises(ValueError) as caught:
             cluster.check(nodes, pods, deployment=armed)
+        self.assertIn("processor is not started with the manifest's --security-adapters", str(caught.exception))
+        for missing in ("stage-opa", "stage-receipt-ledger", "opa", "receipt-ledger"):
+            self.assertIn(f"processor/{missing} is missing", str(caught.exception))
         nodes, pods = inventory(armed=True)
         cluster.check(nodes, pods, deployment=armed)
-        with self.assertRaisesRegex(ValueError, "^processor is not started with the manifest's --evaluation-adapters$"):
+        with self.assertRaises(ValueError) as caught:
             cluster.check(nodes, pods, deployment=self.deployment)
+        self.assertIn("processor is not started with the manifest's --evaluation-adapters", str(caught.exception))
+        self.assertIn("processor has 4 container(s) that the image inventory does not list", str(caught.exception))
+
+        # Tampering with OPA's socket path or receipt-ledger's processor UID fails closed.
+        for target_name, bad_arg, expected_flag in (
+            ("opa", "--addr=0.0.0.0:8181", "--addr=unix:///run/opa/private/opa.sock"),
+            ("receipt-ledger", "0", "--processor-uid"),
+        ):
+            nodes, pods = inventory(armed=True)
+            proc = next(p for p in pods["items"] if p["metadata"]["name"] == "gateway-processor-0")
+            container = next(c for c in proc["spec"]["containers"] if c["name"] == target_name)
+            if target_name == "opa":
+                idx = next(i for i, a in enumerate(container["args"]) if a.startswith("--addr="))
+                container["args"][idx] = bad_arg
+            else:
+                idx = container["args"].index("--processor-uid")
+                container["args"][idx + 1] = bad_arg
+            with self.assertRaises(ValueError) as caught:
+                cluster.check(nodes, pods, deployment=armed)
+            self.assertIn(f"processor is not started with the manifest's {expected_flag}", str(caught.exception))
 
     def test_the_nodes_run_the_kubernetes_version_of_the_manifest(self):
         nodes, pods = inventory()

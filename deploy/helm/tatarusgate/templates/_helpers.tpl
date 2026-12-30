@@ -30,6 +30,9 @@ tatarusgate.io/replica: {{ .ordinal | quote }}
 {{- if .Values.bootstrap.backend -}}
 {{- $allConfigMaps = append $allConfigMaps (.Values.backendSeedConfigMap | default (printf "%s-backend-seed" .Release.Name)) -}}
 {{- end -}}
+{{- if ne .Values.securityAdaptersConfig "" -}}
+{{- $allConfigMaps = append $allConfigMaps (.Values.opaPolicyConfigMap | default (printf "%s-opa-policy" .Release.Name)) -}}
+{{- end -}}
 {{- $allClaims := list -}}
 {{- /* Reserve each StatefulSet's generated PVC name even when the current
 install uses an explicit claim. A prior install's PVC can outlive the release. */ -}}
@@ -37,6 +40,7 @@ install uses an explicit claim. A prior install's PVC can outlive the release. *
 {{- range $suffix := $suffixes -}}
 {{- $_ := set $claimOwners (printf "state-%s-%s-0" $.Release.Name $suffix) $suffix -}}
 {{- end -}}
+{{- $_ := set $claimOwners (printf "receipt-ledger-state-%s-processor-0" .Release.Name) "receipt-ledger" -}}
 {{- range $suffix := $suffixes -}}
 {{- $allSecrets = append $allSecrets (get $.Values.identitySecrets $suffix | default (printf "%s-%s-identity" $.Release.Name $suffix)) -}}
 {{- $allConfigMaps = append $allConfigMaps (get $.Values.configMaps $suffix | default (printf "%s-%s-config" $.Release.Name $suffix)) -}}
@@ -45,6 +49,11 @@ install uses an explicit claim. A prior install's PVC can outlive the release. *
 {{- if and $owner (ne $owner $suffix) }}{{ fail (printf "existingClaims.%s cannot adopt PVC %s generated for %s" $suffix . $owner) }}{{ end -}}
 {{- $allClaims = append $allClaims . -}}
 {{- end -}}
+{{- end -}}
+{{- with (get .Values.existingClaims "receipt-ledger") -}}
+{{- $owner := get $claimOwners . -}}
+{{- if and $owner (ne $owner "receipt-ledger") }}{{ fail (printf "existingClaims.receipt-ledger cannot adopt PVC %s generated for %s" . $owner) }}{{ end -}}
+{{- $allClaims = append $allClaims . -}}
 {{- end -}}
 {{- if ne (len (uniq $allSecrets)) (len $allSecrets) }}{{ fail "set distinct Secrets across all roles, backend credential, and token key store" }}{{ end -}}
 {{- if ne (len (uniq $allConfigMaps)) (len $allConfigMaps) }}{{ fail "set distinct ConfigMaps across all roles" }}{{ end -}}

@@ -222,11 +222,25 @@ class BuildRecord(unittest.TestCase):
         self.arm64 = {**self.amd64, "platform": {"os": "linux", "architecture": "arm64"},
                       "digest": "sha256:" + "a" * 64}
         self.index([self.arm64, self.amd64])
+        self.opa_digest = "sha256:" + "f" * 64
+        self.opa_ref = "docker.io/openpolicyagent/opa@" + self.opa_digest
+        self.opa_index_path = self.root / "opa-index.json"
+        self.opa_amd64 = {"platform": {"os": "linux", "architecture": "amd64"},
+                          "digest": self.opa_digest, "size": 100,
+                          "mediaType": "application/vnd.oci.image.manifest.v1+json"}
+        self.opa_arm64 = {**self.opa_amd64, "platform": {"os": "linux", "architecture": "arm64"},
+                          "digest": "sha256:" + "b" * 64}
+        self.set_opa_index([self.opa_arm64, self.opa_amd64])
 
     def index(self, children, media_type="application/vnd.oci.image.index.v1+json"):
         raw = json.dumps({"schemaVersion": 2, "mediaType": media_type, "manifests": children}).encode()
         self.index_path.write_bytes(raw)
         self.envoy_index = "docker.io/envoyproxy/envoy@sha256:" + sha256(raw)
+
+    def set_opa_index(self, children, media_type="application/vnd.oci.image.index.v1+json"):
+        raw = json.dumps({"schemaVersion": 2, "mediaType": media_type, "manifests": children}).encode()
+        self.opa_index_path.write_bytes(raw)
+        self.opa_index = "docker.io/openpolicyagent/opa@sha256:" + sha256(raw)
 
     def write(self, name, value):
         (self.root / name).write_text(json.dumps(value))
@@ -269,12 +283,14 @@ class BuildRecord(unittest.TestCase):
         (self.root / f"{name}.digest").write_text(manifest["digest"] + "\n")
         return manifest["digest"]
 
-    def record(self, envoy=None):
+    def record(self, envoy=None, opa=None):
         (self.root / "distribution.json").unlink(missing_ok=True)
         result = subprocess.run(
             [sys.executable, "-I", RECIPE / "manifest.py", self.root, "--binary-source", COMMIT,
              "--packaging-source", COMMIT, "--envoy-image", self.envoy_index if envoy is None else envoy,
-             "--envoy-index", self.index_path], capture_output=True, text=True)
+             "--envoy-index", self.index_path,
+             "--opa-image", self.opa_index if opa is None else opa,
+             "--opa-index", self.opa_index_path], capture_output=True, text=True)
         self.assertEqual(result.returncode == 0, (self.root / "distribution.json").exists())
         return result.stderr
 
@@ -283,16 +299,31 @@ class BuildRecord(unittest.TestCase):
         self.assertEqual(self.record(), "")
         inventory = json.loads((self.root / "distribution.json").read_bytes())
         self.assertEqual(inventory["envoy_index"], self.envoy_index)
+        self.assertEqual(inventory["opa_index"], self.opa_index)
+        self.assertEqual(inventory["opa_image"], self.opa_ref)
         self.assertEqual(inventory["containers"]["gateway"]["gateway"], ENVOY)
+        self.assertEqual(inventory["security_adapter_containers"], {
+            "stage-opa": inventory["oci_image"],
+            "stage-receipt-ledger": inventory["oci_image"],
+            "opa": self.opa_ref,
+            "receipt-ledger": inventory["oci_image"],
+        })
         values = (self.root / "image-values.yaml").read_bytes()
-        self.assertEqual(values.decode(), f"images:\n  services: {inventory['oci_image']}\n  envoy: {ENVOY}\n")
+        self.assertEqual(
+            values.decode(),
+            f"images:\n  services: {inventory['oci_image']}\n  envoy: {ENVOY}\n  opa: {self.opa_ref}\n",
+        )
         self.assertEqual(inventory["files"]["image-values.yaml"]["sha256"], sha256(values))
-        commit, chart, containers, programs = deployment_manifest.read_images(
+        commit, chart, containers, adapters, programs = deployment_manifest.read_images(
             (self.root / "distribution.json").read_bytes())
         self.assertEqual((commit, chart), (COMMIT, sha256((self.root / f"tatarusgate-{VERSION}.tgz").read_bytes())))
         self.assertEqual(programs, {name: sha256(data) for name, data in self.programs.items()})
         self.assertEqual(containers["gateway"], {"stage-gateway": services, "gateway": "sha256:" + "e" * 64})
         self.assertEqual(containers["wal-2"], {"stage-inputs": services, "wal": services})
+        self.assertEqual(adapters, {
+            "stage-opa": services, "stage-receipt-ledger": services,
+            "opa": self.opa_digest, "receipt-ledger": services,
+        })
         self.assertEqual(sorted(containers),
                          ["connector", "gateway", "processor", "revocation", "tokend", "wal-0", "wal-1", "wal-2"])
 
@@ -324,6 +355,11 @@ class BuildRecord(unittest.TestCase):
             with self.subTest(envoy=envoy):
                 self.assertIn("name the Envoy image by digest", self.record(envoy))
 
+    def test_the_opa_image_needs_a_digest(self):
+        for opa in ("", "docker.io/openpolicyagent/opa:1.23.3-static", "opa@sha256:" + "f" * 63):
+            with self.subTest(opa=opa):
+                self.assertIn("name the OPA image by digest", self.record(opa=opa))
+
     def test_the_index_bytes_must_match_the_packaged_chart_pin(self):
         self.index_path.write_bytes(self.index_path.read_bytes() + b"\n")
         self.assertEqual(self.record(), "")
@@ -333,6 +369,8 @@ class BuildRecord(unittest.TestCase):
     def test_the_scanner_and_kind_rehearsal_agree_with_the_inventory(self):
         self.assertEqual(check_image_scan.read_envoy_pin(ROOT / "deploy/helm/tatarusgate/values.yaml"),
                          kind_read.ENVOY)
+        self.assertTrue(check_image_scan.read_opa_pin(ROOT / "deploy/helm/tatarusgate/values.yaml")
+                        .startswith("docker.io/openpolicyagent/opa@sha256:"))
         self.assertEqual(self.record(), "")
         inventory = json.loads((self.root / "distribution.json").read_bytes())
         with patch.object(kind_read, "output", return_value=self.index_path.read_bytes()):
@@ -387,10 +425,13 @@ class Workflow(unittest.TestCase):
         code = code_lines((ROOT / ".github/workflows/engineering-distribution.yml").read_text(encoding="utf-8"))
         _, steps = job_parts(code, "commissioned-rehearsal")
         scan = next("\n".join(step) for step in steps if "docker pull --platform linux/amd64" in "\n".join(step))
-        guard = scan[scan.index('jq -e --arg index "$envoy_ref"'):scan.index("docker pull --platform linux/amd64")]
+        guard = scan[scan.index('jq -e --arg index "$envoy_ref"'):scan.index('docker pull --platform linux/amd64 "$envoy_amd64_ref"')]
         self.assertIn(' --arg child "$envoy_amd64_ref"', guard)
         self.assertIn(".envoy_index == $index and .containers.gateway.gateway == $child", guard)
         self.assertIn('"$RUNNER_TEMP/engineering-distribution/distribution.json"', guard)
+        opa_guard = scan[scan.index('jq -e --arg index "$opa_ref"'):scan.index('docker pull --platform linux/amd64 "$opa_amd64_ref"')]
+        self.assertIn(' --arg child "$opa_amd64_ref"', opa_guard)
+        self.assertIn(".opa_index == $index and .opa_image == $child and .security_adapter_containers.opa == $child", opa_guard)
 
 
 if __name__ == "__main__":
