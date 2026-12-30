@@ -76,10 +76,13 @@ use tatarus_wal::{
 };
 use tokio::time::Instant;
 
-use crate::reconcile::{AuditOutput, CONFIG_LIMIT, Identity, Peer, json, private_directory, read};
+use crate::reconcile::{
+    AuditOutput, ByteBudget, CONFIG_LIMIT, Identity, Peer, json, private_directory, read,
+};
 
-/// The most bytes `records.json` may have: the bound of the reconciliation report.
+/// The ordinary export keeps the original 16 MiB output ceiling.
 const EXPORT_LIMIT: usize = 16 * 1024 * 1024;
+const LARGE_EXPORT_LIMIT: usize = 384 * 1024 * 1024;
 const SCHEMA: &str = "tatarusgate/wal-export/v1";
 const RECORDS_FILE: &str = "records.json";
 /// The state file of the access-document version guard, under the name `reconcile-wal`
@@ -110,6 +113,7 @@ struct Config {
     /// Owner-only directory that keeps the highest access-document version accepted.
     state_dir: PathBuf,
     max_copies: u64,
+    large_scan_max_bytes: Option<u64>,
     deadline_ms: u64,
     /// Reads under the test-environment custody profile. Evaluation roots only.
     #[serde(default)]
@@ -358,25 +362,6 @@ fn rank(kind: StatementKind) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// Refuse oversized listings before canonicalization allocates a full JSON tree.
-/// These statements use only strings, flags and integers. Their compact JSON
-/// length is independent of member order. The final bytes are checked as well.
-struct ByteBudget(usize);
-
-impl std::io::Write for ByteBudget {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_sub(bytes.len())
-            .ok_or_else(|| std::io::Error::other("export exceeds its byte limit"))?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// The canonical JSON of the listing: verified records by kind and then by digest.
 fn encode(
     at: UnixMillis,
@@ -445,7 +430,7 @@ fn encode(
 }
 
 pub(crate) async fn run(args: Args) -> Result<()> {
-    run_within(args, EXPORT_LIMIT).await
+    run_within(args, LARGE_EXPORT_LIMIT).await
 }
 
 /// Runs the export and refuses a listing of more than `limit` bytes.
@@ -476,10 +461,16 @@ async fn run_within(args: Args, limit: usize) -> Result<()> {
         "the export must be outside the state directory"
     );
     let run_output = AuditOutput::new(&output, &output_parent)?;
-    ensure!(
-        (1..=10_000).contains(&config.max_copies) && (1..=120_000).contains(&config.deadline_ms),
-        "invalid scan budget or deadline"
-    );
+    let budget = crate::reconcile::ScanBudget::new(
+        config.max_copies,
+        config.deadline_ms,
+        config.large_scan_max_bytes,
+    )?;
+    let limit = limit.min(if config.large_scan_max_bytes.is_some() {
+        LARGE_EXPORT_LIMIT
+    } else {
+        EXPORT_LIMIT
+    });
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let now = clock.now();
     // Either custody is accepted: the command verifies under these roots and signs nothing.
@@ -550,6 +541,7 @@ async fn run_within(args: Args, limit: usize) -> Result<()> {
     let transport = MtlsTransport::new(Client::new(identity));
     let reader = UnionReader::new(replication, &roots, &grants, config.max_copies)
         .with_profile(profile)
+        .with_byte_limit(budget.wal_bytes)
         .require_access_document(applied.0, applied.1);
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(config.deadline_ms))
@@ -861,6 +853,7 @@ mod tests {
         now: UnixMillis,
         root_bytes: Vec<u8>,
         roots: Arc<TrustRoots>,
+        checkpoint_key: SigningKey,
         enrolment_key: SigningKey,
         enrolment_cert: Envelope,
     }
@@ -876,16 +869,25 @@ mod tests {
                 caller: workload("tatarus-system/sa/enrolment"),
                 custody,
             };
+            let checkpoint_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
             let document = TrustRootsDocument::new(
                 TrustDomain::parse("export.test").unwrap(),
                 1,
                 custody,
-                vec![TrustRoot {
-                    class: RootKeyClass::Enrolment,
-                    key: root.key.public_key(),
-                    not_before: now.minus(day),
-                    not_after: now.plus(day),
-                }],
+                vec![
+                    TrustRoot {
+                        class: RootKeyClass::Enrolment,
+                        key: root.key.public_key(),
+                        not_before: now.minus(day),
+                        not_after: now.plus(day),
+                    },
+                    TrustRoot {
+                        class: RootKeyClass::LedgerCheckpoint,
+                        key: checkpoint_key.public_key(),
+                        not_before: now.minus(day),
+                        not_after: now.plus(day),
+                    },
+                ],
                 vec![TrustSigner {
                     subject: PersonId::parse("person:auditor1").unwrap(),
                     key: administrator.clone(),
@@ -916,6 +918,7 @@ mod tests {
                 now,
                 root_bytes,
                 roots,
+                checkpoint_key,
                 enrolment_key,
                 enrolment_cert,
             }
@@ -940,6 +943,7 @@ mod tests {
         /// The custody profile of every replica and every writer of the deployment.
         profile: WalProfile,
         replicas: Vec<ReplicaSpec>,
+        stores: Vec<WalStore>,
         /// What each replica applies. A reload replaces it.
         published: Vec<Arc<RwLock<PublishedAccess>>>,
         servers: Vec<(oneshot::Sender<()>, JoinHandle<ShutdownReport>)>,
@@ -985,6 +989,7 @@ mod tests {
                     .unwrap();
             let access = SignedAccess::load(&document, &authority.roots, authority.now).unwrap();
             let mut replicas = Vec::new();
+            let mut stores = Vec::new();
             let mut published = Vec::new();
             let mut servers = Vec::new();
             for (n, member) in members.iter().enumerate() {
@@ -1016,6 +1021,7 @@ mod tests {
                     profile,
                 )
                 .unwrap();
+                stores.push(store.clone());
                 let publication = Arc::new(RwLock::new(PublishedAccess {
                     grants: served.clone(),
                     version: access.version(),
@@ -1059,6 +1065,7 @@ mod tests {
                 ca,
                 profile,
                 replicas,
+                stores,
                 published,
                 servers,
                 config: serde_json::Value::Null,
@@ -2318,6 +2325,156 @@ mod tests {
         restrict(&key_file, 0o600);
 
         rig.export(&rig.config, "good").await.unwrap();
+        rig.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scan_bytes_count_the_same_signed_record_on_every_replica() {
+        let rig = Rig::start(KeyCustody::Evaluation, &grants()).await;
+        let node = rig.node(&revocation_service(), None);
+        let statement = Statement::RevocationAccepted(revocation_at(SystemClock.now()));
+        let record = rig.write(&node, statement, &ALL).await;
+        let entry = json!({
+            "envelope": record.envelope(),
+            "node_chain": record.chain().unwrap().as_ref(),
+        });
+        let bytes = canonical_bytes_of(&entry).unwrap().len();
+        let total = bytes.checked_mul(ALL.len()).unwrap();
+        let mut config = rig.config.clone();
+        config["large_scan_max_bytes"] = json!(total.checked_sub(1).unwrap());
+        let error = rig.refused(&config, "one-byte-short").await;
+        assert!(error.to_string().contains("byte budget"), "{error}");
+        config["large_scan_max_bytes"] = json!(total);
+        rig.export(&config, "exact").await.unwrap();
+        let listing = rig.listing("exact");
+        assert_eq!(listing["verified"][0]["replicas"], replicas(&ALL));
+        rig.stop().await;
+    }
+
+    // Populate real stores directly so preparing 10,002 copies does not
+    // require 10,002 TLS handshakes. Both CLI reads use the actual servers.
+    async fn seed_large_scan(rig: &Rig) {
+        let node = rig.node(&revocation_service(), None);
+        let mut writes = tokio::task::JoinSet::new();
+        for sequence in 1_u64..=3334 {
+            let statement = Statement::RevocationAccepted(RevocationAccepted {
+                sequence,
+                entry_digest: sha256(&sequence.to_be_bytes()),
+                ..revocation_at(SystemClock.now())
+            });
+            let record = node.signer.sign(&statement, &SystemClock).unwrap();
+            let chain = record.chain().unwrap();
+            let verified = record
+                .verify_with_chain(chain, &rig.authority.roots, SystemClock.now())
+                .unwrap();
+            for store in &rig.stores {
+                let store = store.clone();
+                let copy = verified.clone();
+                writes.spawn(async move { store.append(&copy).await.unwrap() });
+            }
+            if writes.len() >= 96 {
+                while let Some(result) = writes.join_next().await {
+                    assert!(!result.unwrap().duplicate);
+                }
+            }
+        }
+        while let Some(result) = writes.join_next().await {
+            assert!(!result.unwrap().duplicate);
+        }
+    }
+
+    fn configure_reconciliation(rig: &Rig, config: &mut serde_json::Value, witness: &Path) {
+        let key = rig.authority.checkpoint_key.to_pkcs8().unwrap();
+        let removed = config.as_object_mut().unwrap().remove("state_dir");
+        assert!(removed.is_some());
+        config["witness_dir"] = json!(witness);
+        config["checkpoint_key"] = json!(rig.file("checkpoint.key", &key));
+        config["receipt_stream"] = json!(rig.file("receipts.json", b"[]"));
+    }
+
+    async fn reconcile(rig: &Rig, config: &serde_json::Value, name: &str) -> Result<()> {
+        let file = rig.file(&format!("{name}.json"), &canonical_bytes_of(config)?);
+        let output = rig.path(name);
+        let parsed = crate::Args::try_parse_from([
+            "tatarusctl",
+            "reconcile-wal",
+            "--config",
+            file.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--initialize",
+        ])?;
+        let crate::Command::ReconcileWal(args) = parsed.command else {
+            bail!("expected reconcile-wal");
+        };
+        crate::reconcile::run(args).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missing_receipts_are_reported_once_per_operation_across_findings_and_mints() {
+        let rig = Rig::start(KeyCustody::Evaluation, &grants()).await;
+        let gateway = rig.node(&engine(), None);
+        let issuer = rig.node(&token_service(), None);
+        let time = SystemClock.now().minus(tatarus_wal::reconcile::RECEIPT_GRACE);
+        // Operation 1 has an outcome and two mints, operation 2 only two mints.
+        // The first already has a WAL finding. The second needs a mint alert.
+        for op in [1, 2] {
+            let intent = Statement::Intent(intent_at(&engine(), op, time));
+            rig.write(&gateway, intent, &[0]).await;
+        }
+        let outcome = Statement::Outcome(outcome_at(&engine(), 1, time));
+        rig.write(&gateway, outcome, &[0]).await;
+        for (token, op) in [(1, 1), (2, 1), (3, 2), (4, 2)] {
+            let mint = Statement::Mint(mint_at(token, Some(op), time));
+            rig.write(&issuer, mint, &[0]).await;
+        }
+        let witness = private_tempdir();
+        let mut config = rig.config.clone();
+        configure_reconciliation(&rig, &mut config, witness.path());
+        let error = reconcile(&rig, &config, "missing").await.unwrap_err();
+        assert!(error.to_string().contains("discrepancies"), "{error}");
+        let file = rig.path("missing/report.json");
+        let report: serde_json::Value = json(&file, EXPORT_LIMIT).unwrap();
+        let alerts: Vec<_> = report["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|alert| alert["kind"] == "request_without_receipt")
+            .collect();
+        assert_eq!(alerts.len(), 2);
+        assert_eq!(alerts[0]["operation_id"], json!(operation(1)));
+        assert!(alerts[0]["jti"].is_null());
+        assert_eq!(alerts[1]["operation_id"], json!(operation(2)));
+        assert!(alerts[1]["jti"].is_string());
+        assert_eq!(report["findings"][0]["kind"], "CommittedWithoutReceipt");
+        assert_eq!(fs::read(file).unwrap(), canonical_bytes_of(&report).unwrap());
+        rig.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn both_commands_verify_over_ten_thousand_copies_without_a_partial_witness() {
+        let rig = Rig::start(KeyCustody::Evaluation, &grants()).await;
+        seed_large_scan(&rig).await;
+        let mut config = rig.config.clone();
+        config["max_copies"] = json!(10_002);
+        config["large_scan_max_bytes"] = json!(128 * 1024 * 1024);
+        config["deadline_ms"] = json!(600_000);
+        rig.export(&config, "large").await.unwrap();
+        let listing = rig.listing("large");
+        assert_eq!(listing["verified"].as_array().unwrap().len(), 3334);
+        assert_eq!(listing["unverified"], json!([]));
+
+        let witness = private_tempdir();
+        configure_reconciliation(&rig, &mut config, witness.path());
+        config["max_copies"] = json!(10_001);
+        let error = reconcile(&rig, &config, "short").await.unwrap_err();
+        assert!(error.to_string().contains("record budget"), "{error}");
+        assert!(!rig.path("short").exists());
+        assert!(!witness.path().join("current.json").exists());
+        config["max_copies"] = json!(10_002);
+        reconcile(&rig, &config, "full").await.unwrap();
+        assert!(rig.path("full/checkpoint.json").exists());
+        assert!(witness.path().join("current.json").exists());
         rig.stop().await;
     }
 
