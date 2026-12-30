@@ -2415,7 +2415,9 @@ mod tests {
         let rig = Rig::start(KeyCustody::Evaluation, &grants()).await;
         let gateway = rig.node(&engine(), None);
         let issuer = rig.node(&token_service(), None);
-        let time = SystemClock.now().minus(tatarus_wal::reconcile::RECEIPT_GRACE);
+        let time = SystemClock
+            .now()
+            .minus(tatarus_wal::reconcile::RECEIPT_GRACE);
         // Operation 1 has an outcome and two mints, operation 2 only two mints.
         // The first already has a WAL finding. The second needs a mint alert.
         for op in [1, 2] {
@@ -2447,7 +2449,10 @@ mod tests {
         assert_eq!(alerts[1]["operation_id"], json!(operation(2)));
         assert!(alerts[1]["jti"].is_string());
         assert_eq!(report["findings"][0]["kind"], "CommittedWithoutReceipt");
-        assert_eq!(fs::read(file).unwrap(), canonical_bytes_of(&report).unwrap());
+        assert_eq!(
+            fs::read(file).unwrap(),
+            canonical_bytes_of(&report).unwrap()
+        );
         rig.stop().await;
     }
 
