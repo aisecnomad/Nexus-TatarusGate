@@ -110,6 +110,11 @@ def _prepare(proofs, pending, candidate, deployment, claim, observations, eviden
 
 def recheck_capture(proofs, candidate, deployment, claim, observations, capture_pin):
     """Re-run the claim checker on the published capture without writing a reviewer index."""
+    checker.require(claim in CLAIMS and not os.path.lexists(proofs / claim), REFUSED)
+    revocation_capture.private_location(proofs)
+    info = proofs.lstat()
+    checker.require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+                    and not info.st_mode & 0o077, REFUSED)
     with TemporaryDirectory(dir=proofs) as directory:
         pending = Path(directory)
         for name in ("cluster", "cluster.nodes", "cluster.pods"):

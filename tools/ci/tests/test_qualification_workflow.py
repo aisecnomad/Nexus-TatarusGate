@@ -118,6 +118,7 @@ class ReadDiagnostics(unittest.TestCase):
                             "capture_sha256": "3" * 64, "release_authorized": False}
                 cases.append({"claim": claim, "candidate": candidate, "profile": "test-environment",
                               "proposal": proposal, "capture_sha256": proposal["capture_sha256"],
+                              "proposal_sha256": "4" * 64,
                               "observations": policy, "cluster": pins, "release_authorized": False})
             rehearsal = {"claim": "RC-8", "accepted": False, "scope": "rehearsal", "custody": "same-host",
                          "release_authorized": False, "review": policy}
@@ -142,7 +143,10 @@ class ReadDiagnostics(unittest.TestCase):
                                      (wal, "replicas_exercised", 2), (wal, "reads_during_pause", 4),
                                      (receipt, "floor_sha256", "e" * 64),
                                      (cases[0], "cluster", {}), (cases[1], "capture_sha256", "e" * 64),
+                                     (cases[0], "proposal_sha256", "not-a-sha256"),
                                      (cases[0]["proposal"], "status", "pass"),
+                                     (cases[0]["proposal"], "profile", "production"),
+                                     (cases[0]["proposal"], "release_authorized", True),
                                      (cases[1], "candidate", {}), (rehearsal, "accepted", True),
                                      (report["claims"]["RC-2"], "evidence_check", "receipt-adapters-disabled"),
                                      (report, "claims", {}), (report, "accepted_claims", 1),

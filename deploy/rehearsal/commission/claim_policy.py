@@ -133,7 +133,7 @@ class InstalledReview:
         expected = ("RC-2", "RC-3")
         if tuple(r["claim"] for r in self.reports) != expected:
             raise ValueError("expected the policy and delegation checks in order")
-        if any((self.proofs / claim).exists() for claim in expected):
+        if any(os.path.lexists(self.proofs / claim) for claim in expected):
             raise ValueError("collector must not publish a reviewer index")
         for report in self.reports:
             claim = report["claim"]
@@ -144,6 +144,8 @@ class InstalledReview:
             record, _ = claim_review.checker.document(self.proofs / "cluster", report["cluster"]["record_sha256"])
             if (proposal != report["proposal"] or proposal["capture_sha256"] != report["capture_sha256"]
                     or proposal.get("schema") != claim_review.PROPOSAL_SCHEMA
+                    or proposal.get("claim") != claim or proposal.get("profile") != claim_review.PROFILE
+                    or proposal.get("candidate") != self.candidate
                     or proposal.get("producer") != "ci-collector" or proposal.get("status") != "proposed"
                     or set(proposal) != claim_review.PROPOSAL_FIELDS
                     or proposal.get("release_authorized") is not False
