@@ -368,23 +368,19 @@ impl LocalDesk {
             if let Some((expires, status)) = inner.handed_off.get(ticket) {
                 Some(status.as_ref().filter(|_| now < *expires).cloned())
             } else {
-                None
+                return inner
+                    .tickets
+                    .get(ticket)
+                    .map(|held| Self::ticket_status(held, now));
             }
         };
-        if let Some(cached) = cached {
-            let mut status = cached?;
-            if let Some(handoff) = self.handoff.get()
-                && let Some(live_state) = handoff.handed_off_state(ticket, now)
-            {
-                status.state = live_state;
-            }
-            return Some(status);
+        let mut status = cached??;
+        if let Some(handoff) = self.handoff.get()
+            && let Some(live_state) = handoff.handed_off_state(ticket, now)
+        {
+            status.state = live_state;
         }
-        let inner = self.lock();
-        inner
-            .tickets
-            .get(ticket)
-            .map(|held| Self::ticket_status(held, now))
+        Some(status)
     }
 
     fn ticket_status(held: &Held, now: UnixMillis) -> TicketStatus {
