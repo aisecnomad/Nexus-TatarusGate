@@ -849,6 +849,14 @@ impl LocalDesk {
                 "no current notice and eligibility for this rule",
             )));
         }
+        held.ticket
+            .precheck_assertion(
+                &rule,
+                verified.person(),
+                matches!(verified, Signed::Approval(_)),
+                now,
+            )
+            .map_err(DeskError::Ticket)?;
         Ok(PreparedSubmission {
             rule,
             issued,
@@ -935,60 +943,82 @@ impl LocalDesk {
 
         // Concurrent requests can verify against the same prior count and
         // finish out of order, including when the desk has no shared store.
-        let entry = sign_counts
-            .entry(prepared.credential.credential_id)
-            .or_insert(0);
+        let credential_id = prepared.credential.credential_id.clone();
+        let challenge_id = match &prepared.verified {
+            Signed::Approval(verified) => verified.challenge_id(),
+            Signed::Denial(verified) => verified.challenge_id(),
+        };
+        let stored_count = sign_counts.get(&credential_id).copied().unwrap_or(0);
         let next = prepared.verified.sign_count();
-        if *entry != 0 && next <= *entry {
+        if stored_count != 0 && next <= stored_count {
             return Err(refuse(
                 held,
                 self.limits.max_refused_assertions,
                 AssertionError::ClonedAuthenticator,
             ));
         }
-        *entry = next;
 
         let outcome = match prepared.verified {
             Signed::Approval(verified) => {
-                let key = EntryCodeKey::derive(
+                let key = match EntryCodeKey::derive(
                     &self.code_master,
                     held.ticket.tenant(),
                     held.ticket.created_utc_day(),
-                )
-                .map_err(DeskError::Ticket)?;
-                let progress = held
-                    .ticket
-                    .record_assertion(
-                        verified,
-                        prepared.entry_code.as_deref(),
-                        Some(&key),
-                        registry,
-                        &held.exclusions,
-                        now,
-                    )
-                    .map_err(DeskError::Ticket)?;
-                let (outcome, unsatisfied_rules) = match progress {
-                    TicketProgress::StillPending { unsatisfied_rules } => {
-                        (OutcomeKind::Recorded, unsatisfied_rules)
-                    }
-                    TicketProgress::AllRulesApproved => (OutcomeKind::Approved, 0),
+                ) {
+                    Ok(key) => key,
+                    Err(err) => return Err(DeskError::Ticket(err)),
                 };
-                AssertionOutcome {
-                    outcome,
-                    unsatisfied_rules,
-                    fast_decision: held.ticket.fast_decision_flagged(),
-                    spc_used: prepared.spc_used,
+                match held.ticket.record_assertion(
+                    verified,
+                    prepared.entry_code.as_deref(),
+                    Some(&key),
+                    registry,
+                    &held.exclusions,
+                    now,
+                ) {
+                    Ok(progress) => {
+                        sign_counts.insert(credential_id, next);
+                        let (outcome, unsatisfied_rules) = match progress {
+                            TicketProgress::StillPending { unsatisfied_rules } => {
+                                (OutcomeKind::Recorded, unsatisfied_rules)
+                            }
+                            TicketProgress::AllRulesApproved => (OutcomeKind::Approved, 0),
+                        };
+                        AssertionOutcome {
+                            outcome,
+                            unsatisfied_rules,
+                            fast_decision: held.ticket.fast_decision_flagged(),
+                            spc_used: prepared.spc_used,
+                        }
+                    }
+                    Err(err) => {
+                        if held.ticket.is_challenge_used(challenge_id) {
+                            sign_counts.insert(credential_id, next);
+                        }
+                        return Err(DeskError::Ticket(err));
+                    }
                 }
             }
             Signed::Denial(verified) => {
-                held.ticket
+                match held
+                    .ticket
                     .deny_signed(&verified, registry, &held.exclusions, now)
-                    .map_err(DeskError::Ticket)?;
-                AssertionOutcome {
-                    outcome: OutcomeKind::Denied,
-                    unsatisfied_rules: held.ticket.holds().len(),
-                    fast_decision: held.ticket.fast_decision_flagged(),
-                    spc_used: prepared.spc_used,
+                {
+                    Ok(()) => {
+                        sign_counts.insert(credential_id, next);
+                        AssertionOutcome {
+                            outcome: OutcomeKind::Denied,
+                            unsatisfied_rules: held.ticket.holds().len(),
+                            fast_decision: held.ticket.fast_decision_flagged(),
+                            spc_used: prepared.spc_used,
+                        }
+                    }
+                    Err(err) => {
+                        if held.ticket.is_challenge_used(challenge_id) {
+                            sign_counts.insert(credential_id, next);
+                        }
+                        return Err(DeskError::Ticket(err));
+                    }
                 }
             }
         };

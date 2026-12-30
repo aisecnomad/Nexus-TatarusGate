@@ -72,13 +72,28 @@ impl RouteResponse {
     }
 
     fn read(context: &ResponseContext, response: &BackendResponse) -> Read {
-        let content_type = response
+        if response
             .headers
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            .and_then(|(_, value)| std::str::from_utf8(value).ok());
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        {
+            return Read::Unreadable;
+        }
+        let mut content_types = response
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+        let Some((_, first_type)) = content_types.next() else {
+            return Read::Unreadable;
+        };
+        if content_types.next().is_some() {
+            return Read::Unreadable;
+        }
+        let Ok(content_type) = std::str::from_utf8(first_type) else {
+            return Read::Unreadable;
+        };
         let parsed = match parse_response(
-            content_type,
+            Some(content_type),
             &response.body,
             &context.request_id,
             &ResponseLimits::DEFAULT,

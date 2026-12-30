@@ -98,7 +98,7 @@ The [control plane design](docs/background.md) covers models, tools, APIs, datab
 - **Deterministic policy.** A Cedar denial blocks the call. Optional advisors can restrict a permit.
 - **Planned content inspection.** Origin zones, spotlighting, classifiers and auditor models are outside the Release 1a request path. The gateway does not scan arguments or results for sensitive data or prompt injection.
 - **Audit evidence.** The gateway writes a signed intent before dispatch. Cross-protocol OpenTelemetry tracing is a design goal.
-- **Active intervention.** Signed revocations block subsequent calls. The standalone server accepts human approval only in the [isolated pilot](docs/how-to/service-approval-ceremony.md). Interrupting a running operation based on taint remains a design goal.
+- **Active intervention.** Signed revocations block subsequent calls. The standalone server accepts human approval in the [isolated pilot](docs/how-to/service-approval-ceremony.md) and exposes opt-in multi-pod `write-authority` / `approval-desk` ceremonies (`processor.writeAuthority`, unqualified for production until external IdP, notification, and HSM custody are qualified). Interrupting a running operation based on taint remains a design goal.
 
 #### Why a vendor-neutral control plane
 

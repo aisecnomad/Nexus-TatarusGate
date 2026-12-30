@@ -1,6 +1,6 @@
 # TatarusGate engineering chart
 
-Version `0.1.0-pre.1a.1` installs a stock Envoy gateway for one buffered `POST /mcp` route, the external processor, the connector and its record store, the Token Service, three receipt WAL replicas and the revocation authority. The standalone binaries support the governed read pilot. Approval staging for reversible writes still requires a trusted embedded processor host. The pre-release chart supplies neither that host nor release qualification. [Release 1a contract](../../../docs/release-contract.md) · [Annotation pilot](../../../docs/how-to/qualify-the-read-pilot.md#enroll-the-optional-annotation-task)
+Version `0.1.0-pre.1a.1` installs a stock Envoy gateway for one buffered `POST /mcp` route, the external processor, the connector and its record store, the Token Service, three receipt WAL replicas and the revocation authority. The standalone binaries support the governed read pilot and an opt-in multi-pod write-ceremony profile (`processor.writeAuthority`, `tokend.approvalDesk`, `approvalVerifier.useTokendDesk`); full multi-pod write qualification still awaits external IdP, notification, and hardware-custody verification. [Release 1a contract](../../../docs/release-contract.md) · [Annotation pilot](../../../docs/how-to/qualify-the-read-pilot.md#enroll-the-optional-annotation-task)
 
 ## What runs
 

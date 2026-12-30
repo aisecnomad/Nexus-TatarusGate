@@ -5368,6 +5368,44 @@ evidence:
     Broker queue tracking.
 
     '
+- requirement: INS-228
+  covers: partial
+  tests:
+  - tatarus-inspection::media::outages_and_timeouts_apply_the_uninspected_content_policy
+  - tatarus-inspection::adversarial_security::pending_audit_ticket_transitions_and_deep_path_outage_never_pass_high_impact
+  shows: 'When conversion times out or fails closed before the route deadline, `MediaInspector` classifies
+    the item via `evaluate_modality_policy` with `conversion_timed_out = true`, tagging it uninspected
+    and blocking high-impact or tainted paths while tainting clean ordinary paths without releasing media.
+
+    '
+  not_shown: 'Live gateway end-to-end Whisper/Tesseract OCR process latency measurements on production GPU/CPU hosts.
+
+    '
+- requirement: INS-230
+  covers: partial
+  tests:
+  - tatarus-inspection::media::preserves_zone_and_blocks_sensitive_content_in_every_recorded_mode
+  - tatarus-inspection::lib::router::tests::distinct_model_family_and_multimodal_rules_fail_closed
+  shows: '`MediaInspector` and `evaluate_modality_policy` block personal data discovered inside recorded
+    PNG, WAV, and MP4 content regardless of text redaction mode and withhold `auditor_text`.
+
+    '
+  not_shown: 'Live OCR/Whisper extraction accuracy on external noisy images, audio streams, or video codecs.
+
+    '
+- requirement: INS-231
+  covers: partial
+  tests:
+  - tatarus-inspection::adversarial_security::media_inspector_enforces_post_conversion_domain_check_and_restricted_list
+  - tatarus-inspection::lib::router::tests::distinct_model_family_and_multimodal_rules_fail_closed
+  shows: 'When OCR/transcript screening finds a restricted-list term inside converted media, `evaluate_modality_policy`
+    and `MediaInspector` force `InspectionAction::Block` and withhold `auditor_text`, while non-blocked
+    detected data classes disallowing the target domain fail closed with `MediaError::Domain`.
+
+    '
+  not_shown: 'Live gateway HTTP proxy enforcement against containerized OCR conversion workers.
+
+    '
 - requirement: INS-238
   covers: partial
   tests:

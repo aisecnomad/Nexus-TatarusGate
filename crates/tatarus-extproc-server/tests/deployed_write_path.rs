@@ -2167,3 +2167,142 @@ async fn pending_capacity_reservation_releases_on_desk_error_and_cancellation() 
     drop(tokio::time::timeout(GENEROUS, stub_task).await);
     Box::pin(cluster.stop()).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_preserves_pending_ceremony_when_staging_refuses_and_succeeds_on_retry() {
+    let mut cluster = MultiServiceCluster::start().await;
+
+    let issuer_client = MtlsClient::new(cluster.grant_issuer_id.clone());
+    let grant_payload = canonical_bytes_of(cluster.grant.record()).unwrap();
+    let (status, _) = post_json(
+        &issuer_client,
+        &cluster.write_dest,
+        "/v1/task-grants",
+        &grant_payload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let agent_client = MtlsClient::new(cluster.agent_id.clone());
+    let open_req = WriteCeremonyRequest {
+        route: ROUTE.to_owned(),
+        subject_token: cluster.root.compact_jws.clone(),
+        body: String::from_utf8(cluster.body.clone()).unwrap(),
+        preview_digest: cluster.preview_digest.to_prefixed(),
+        preview_summary: Some(cluster.preview_summary.clone()),
+        proof: cluster.proof.clone(),
+    };
+    let open_bytes = serde_json::to_vec(&open_req).unwrap();
+    let rp = RelyingParty::new(webauthn::ORIGIN, webauthn::RP_ID).unwrap();
+    let rule = RuleId::parse(CEDAR_HOLD_RULE).unwrap();
+    let entry = cluster
+        .registry
+        .approver_by_person(&PersonId::parse("person:requester").unwrap())
+        .unwrap()
+        .clone();
+
+    // Helper: open, approve (with incrementing sign_count), return (ticket_id, commit_path).
+    let mut tickets = Vec::new();
+    for sign_count in [2_u32, 3_u32] {
+        let (status, resp_bytes) = post_json(
+            &agent_client,
+            &cluster.write_dest,
+            "/v1/write-ceremonies",
+            &open_bytes,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let opened: WriteCeremonyResponse = serde_json::from_slice(&resp_bytes).unwrap();
+        let tid = TicketId::parse(&opened.ticket_id).unwrap();
+        let challenge = cluster
+            .remote_desk
+            .challenge(&tid, &rule, CeremonyDecision::Approve)
+            .await
+            .unwrap();
+        let expected_h = Sha256Digest::from_hex(opened.h.strip_prefix("sha256:").unwrap()).unwrap();
+        let assertion = webauthn::build_es256_assertion(
+            &rp,
+            &cluster.approver_key,
+            &decode_challenge_id(&challenge.challenge_id),
+            &expected_h,
+            0x05,
+            sign_count,
+        );
+        let outcome = cluster
+            .remote_desk
+            .submit(
+                &tid,
+                AssertionSubmission {
+                    rule: rule.as_str().to_owned(),
+                    decision: CeremonyDecision::Approve,
+                    challenge_id: challenge.challenge_id,
+                    credential_id: entry.credentials[0].credential_id.as_str().to_owned(),
+                    authenticator_data: b64url_encode(&assertion.auth_data),
+                    client_data_json: b64url_encode(&assertion.client_data_json),
+                    signature: b64url_encode(&assertion.signature_der),
+                    entry_code: None,
+                    spc_used: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.outcome, OutcomeKind::Approved);
+        tickets.push(format!("/v1/write-ceremonies/{}/commit", opened.ticket_id));
+    }
+    assert_eq!(cluster.write_api.pending_count(), 2);
+
+    // 1. First ceremony commits and stages `(txn, actor, sha256(body))`.
+    let (status, _) = post_json(&agent_client, &cluster.write_dest, &tickets[0], b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cluster.write_api.pending_count(), 1);
+
+    // 2. Second ceremony collides on the active staged slot -> 409 staging_refused,
+    //    AND its pending ceremony stays intact for retry.
+    let (status, resp_bytes) =
+        post_json(&agent_client, &cluster.write_dest, &tickets[1], b"").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let err: ErrorResponse = serde_json::from_slice(&resp_bytes).unwrap();
+    assert_eq!(err.error, "staging_refused");
+    assert_eq!(
+        cluster.write_api.pending_count(),
+        1,
+        "transient staging refusal must keep the approved ceremony retryable"
+    );
+
+    // 3. Dispatching the first staged write drains the collision key cleanly.
+    let ca = cluster.ca.take().unwrap();
+    let harness = Harness::start_gateway_as(
+        cluster.deployment.clone(),
+        ca,
+        cluster.world.clock.clone(),
+        cluster.processor_id.clone(),
+        |s| s,
+    )
+    .await;
+    let mut envoy = harness.envoy().await;
+    let (stream, reply) = submit_body(
+        &mut envoy,
+        &cluster.world,
+        &cluster.root.compact_jws,
+        &cluster.body,
+    )
+    .await;
+    let _ = forwarded(reply);
+    assert_eq!(stream.finish().await, 0);
+    harness.stop().await;
+
+    // 4. Retrying `/commit` on the second ceremony now succeeds cleanly.
+    let (status, resp_bytes) =
+        post_json(&agent_client, &cluster.write_dest, &tickets[1], b"").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&resp_bytes)
+    );
+    let committed: CommitWriteResponse = serde_json::from_slice(&resp_bytes).unwrap();
+    assert_eq!(committed.state, "staged");
+    assert_eq!(cluster.write_api.pending_count(), 0);
+
+    Box::pin(cluster.stop()).await;
+}

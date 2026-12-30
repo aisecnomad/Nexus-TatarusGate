@@ -731,15 +731,6 @@ impl RoutePorts {
             })
             .map(|tool| tool.name.clone())
             .collect();
-        if visible.is_empty() {
-            tracing::info!(
-                backend = backend.name.as_str(),
-                served = served.len(),
-                callable = candidates.len(),
-                "tools/list is empty for this caller; a tool is shown only when the Registry \
-                 pin, the agent's grant and a policy permit for tools/list all allow it"
-            );
-        }
         let mut result = Object::new();
         result
             .insert("tools", Value::Array(served))
@@ -749,9 +740,18 @@ impl RoutePorts {
             filter_tools_list(&served, &visible, request.revision().era()).map_err(|error| {
                 Refusal::new(error.reason(), error.stage()).with_trace(trace.clone())
             })?;
+        let kept_tools = filtered.kept_names().clone();
+        if kept_tools.is_empty() {
+            tracing::info!(
+                backend = backend.name.as_str(),
+                callable = candidates.len(),
+                "tools/list is empty for this caller; a tool is shown only when the Registry \
+                 pin, the agent's grant and a policy permit for tools/list all allow it"
+            );
+        }
         let reply = filtered.reply(request.id());
         self.pending_list = Some(PendingList {
-            tools: visible,
+            tools: kept_tools,
             policy,
             publication,
             token: admitted

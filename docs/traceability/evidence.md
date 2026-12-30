@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 514 of 3,889 requirements have an entry (454 of 2,757 security-critical): 6 full and 508 partial, over 1099 named tests.
+Branch `main`. 517 of 3,889 requirements have an entry (457 of 2,757 security-critical): 6 full and 511 partial, over 1102 named tests.
 
 ## By section
 
@@ -25,7 +25,7 @@ Branch `main`. 514 of 3,889 requirements have an entry (454 of 2,757 security-cr
 | Authorization and policy | POL | 142 | 0 | 53 |
 | Human approval | APR | 129 | 3 | 34 |
 | Tool, MCP, A2A and model mediation | MED | 209 | 0 | 12 |
-| Inspection | INS | 248 | 0 | 14 |
+| Inspection | INS | 248 | 0 | 17 |
 | Data protection | DAT | 172 | 0 | 1 |
 | Persistent memory | MEM | 144 | 0 | 9 |
 | Sandboxed execution | SBX | 84 | 0 | 0 |
@@ -4175,6 +4175,42 @@ Partial; security-critical; components at level library.
 Tests:
 - `tatarus-inspection::lib::router::tests::high_impact_outage_routes_to_approval_or_503_and_never_passes_unaudited`
 - `tatarus-inspection::adversarial_security::pending_audit_ticket_transitions_and_deep_path_outage_never_pass_high_impact`
+
+### INS-228: Past the conversion deadline the content counts as uninspected
+
+Partial; security-critical; components at level library.
+
+**Shows.** When conversion times out or fails closed before the route deadline, `MediaInspector` classifies the item via `evaluate_modality_policy` with `conversion_timed_out = true`, tagging it uninspected and blocking high-impact or tainted paths while tainting clean ordinary paths without releasing media.
+
+**Does not show.** Live gateway end-to-end Whisper/Tesseract OCR process latency measurements on production GPU/CPU hosts.
+
+Tests:
+- `tatarus-inspection::media::outages_and_timeouts_apply_the_uninspected_content_policy`
+- `tatarus-inspection::adversarial_security::pending_audit_ticket_transitions_and_deep_path_outage_never_pass_high_impact`
+
+### INS-230: Personal data found in an image, audio or video is blocked
+
+Partial; security-critical; components at level library.
+
+**Shows.** `MediaInspector` and `evaluate_modality_policy` block personal data discovered inside recorded PNG, WAV, and MP4 content regardless of text redaction mode and withhold `auditor_text`.
+
+**Does not show.** Live OCR/Whisper extraction accuracy on external noisy images, audio streams, or video codecs.
+
+Tests:
+- `tatarus-inspection::media::preserves_zone_and_blocks_sensitive_content_in_every_recorded_mode`
+- `tatarus-inspection::lib::router::tests::distinct_model_family_and_multimodal_rules_fail_closed`
+
+### INS-231: A restricted-list term found in an image, audio or video is blocked
+
+Partial; security-critical; components at level library.
+
+**Shows.** When OCR/transcript screening finds a restricted-list term inside converted media, `evaluate_modality_policy` and `MediaInspector` force `InspectionAction::Block` and withhold `auditor_text`, while non-blocked detected data classes disallowing the target domain fail closed with `MediaError::Domain`.
+
+**Does not show.** Live gateway HTTP proxy enforcement against containerized OCR conversion workers.
+
+Tests:
+- `tatarus-inspection::adversarial_security::media_inspector_enforces_post_conversion_domain_check_and_restricted_list`
+- `tatarus-inspection::lib::router::tests::distinct_model_family_and_multimodal_rules_fail_closed`
 
 ### INS-238: The hold-back window on prose is 512 bytes by default
 
