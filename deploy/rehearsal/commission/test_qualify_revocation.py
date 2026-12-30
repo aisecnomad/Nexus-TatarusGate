@@ -44,7 +44,7 @@ class Acknowledgements(unittest.TestCase):
         self.run = self.enterContext(patch.object(diagnostic.subprocess, "run"))
 
     def test_pinned_operator_command_returns_only_a_sequence(self):
-        for number in (1, 2):
+        for number in (1, 2, 10_001, 43_200, 63_200):
             self.run.return_value = subprocess.CompletedProcess([], 0, signed_output(number))
             self.assertEqual(diagnostic.kill_transaction(KUBE, TXN), number)
         command = self.run.call_args.args[0]
@@ -82,7 +82,7 @@ class Acknowledgements(unittest.TestCase):
             signed_output(payload=dict(payload, owner="other")),
             signed_output(payload=dict(payload, origin="automated")),
             signed_output(payload=dict(payload, selector=dict(payload["selector"], value=TXN[:-1] + "9"))),
-            *[signed_output(n) for n in (0, -1, 10_001, True, "1", 1.0)],
+            *[signed_output(n) for n in (0, -1, 63_201, True, "1", 1.0)],
         ]
         for code, raw in [(0, raw) for raw in invalid] + [(1, valid)]:
             self.run.return_value = subprocess.CompletedProcess([], code, raw)
