@@ -10,15 +10,33 @@ on:
         type: string
         default: '0'
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: test-environment-qualification-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  preflight:
+    name: Require owner dispatch on protected main or test-environment branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check the repository, actor and protected branch before running repository code
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+          [[ "$GITHUB_REF_PROTECTED" == true ]]
+          [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/test-environment/* ]]
+          [[ "$GITHUB_REPOSITORY" == aisecnomad/Nexus-TatarusGate ]]
+          [[ "$GITHUB_REPOSITORY_ID" == 1481738990 && "$GITHUB_REPOSITORY_OWNER_ID" == 193167434 ]]
+          [[ "$GITHUB_ACTOR_ID" == "$GITHUB_REPOSITORY_OWNER_ID" && "$GITHUB_TRIGGERING_ACTOR" == "$GITHUB_REPOSITORY_OWNER" ]]
+
   diagnostics:
+    needs: preflight
+    permissions:
+      contents: read
     uses: $/.github/workflows/engineering-distribution.yml
     with:
       read_diagnostics: true

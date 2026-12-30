@@ -64,8 +64,9 @@ def exchange(host, port, identity, peer, path, body=None, headers=None):
 class Sessions(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory(prefix="tatarus-kind-diagnostic-")))
+        (root / "kubeconfig").touch(mode=0o600)
         self.fixture = root / "fixture"
-        self.fixture.mkdir()
+        self.fixture.mkdir(mode=0o700)
         self.uids = {session.commission.CHECKER: UID}
         (self.fixture / "pod-uids.json").write_text(json.dumps(self.uids))
         self.kube = session.cluster_kube(root / "kubeconfig", "kind-tg-read-0123456789abcdef")
@@ -160,6 +161,19 @@ class Sessions(unittest.TestCase):
         self.uids[session.commission.CHECKER] = UID
         self.kube[4] = "other"
         with self.assertRaises(RuntimeError):
+            self.monitor()
+        self.spawn.assert_not_called()
+
+    def test_world_readable_or_symlinked_config_is_refused(self):
+        kubeconfig = self.fixture.parent / "kubeconfig"
+        kubeconfig.chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, "^" + session.REFUSED + "$"):
+            self.monitor()
+        kubeconfig.unlink()
+        other = self.fixture.parent / "real-kubeconfig"
+        other.touch(mode=0o600)
+        kubeconfig.symlink_to(other)
+        with self.assertRaisesRegex(RuntimeError, "^" + session.REFUSED + "$"):
             self.monitor()
         self.spawn.assert_not_called()
 

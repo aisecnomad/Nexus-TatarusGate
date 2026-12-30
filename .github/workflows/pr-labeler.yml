@@ -2,12 +2,15 @@
 name: Pull Request Labeler
 
 on:
+  push:
+    branches:
+      - main
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch:
     inputs:
       pr:
-        description: Open PR number (0 to reconcile all)
+        description: PR number to reconcile (0 for all open PRs; accepts closed/merged PR numbers)
         required: false
         type: number
         default: 0
@@ -16,12 +19,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: pr-labeler
+  group: pr-labeler-${{ github.event_name }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
   labeler:
-    name: Label open pull requests
+    name: Label pull requests from trusted default-branch rules
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -46,6 +49,7 @@ jobs:
       - name: Apply trusted rules to current PR metadata
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ inputs.pr || 0 }}
         run: |
@@ -54,12 +58,14 @@ jobs:
           rules="$RUNNER_TEMP/label-rules.yml"
           gh api --method GET "$api/contents/.github/labeler.yml" -f "ref=$GITHUB_SHA" --jq '.content' |
             base64 --decode > "$rules"
-          if [[ "$PR_NUMBER" == 0 ]]; then
+          if [[ "$EVENT_NAME" == push ]]; then
+            gh api --method GET "$api/commits/$GITHUB_SHA/pulls" --jq '.[]'
+          elif [[ "$PR_NUMBER" == 0 ]]; then
             gh api --paginate --method GET "$api/pulls" -f state=open -F per_page=100 --jq '.[]'
           else
             [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
-            gh api "$api/pulls/$PR_NUMBER" | jq -e 'select(.state == "open")'
-          fi | jq -c '{pull_request: {number, head: {ref: .head.ref}, base: {ref: .base.ref}}}' > "$RUNNER_TEMP/open-prs.jsonl"
+            gh api "$api/pulls/$PR_NUMBER"
+          fi | jq -c '{pull_request: {number, head: {ref: .head.ref}, base: {ref: .base.ref}}}' > "$RUNNER_TEMP/target-prs.jsonl"
 
           # Labeler reads branch predicates from the event and changed files by
           # PR number. Give each invocation only those GitHub-issued fields.
@@ -69,10 +75,11 @@ jobs:
           # with a dot, which the rules for `.github/**` need.
           status=0
           while IFS= read -r metadata; do
+            [[ -n "$metadata" ]] || continue
             printf '%s\n' "$metadata" > "$RUNNER_TEMP/label-event.json"
             env GITHUB_EVENT_PATH="$RUNNER_TEMP/label-event.json" \
               "INPUT_REPO-TOKEN=$GH_TOKEN" "INPUT_CONFIGURATION-PATH=$rules" \
               INPUT_SYNC-LABELS=false INPUT_DOT=true \
               node labeler/dist/index.js || status=1
-          done < "$RUNNER_TEMP/open-prs.jsonl"
+          done < "$RUNNER_TEMP/target-prs.jsonl"
           exit "$status"

@@ -769,6 +769,16 @@ impl TokenService {
             .map_err(MintError::Approval)
     }
 
+    /// Reports the current [`tatarus_approval::TicketState`] of a held approval
+    /// ticket, if still retained in memory.
+    #[must_use]
+    pub fn approval_ticket_state(
+        &self,
+        ticket_id: &tatarus_core::TicketId,
+    ) -> Option<tatarus_approval::TicketState> {
+        self.approvals.ticket_state(ticket_id).cloned()
+    }
+
     /// Checks `pod_uid` against the state isolation `agent_spiffe` declares, changing nothing.
     ///
     /// Returns the binding to record once the mint this check belongs to has succeeded, or

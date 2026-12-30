@@ -182,6 +182,20 @@ class Failover(unittest.TestCase):
         self.assertEqual(len(self.changes), 2)
         self.client.assert_not_called()
 
+    def test_synchronous_pause_failure_on_running_task_preserves_pause_stage(self):
+        def unpaused(command, *args):
+            if "pause" in command:
+                return 1, b"private"
+            if "resume" in command:
+                return 1, b"cannot resume running task"
+            return self.command(command, *args)
+        self.output.side_effect = unpaused
+        with self.assertRaisesRegex(RuntimeError, "during pause$") as caught:
+            self.exercise()
+        self.assertIsNone(caught.exception.__context__)
+        self.assertEqual(self.changes, [])
+        self.client.assert_not_called()
+
     def test_unconfirmed_recovery_stops_before_another_pause(self):
         def broken(command, *args):
             result = self.command(command, *args)

@@ -16,6 +16,8 @@ ci:
           - any-glob-to-any-file:
               - ".github/**"
               - "tools/ci/**"
+              - "tools/helm/**"
+              - "tools/governance/**"
               - "deny.toml"
       - head-branch:
           - "^ci/"
@@ -30,16 +32,27 @@ dependencies:
       - any-glob-to-any-file:
           - "Cargo.lock"
           - "Cargo.toml"
+          - "crates/**/Cargo.toml"
+          - "fuzz/Cargo.toml"
+          - "fuzz/Cargo.lock"
           - "deny.toml"
+          - "controller/go.mod"
+          - "controller/go.sum"
+          - "contracts/jcs/go/go.mod"
+          - "examples/**/go.mod"
+          - "examples/**/go.sum"
           - "reference/requirements.txt"
           - "tools/ci/requirements*.txt"
           - "conformance/package*.json"
+          - "sdk/**/pyproject.toml"
+          - "sdk/**/package*.json"
 
 documentation:
   - changed-files:
       - any-glob-to-any-file:
           - "README.md"
           - "CONTRIBUTING.md"
+          - "GOVERNANCE.md"
           - "SECURITY.md"
           - "docs/**"
 
@@ -69,15 +82,23 @@ revocation:
           - "crates/tatarusctl/**"
 
 security:
-  - changed-files:
-      - any-glob-to-any-file:
-          - "SECURITY.md"
-          - ".gitleaks.toml"
-          - "deny.toml"
-          - "crates/**"
-          - "controller/**"
-          - "docs/security-invariants*.md"
-          - "docs/security-model.md"
+  - any:
+      - changed-files:
+          - any-glob-to-any-file:
+              - "SECURITY.md"
+              - ".gitleaks.toml"
+              - "deny.toml"
+              - "crates/**"
+              - "controller/**"
+              - "deploy/**"
+              - "packaging/**"
+              - "sdk/**"
+              - "tools/agentbom/**"
+              - "tools/helm/**"
+              - "docs/security-invariants*.md"
+              - "docs/security-model.md"
+      - head-branch:
+          - "^security/"
 
 tool-pin:
   - changed-files:
@@ -95,6 +116,37 @@ evidence:
   - changed-files:
       - any-glob-to-any-file:
           - "docs/traceability/evidence.*"
+
+rust:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "Cargo.toml"
+          - "Cargo.lock"
+          - "rust-toolchain.toml"
+          - "crates/**"
+          - "fuzz/**"
+          - "**/*.rs"
+
+python:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.py"
+          - "**/pyproject.toml"
+          - "**/requirements*.txt"
+
+go:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.go"
+          - "**/go.mod"
+          - "**/go.sum"
+
+docker:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/Dockerfile*"
+          - "**/docker-compose*.yml"
+          - "deploy/**"
 
 phase-0:
   - any:

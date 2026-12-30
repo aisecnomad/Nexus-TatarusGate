@@ -227,17 +227,25 @@ def _sha256_of(comp: dict) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def _load_cargo_lock(path: Path) -> dict[tuple[str, str], str]:
+def _load_cargo_lock(path: Path) -> tuple[dict[tuple[str, str], str], set[tuple[str, str]]]:
     raw, _ = read_bounded_regular(path, MAX_SBOM_BYTES)
     lock = tomllib.loads(raw.decode("utf-8"))
     packages = lock.get("package")
     if not isinstance(packages, list):
         raise ValueError("Cargo.lock missing [[package]] entries")
     registry: dict[tuple[str, str], str] = {}
+    workspace: set[tuple[str, str]] = set()
     for pkg in packages:
-        if isinstance(pkg, dict) and pkg.get("source") and isinstance(pkg.get("checksum"), str):
-            registry[(pkg["name"], pkg["version"])] = pkg["checksum"]
-    return registry
+        if not isinstance(pkg, dict):
+            continue
+        name, ver = pkg.get("name"), pkg.get("version")
+        if not isinstance(name, str) or not isinstance(ver, str):
+            continue
+        if pkg.get("source") and isinstance(pkg.get("checksum"), str):
+            registry[(name, ver)] = pkg["checksum"]
+        elif pkg.get("source") is None and "checksum" not in pkg:
+            workspace.add((name, ver))
+    return registry, workspace
 
 
 def validate_bom(
@@ -369,7 +377,9 @@ def validate_bom(
         raise ValueError(f"unknown validation mode: {mode!r}")
 
     if mode in ("service", "container"):
-        locked = _load_cargo_lock(cargo_lock) if cargo_lock is not None else None
+        locked_pair = _load_cargo_lock(cargo_lock) if cargo_lock is not None else None
+        locked = locked_pair[0] if locked_pair is not None else None
+        locked_workspace = locked_pair[1] if locked_pair is not None else None
         for idx, comp in enumerate(components):
             purl = comp.get("purl", "")
             if mode == "container" and (comp["type"] == "application" or purl.startswith("pkg:deb/debian/")):
@@ -380,6 +390,10 @@ def validate_bom(
             if props.get("tatarus:cargo:workspace") == ["true"] and "purl" not in comp:
                 if comp.get("bom-ref") != f"workspace:{comp['name']}@{comp.get('version', '')}":
                     raise ValueError("invalid workspace component identity")
+                if locked_workspace is not None:
+                    ws_key = (comp["name"], comp.get("version", ""))
+                    if ws_key not in locked_workspace:
+                        raise ValueError(f"workspace crate {ws_key[0]}@{ws_key[1]} disagrees with Cargo.lock")
                 continue
             if purl != f"pkg:cargo/{comp['name']}@{comp.get('version', '')}":
                 raise ValueError("registry crate purl differs from package identity")

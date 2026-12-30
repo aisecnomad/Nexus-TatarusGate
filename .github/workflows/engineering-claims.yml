@@ -6,12 +6,18 @@ on:
     paths:
       - .github/workflows/engineering-claims.yml
       - .github/workflows/test-environment-claims.yml
+      - docs/release-contract.md
       - tools/ci/engineering_claims.py
       - tools/ci/tests/test_engineering_claims*.py
+      - tools/traceability/**
       - deploy/rehearsal/commission/**
 
 permissions:
   contents: read
+
+concurrency:
+  group: engineering-claims-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:

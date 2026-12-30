@@ -121,7 +121,8 @@ class CycloneDxValidateTests(unittest.TestCase):
             lock = Path(tmp) / "Cargo.lock"
             lock.write_text(
                 '[[package]]\nname = "serde"\nversion = "1.0.230"\n'
-                f'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{DIGEST_B}"\n',
+                f'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{DIGEST_B}"\n'
+                '[[package]]\nname = "tatarus-core"\nversion = "0.1.0"\n',
                 encoding="utf-8",
             )
             res = validator.validate_bom(
@@ -134,6 +135,14 @@ class CycloneDxValidateTests(unittest.TestCase):
             self.assertTrue(res["valid"])
             self.assertEqual(res["component_count"], 2)
             self.assertTrue(res["has_dependency_graph"])
+
+            # Smuggling an unlisted or registry crate as tatarus:cargo:workspace is refused.
+            smuggled = sample_service_bom()
+            smuggled["components"][1]["name"] = "unlisted-crate"
+            smuggled["components"][1]["bom-ref"] = "workspace:unlisted-crate@0.1.0"
+            smuggled["dependencies"][0]["dependsOn"][1] = "workspace:unlisted-crate@0.1.0"
+            with self.assertRaisesRegex(ValueError, "Cargo.lock"):
+                validator.validate_bom(smuggled, mode="service", cargo_lock=lock)
 
         ctr = sample_container_bom()
         res_ctr = validator.validate_bom(
@@ -175,7 +184,8 @@ class CycloneDxValidateTests(unittest.TestCase):
             lock = Path(tmp) / "Cargo.lock"
             lock.write_text(
                 '[[package]]\nname = "serde"\nversion = "1.0.230"\n'
-                f'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{DIGEST_C}"\n',
+                f'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{DIGEST_C}"\n'
+                '[[package]]\nname = "tatarus-core"\nversion = "0.1.0"\n',
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(ValueError, "Cargo.lock"):

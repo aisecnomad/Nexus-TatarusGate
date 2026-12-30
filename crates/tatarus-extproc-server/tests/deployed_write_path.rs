@@ -178,6 +178,23 @@ impl ApprovalHandoff for EndpointHandoff {
             .hold_approval_ticket(ticket)
             .map_err(|_| HandoffRefused)
     }
+
+    fn handed_off_state(
+        &self,
+        ticket: &TicketId,
+        _now: tatarus_core::UnixMillis,
+    ) -> Option<tatarus_approval_verifier::wire::StateWire> {
+        use tatarus_approval::TicketState;
+        use tatarus_approval_verifier::wire::StateWire;
+        match self.endpoint.approval_ticket_state(ticket)? {
+            TicketState::Pending => Some(StateWire::Pending),
+            TicketState::Approved => Some(StateWire::Approved),
+            TicketState::Denied { .. } => Some(StateWire::Denied),
+            TicketState::Expired => Some(StateWire::Expired),
+            TicketState::Void(_) => Some(StateWire::Void),
+            TicketState::Redeemed { .. } => Some(StateWire::Redeemed),
+        }
+    }
 }
 
 fn decision_versions(registry_version: u64) -> tatarus_connector::DecisionVersions {
@@ -2161,6 +2178,746 @@ async fn pending_capacity_reservation_releases_on_desk_error_and_cancellation() 
         api.pending_count(),
         0,
         "cancelling an in-flight ceremony open must drop its capacity reservation"
+    );
+
+    stub_stop.send(()).ok();
+    drop(tokio::time::timeout(GENEROUS, stub_task).await);
+    Box::pin(cluster.stop()).await;
+}
+
+fn make_forged_jwk_proof(
+    attacker_key: &SigningKey,
+    victim_leaf: &CertificateDer<'_>,
+    target: &ResourceUri,
+    body: &[u8],
+    presented_token: &str,
+    now: tatarus_core::UnixMillis,
+) -> String {
+    let jwk: serde_json::Value = serde_json::from_str(&attacker_key.public_key().to_jwk()).unwrap();
+    let leaf_thumbprint = sha256(victim_leaf.as_ref());
+    let header = serde_json::to_vec(&serde_json::json!({
+        "typ": "dpop+jwt",
+        "alg": "ES256",
+        "jwk": jwk,
+        "x5t#S256": b64url_encode(leaf_thumbprint.as_bytes()),
+    }))
+    .unwrap();
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "htu": target.as_str(),
+        "htm": "POST",
+        "ath": b64url_encode(sha256(presented_token.as_bytes()).as_bytes()),
+        "body_hash": b64url_encode(sha256(body).as_bytes()),
+        "iat": now.as_secs(),
+        "jti": tatarus_core::Jti::from_random([0x7a; 16]),
+    }))
+    .unwrap();
+    tatarus_crypto::jws::sign_compact(&header, &payload, attacker_key).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ceremony_quotas_forged_jwk_pinning_and_nondestructive_staging_rollback() {
+    let mut cluster = MultiServiceCluster::start().await;
+
+    let issuer_client = MtlsClient::new(cluster.grant_issuer_id.clone());
+    let grant_payload = canonical_bytes_of(cluster.grant.record()).unwrap();
+    let (status, _) = post_json(
+        &issuer_client,
+        &cluster.write_dest,
+        "/v1/task-grants",
+        &grant_payload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let agent_client = MtlsClient::new(cluster.agent_id.clone());
+    let target = ResourceUri::parse(CONNECTOR_RESOURCE).unwrap();
+    let attacker_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+
+    // 1. Forged-JWK proof at open (signed by an ephemeral attacker key with
+    //    `x5t#S256` claiming the agent's leaf SVID thumbprint) MUST be rejected
+    //    400 invalid_proof BEFORE registering a ticket on tokend:8444.
+    let forged_open_proof = make_forged_jwk_proof(
+        &attacker_key,
+        &cluster.agent_leaf,
+        &target,
+        &cluster.body,
+        &cluster.root.compact_jws,
+        cluster.world.clock.now(),
+    );
+    let bad_open = WriteCeremonyRequest {
+        route: ROUTE.to_owned(),
+        subject_token: cluster.root.compact_jws.clone(),
+        body: String::from_utf8(cluster.body.clone()).unwrap(),
+        preview_digest: cluster.preview_digest.to_prefixed(),
+        preview_summary: Some(cluster.preview_summary.clone()),
+        proof: forged_open_proof,
+    };
+    let (status, err_bytes) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        "/v1/write-ceremonies",
+        &serde_json::to_vec(&bad_open).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        serde_json::from_slice::<ErrorResponse>(&err_bytes)
+            .unwrap()
+            .error,
+        "invalid_proof"
+    );
+    assert_eq!(cluster.desk.held(), 0);
+    assert!(cluster.delivered_notices.lock().unwrap().is_empty());
+
+    // 2. Open genuine ceremony 1, then verify a duplicate open for the identical
+    //    `(txn, actor, body)` is suppressed with 409 ceremony_already_pending
+    //    without sending a second notification.
+    let valid_open = WriteCeremonyRequest {
+        route: ROUTE.to_owned(),
+        subject_token: cluster.root.compact_jws.clone(),
+        body: String::from_utf8(cluster.body.clone()).unwrap(),
+        preview_digest: cluster.preview_digest.to_prefixed(),
+        preview_summary: Some(cluster.preview_summary.clone()),
+        proof: String::new(),
+    };
+    let open_bytes = serde_json::to_vec(&valid_open).unwrap();
+    let (status, resp_bytes) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        "/v1/write-ceremonies",
+        &open_bytes,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let opened_1: WriteCeremonyResponse = serde_json::from_slice(&resp_bytes).unwrap();
+    assert_eq!(cluster.delivered_notices.lock().unwrap().len(), 1);
+
+    let (dup_status, dup_bytes) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        "/v1/write-ceremonies",
+        &open_bytes,
+    )
+    .await;
+    assert_eq!(dup_status, StatusCode::CONFLICT);
+    assert_eq!(
+        serde_json::from_slice::<ErrorResponse>(&dup_bytes)
+            .unwrap()
+            .error,
+        "ceremony_already_pending"
+    );
+    assert_eq!(
+        cluster.delivered_notices.lock().unwrap().len(),
+        1,
+        "duplicate pending ceremony must not flood human approvers"
+    );
+
+    // 3. Approve ceremony 1 via WebAuthn, then attempt `/commit` with a
+    //    forged-JWK proof: MUST fail closed 400 invalid_proof WITHOUT consuming
+    //    the approved pending ceremony!
+    approve_ticket_via_remote_desk(&cluster, &opened_1, 2).await;
+    let commit_1 = format!("/v1/write-ceremonies/{}/commit", opened_1.ticket_id);
+    let forged_commit_proof = make_forged_jwk_proof(
+        &attacker_key,
+        &cluster.agent_leaf,
+        &target,
+        &cluster.body,
+        &cluster.root.compact_jws,
+        cluster.world.clock.now(),
+    );
+    let (status, err_bytes) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        &commit_1,
+        &serde_json::to_vec(&CommitWriteRequest {
+            proof: Some(forged_commit_proof),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        serde_json::from_slice::<ErrorResponse>(&err_bytes)
+            .unwrap()
+            .error,
+        "invalid_proof"
+    );
+    assert_eq!(
+        cluster.write_api.pending_count(),
+        1,
+        "forged-JWK proof must never burn an approved ceremony"
+    );
+
+    // Genuine SVID-signed proof commits ceremony 1 (`Authority.writes` now holds
+    // `(txn, actor, sha256(body))`).
+    let genuine_proof_1 = sign(
+        &cluster.agent_key,
+        &cluster.agent_leaf,
+        &ExchangeRequest::new(
+            &target,
+            &Method::POST,
+            &cluster.body,
+            &cluster.root.compact_jws,
+        )
+        .unwrap(),
+        cluster.world.clock.now(),
+    )
+    .unwrap();
+    let (status, _) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        &commit_1,
+        &serde_json::to_vec(&CommitWriteRequest {
+            proof: Some(genuine_proof_1),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cluster.write_api.pending_count(), 0);
+
+    // 4. Non-destructive staging rollback: open + WebAuthn-approve ceremony 2
+    //    for the same `(txn, actor, body)` while ceremony 1's staged write is
+    //    still unconsumed in `Authority.writes`. `/commit` returns 409
+    //    staging_refused AND preserves ceremony 2 in `pending` so the human
+    //    approval is not lost; once ceremony 1 dispatches, retrying `/commit`
+    //    on ceremony 2 succeeds!
+    let (status, resp_bytes) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        "/v1/write-ceremonies",
+        &open_bytes,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let opened_2: WriteCeremonyResponse = serde_json::from_slice(&resp_bytes).unwrap();
+    approve_ticket_via_remote_desk(&cluster, &opened_2, 3).await;
+
+    let commit_2 = format!("/v1/write-ceremonies/{}/commit", opened_2.ticket_id);
+    let genuine_proof_2 = sign(
+        &cluster.agent_key,
+        &cluster.agent_leaf,
+        &ExchangeRequest::new(
+            &target,
+            &Method::POST,
+            &cluster.body,
+            &cluster.root.compact_jws,
+        )
+        .unwrap(),
+        cluster.world.clock.now(),
+    )
+    .unwrap();
+    let (status, err_bytes) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        &commit_2,
+        &serde_json::to_vec(&CommitWriteRequest {
+            proof: Some(genuine_proof_2),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        serde_json::from_slice::<ErrorResponse>(&err_bytes)
+            .unwrap()
+            .error,
+        "staging_refused"
+    );
+    assert_eq!(
+        cluster.write_api.pending_count(),
+        1,
+        "duplicate-key staging refusal must preserve the approved ceremony for retry"
+    );
+
+    // Consume ceremony 1's staged write via Envoy -> tokend -> Connector.
+    let ca = cluster.ca.take().unwrap();
+    let peer = peer_of(&ca, cluster.processor_id.clone(), &cluster.world.clock).await;
+    let harness = Harness::start_gateway_as(
+        cluster.deployment.clone(),
+        ca,
+        cluster.world.clock.clone(),
+        cluster.processor_id.clone(),
+        |s| s,
+    )
+    .await;
+    let mut envoy = harness.envoy().await;
+    let (stream, reply) = submit_body(
+        &mut envoy,
+        &cluster.world,
+        &cluster.root.compact_jws,
+        &cluster.body,
+    )
+    .await;
+    let (forwarded_body, minted_token) = forwarded(reply);
+    let conn_resp = cluster
+        .connector
+        .handle(connector_request(&forwarded_body, &minted_token), &peer)
+        .await;
+    assert_eq!(conn_resp.status(), StatusCode::OK);
+    let conn_bytes = conn_resp.into_body().collect().await.unwrap().to_bytes();
+    answer_with(stream, &conn_bytes).await;
+    harness.stop().await;
+
+    // Retrying `/commit` on ceremony 2 (using the preserved `effective_proof`)
+    // now succeeds cleanly!
+    let (status, ok_bytes) = post_json(&agent_client, &cluster.write_dest, &commit_2, b"").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&ok_bytes)
+    );
+    assert_eq!(cluster.write_api.pending_count(), 0);
+
+    // 5. Per-`txn` pending ceremony quota (`MAX_PENDING_PER_TXN == 4`):
+    //    install a Cedar hold engine without the single-request annotation pin,
+    //    open 4 distinct write ceremonies on the same `txn`, and confirm the 5th
+    //    is rate-limited with 429 caller_ceremony_quota_exceeded.
+    let hold_policy = format!(
+        r#"{TEAM_POLICY}
+@id("approve-annotation")
+@effect("require_approval")
+@approvers("self")
+forbid (principal, action == Tatarus::Action::"tools/call", resource)
+when {{ resource.name == "annotate_record" }}
+unless {{ context.approved_rules.contains("{CEDAR_HOLD_RULE}") }};
+"#
+    );
+    let store = World::policy_store_with_team(&cluster.registry, &hold_policy);
+    cluster
+        .deployment
+        .replace_engine(tatarus_engine::DecisionEngine::new(
+            store,
+            tatarus_engine::BudgetLedger::new(tatarus_engine::BudgetPolicy::default()),
+        ));
+    let notices_before = cluster.delivered_notices.lock().unwrap().len();
+    for idx in 0..4 {
+        let distinct_body = canonical_bytes_of(&serde_json::json!({
+            "id": 10 + idx,
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {
+                "name": WRITE.name(),
+                "arguments": {
+                    "record_id": RECORD,
+                    "note": format!("quota-note-{idx}"),
+                    "idempotency_key": format!("k-quota-{idx}"),
+                }
+            }
+        }))
+        .unwrap();
+        let req_n = WriteCeremonyRequest {
+            route: ROUTE.to_owned(),
+            subject_token: cluster.root.compact_jws.clone(),
+            body: String::from_utf8(distinct_body).unwrap(),
+            preview_digest: cluster.preview_digest.to_prefixed(),
+            preview_summary: None,
+            proof: String::new(),
+        };
+        let (st, _) = post_json(
+            &agent_client,
+            &cluster.write_dest,
+            "/v1/write-ceremonies",
+            &serde_json::to_vec(&req_n).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+    assert_eq!(cluster.write_api.pending_count(), 4);
+
+    let fifth_body = canonical_bytes_of(&serde_json::json!({
+        "id": 99,
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {
+            "name": WRITE.name(),
+            "arguments": {
+                "record_id": RECORD,
+                "note": "quota-note-5",
+                "idempotency_key": "k-quota-5",
+            }
+        }
+    }))
+    .unwrap();
+    let req_5 = WriteCeremonyRequest {
+        route: ROUTE.to_owned(),
+        subject_token: cluster.root.compact_jws.clone(),
+        body: String::from_utf8(fifth_body).unwrap(),
+        preview_digest: cluster.preview_digest.to_prefixed(),
+        preview_summary: None,
+        proof: String::new(),
+    };
+    let (st_5, bytes_5) = post_json(
+        &agent_client,
+        &cluster.write_dest,
+        "/v1/write-ceremonies",
+        &serde_json::to_vec(&req_5).unwrap(),
+    )
+    .await;
+    assert_eq!(st_5, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        serde_json::from_slice::<ErrorResponse>(&bytes_5)
+            .unwrap()
+            .error,
+        "caller_ceremony_quota_exceeded"
+    );
+    assert_eq!(cluster.write_api.pending_count(), 4);
+    assert_eq!(
+        cluster.delivered_notices.lock().unwrap().len(),
+        notices_before + 4,
+        "5th ceremony over per-txn quota must never register or notify on tokend:8444"
+    );
+
+    Box::pin(cluster.stop()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_rule_sod_and_case_folding_enforced_at_commit() {
+    let cluster = MultiServiceCluster::start().await;
+
+    // Enroll two independent group approvers (`person:bob`, `person:carol`) plus
+    // requester (`person:requester`) and agent owner (`person:owner-1`), and
+    // configure two distinct group-approval Cedar rules on `annotate_record`.
+    let bob_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let carol_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+    let cred = |seed: u8, key: &SigningKey| Credential {
+        credential_id: CredentialId::parse(&b64url_encode(&[seed; 16])).unwrap(),
+        public_key: key.public_key(),
+        rp_id: webauthn::RP_ID.to_owned(),
+        enrolled_at: NOW,
+    };
+    let group_name = tatarus_core::GroupName::parse("finance-approvers").unwrap();
+    let rota_name = tatarus_core::GroupName::parse("finance-oncall").unwrap();
+    let bob = PersonId::parse("person:bob").unwrap();
+    let carol = PersonId::parse("person:carol").unwrap();
+    let requester = PersonId::parse("person:requester").unwrap();
+    let owner = PersonId::parse("person:owner-1").unwrap();
+
+    let mut file = registry_file(&cluster.world, &cluster.approver_key)
+        .with_approver(ApproverEntry {
+            person: bob.clone(),
+            user: Some(UserHandle::from_bytes([0x21; 8])),
+            credentials: vec![cred(11, &bob_key)],
+            revoked: false,
+        })
+        .with_approver(ApproverEntry {
+            person: carol.clone(),
+            user: Some(UserHandle::from_bytes([0x22; 8])),
+            credentials: vec![cred(12, &carol_key)],
+            revoked: false,
+        })
+        .with_group(tatarus_registry::GroupEntry {
+            name: group_name.clone(),
+            members: vec![requester.clone(), owner.clone(), bob.clone(), carol.clone()],
+        })
+        .with_rota(tatarus_registry::RotaEntry {
+            name: rota_name.clone(),
+            schedule: tatarus_registry::RotaSchedule::AlwaysOn(vec![
+                requester.clone(),
+                owner.clone(),
+                bob.clone(),
+                carol.clone(),
+            ]),
+        });
+    file.version = 3;
+    cluster.world.reload_registry(&cluster.deployment, &file);
+    let reg_dir = private_dir();
+    let guard = VersionGuard::open(&reg_dir.path().join("v.json")).unwrap();
+    let updated_reg = Registry::load(
+        &cluster.world.signed_registry(&file),
+        &cluster.world.roots,
+        &guard,
+        NOW,
+    )
+    .unwrap();
+
+    let rule_1 = "finance::group-hold-a";
+    let rule_2 = "finance::group-hold-b";
+    let two_rule_policy = format!(
+        r#"{TEAM_POLICY}
+@id("group-hold-a")
+@effect("require_approval")
+@approvers("group:finance-approvers")
+@rota("finance-oncall")
+forbid (principal, action == Tatarus::Action::"tools/call", resource)
+when {{ resource.name == "annotate_record" }}
+unless {{ context.approved_rules.contains("{rule_1}") }};
+
+@id("group-hold-b")
+@effect("require_approval")
+@approvers("group:finance-approvers")
+@rota("finance-oncall")
+forbid (principal, action == Tatarus::Action::"tools/call", resource)
+when {{ resource.name == "annotate_record" }}
+unless {{ context.approved_rules.contains("{rule_2}") }};
+"#
+    );
+    let grant_dir = private_dir();
+    cluster.deployment.replace_engine(
+        tatarus_engine::DecisionEngine::new(
+            World::policy_store_with_team(&updated_reg, &two_rule_policy),
+            tatarus_engine::BudgetLedger::new(tatarus_engine::BudgetPolicy::default()),
+        )
+        .with_grant_counter(Arc::new(tatarus_engine::GrantJournal::new(
+            grant_dir.path(),
+        ))),
+    );
+
+    // Stub Approval Desk delegates `POST /v1/tickets` to `LocalDesk` so exact
+    // `H` is computed with the generated `ticket_nonce`, while allowing
+    // `GET /v1/tickets/{id}` to simulate a faulty/compromised desk returning
+    // SoD-violating approvals.
+    let desk_approvals: Arc<Mutex<Vec<tatarus_approval_verifier::wire::ApprovalWire>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let rp = RelyingParty::new(webauthn::ORIGIN, webauthn::RP_ID).unwrap();
+    let (grant_v3, _) = sign_owner_task_grant(
+        &updated_reg,
+        &cluster.root,
+        &cluster.approver_key,
+        &from_serde_json(&serde_json::json!({
+            "record_id": RECORD,
+            "note": "approved-via-deployed-control-plane",
+            "idempotency_key": "k-deployed-1",
+        }))
+        .unwrap(),
+        1,
+    );
+    let local_for_intake = Arc::new(LocalDesk::new(
+        updated_reg,
+        rp.clone(),
+        Secret::new(&[0x5a_u8; 32]),
+        cluster.world.clock.clone(),
+        DeskLimits::default(),
+    ));
+    struct OkNotifier;
+    impl tatarus_approval_verifier::Notifier for OkNotifier {
+        fn notify(
+            &self,
+            _notices: &[tatarus_approval_verifier::Notice],
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), tatarus_approval_verifier::NotifyError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let real_intake_api = Arc::new(DeskApi::new(
+        local_for_intake.clone(),
+        Arc::new(OkNotifier),
+        BTreeSet::from([engine()]),
+        BTreeSet::from([verifier_id()]),
+    ));
+    let stub_tls = server_config(
+        cluster.tokend_id.clone(),
+        ServerTlsPolicy {
+            allowed_trust_domains: BTreeSet::from([domain()]),
+            require_pod_uid: true,
+        },
+    )
+    .unwrap();
+    let stub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stub_addr = Address::new("127.0.0.1", stub_listener.local_addr().unwrap().port()).unwrap();
+    let (stub_stop, stub_stopped) = oneshot::channel::<()>();
+    let stub_task = tokio::spawn({
+        let approvals_ref = Arc::clone(&desk_approvals);
+        let intake_api = Arc::clone(&real_intake_api);
+        let local_ref = Arc::clone(&local_for_intake);
+        async move {
+            let _ = serve(
+                stub_listener,
+                stub_tls,
+                ServerLimits::default(),
+                move |req, peer| {
+                    let approvals_ref = Arc::clone(&approvals_ref);
+                    let intake_api = Arc::clone(&intake_api);
+                    let local_ref = Arc::clone(&local_ref);
+                    async move {
+                        if req.method() == Method::POST {
+                            return intake_api.handle(req, &peer).await;
+                        }
+                        let tid_str = req.uri().path().rsplit('/').next().unwrap().to_owned();
+                        let tid = TicketId::parse(&tid_str).unwrap();
+                        let real_status = local_ref.status(&tid).unwrap();
+                        let forged_status = tatarus_approval_verifier::wire::TicketStatus {
+                            ticket_id: tid_str,
+                            state: tatarus_approval_verifier::wire::StateWire::Approved,
+                            h: real_status.h,
+                            approvals: approvals_ref.lock().unwrap().clone(),
+                            wrong_code_attempts: real_status.wrong_code_attempts,
+                            spc_used: real_status.spc_used,
+                        };
+                        json_response(StatusCode::OK, serde_json::to_vec(&forged_status).unwrap())
+                    }
+                },
+                async move {
+                    stub_stopped.await.ok();
+                },
+            )
+            .await;
+        }
+    });
+
+    let api = Arc::new(WriteAuthorityApi::new(
+        cluster.deployment.clone(),
+        cluster.processor_id.clone(),
+        WriteAuthorityConfig {
+            approval_desk_address: stub_addr,
+            token_service: token_service_id(),
+            relying_party: rp,
+            task_grant_callers: BTreeSet::from([grant_issuer_id()]),
+            write_ceremony_callers: BTreeSet::from([agent()]),
+            desk_timeout: DEFAULT_DESK_TIMEOUT,
+        },
+    ));
+    let issuer_peer = peer_of(
+        cluster.ca.as_ref().unwrap(),
+        cluster.grant_issuer_id.clone(),
+        &cluster.world.clock,
+    )
+    .await;
+    let grant_resp = api
+        .handle(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/task-grants")
+                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                .body(Full::new(Bytes::from(
+                    canonical_bytes_of(grant_v3.record()).unwrap(),
+                )))
+                .unwrap(),
+            &issuer_peer,
+        )
+        .await;
+    assert_eq!(grant_resp.status(), StatusCode::CREATED);
+
+    let agent_peer = peer_of(
+        cluster.ca.as_ref().unwrap(),
+        cluster.agent_id.clone(),
+        &cluster.world.clock,
+    )
+    .await;
+
+    let open_payload = serde_json::to_vec(&WriteCeremonyRequest {
+        route: ROUTE.to_owned(),
+        subject_token: cluster.root.compact_jws.clone(),
+        body: String::from_utf8(cluster.body.clone()).unwrap(),
+        preview_digest: cluster.preview_digest.to_prefixed(),
+        preview_summary: None,
+        proof: cluster.proof.clone(),
+    })
+    .unwrap();
+    let open_resp = api
+        .handle(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/write-ceremonies")
+                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                .body(Full::new(Bytes::from(open_payload)))
+                .unwrap(),
+            &agent_peer,
+        )
+        .await;
+    assert_eq!(open_resp.status(), StatusCode::CREATED);
+    let open_bytes = open_resp.into_body().collect().await.unwrap().to_bytes();
+    let opened: WriteCeremonyResponse = serde_json::from_slice(&open_bytes).unwrap();
+    let self_rule = "platform::outside-task-needs-approval";
+    assert_eq!(
+        opened.holding_rules,
+        vec![rule_1.to_owned(), rule_2.to_owned(), self_rule.to_owned()]
+    );
+
+    let aw = |rule: &str, person: &str| tatarus_approval_verifier::wire::ApprovalWire {
+        rule: rule.to_owned(),
+        person: person.to_owned(),
+        credential_id: "cred".to_owned(),
+        approved_at: NOW,
+        fast_decision: false,
+    };
+    let commit_uri = format!("/v1/write-ceremonies/{}/commit", opened.ticket_id);
+    let try_commit = |records: Vec<tatarus_approval_verifier::wire::ApprovalWire>| {
+        *desk_approvals.lock().unwrap() = records;
+        let api_ref = Arc::clone(&api);
+        let peer_ref = Arc::clone(&agent_peer);
+        let uri = commit_uri.clone();
+        async move {
+            api_ref
+                .handle(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(&uri)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                    &peer_ref,
+                )
+                .await
+                .status()
+        }
+    };
+
+    // (a) Same person (`person:bob`) across two distinct rules violates
+    //     `distinct_person_across_rules: true` -> 502 BAD_GATEWAY!
+    assert_eq!(
+        try_commit(vec![
+            aw(rule_1, "person:bob"),
+            aw(rule_2, "person:bob"),
+            aw(self_rule, "person:requester"),
+        ])
+        .await,
+        StatusCode::BAD_GATEWAY
+    );
+    // (b) Case-folded alias (`person:bob` + `person:BOB`) across rules -> 502!
+    assert_eq!(
+        try_commit(vec![
+            aw(rule_1, "person:bob"),
+            aw(rule_2, "person:BOB"),
+            aw(self_rule, "person:requester"),
+        ])
+        .await,
+        StatusCode::BAD_GATEWAY
+    );
+    // (c) Requester (`person:requester`, linked to `sub`) on group hold -> 502!
+    assert_eq!(
+        try_commit(vec![
+            aw(rule_1, "person:requester"),
+            aw(rule_2, "person:bob"),
+            aw(self_rule, "person:requester"),
+        ])
+        .await,
+        StatusCode::BAD_GATEWAY
+    );
+    // (d) Agent owner (`person:owner-1`, owner of `actor_chain`) on group hold -> 502!
+    assert_eq!(
+        try_commit(vec![
+            aw(rule_1, "person:owner-1"),
+            aw(rule_2, "person:bob"),
+            aw(self_rule, "person:requester"),
+        ])
+        .await,
+        StatusCode::BAD_GATEWAY
+    );
+    // (e) Non-requester (`person:bob`) on `SelfUser` hold -> 502!
+    assert_eq!(
+        try_commit(vec![
+            aw(rule_1, "person:bob"),
+            aw(rule_2, "person:carol"),
+            aw(self_rule, "person:bob"),
+        ])
+        .await,
+        StatusCode::BAD_GATEWAY
+    );
+    // (f) Three distinct eligible people (`person:bob`, `person:carol`, `person:requester`) -> 200 OK!
+    assert_eq!(
+        try_commit(vec![
+            aw(rule_1, "person:bob"),
+            aw(rule_2, "person:carol"),
+            aw(self_rule, "person:requester"),
+        ])
+        .await,
+        StatusCode::OK
     );
 
     stub_stop.send(()).ok();

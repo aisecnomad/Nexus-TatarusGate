@@ -822,32 +822,45 @@ impl<X: ExchangeSource> Deployment<X> {
         preview: Sha256Digest,
         body: &[u8],
         proof: String,
-    ) -> Result<(), ApprovalError> {
-        let invalid = || ApprovalError::Invalid("unbound write approval");
+    ) -> Result<(), StageRemoteWriteError> {
         if proof.is_empty() || proof.len() > 16 * 1024 {
-            return Err(invalid());
+            return Err(StageRemoteWriteError::StaleOrInvalid);
         }
-        let parsed = parse(body, &Limits::DEFAULT).map_err(|_| invalid())?;
+        let parsed =
+            parse(body, &Limits::DEFAULT).map_err(|_| StageRemoteWriteError::StaleOrInvalid)?;
         if to_canonical_bytes(&parsed) != body
             || parsed.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
             || parsed.get("method").and_then(Value::as_str) != Some("tools/call")
             || parsed.pointer("/params/name").and_then(Value::as_str) != Some(subject.tool.as_str())
         {
-            return Err(invalid());
+            return Err(StageRemoteWriteError::StaleOrInvalid);
         }
-        let actor = subject.actor_chain.last().ok_or_else(invalid)?.clone();
+        let actor = subject
+            .actor_chain
+            .last()
+            .ok_or(StageRemoteWriteError::StaleOrInvalid)?
+            .clone();
         let key = (subject.txn.clone(), actor, sha256(body));
 
-        let trust = self.shared.trust.read().map_err(|_| invalid())?;
+        let trust = self
+            .shared
+            .trust
+            .read()
+            .map_err(|_| StageRemoteWriteError::CapacityOrDuplicate)?;
         let registry = &trust.registry;
-        let mut writes = self.shared.authority.writes.lock().map_err(|_| invalid())?;
+        let mut writes = self
+            .shared
+            .authority
+            .writes
+            .lock()
+            .map_err(|_| StageRemoteWriteError::CapacityOrDuplicate)?;
         let now = self.shared.now();
         if registry_digest != *registry.digest() || subject.expires_at <= now {
-            return Err(invalid());
+            return Err(StageRemoteWriteError::StaleOrInvalid);
         }
         writes.retain(|_, w| w.subject.expires_at > now && w.registry == *registry.digest());
         if writes.len() >= CAPACITY || writes.contains_key(&key) {
-            return Err(invalid());
+            return Err(StageRemoteWriteError::CapacityOrDuplicate);
         }
         writes.insert(
             key,
@@ -862,6 +875,139 @@ impl<X: ExchangeSource> Deployment<X> {
         );
         Ok(())
     }
+
+    /// Cross-checks recorded approvals returned by `tokend`'s Approval Desk
+    /// against the processor's live signed Registry, separation-of-duties
+    /// exclusions (`sub` and `actor_chain` owners on group holds), case-folded
+    /// `PersonId` identity, and `distinct_person_across_rules` disjoint
+    /// assignment.
+    pub(crate) fn verify_ceremony_approvals(
+        &self,
+        registry_digest: &Sha256Digest,
+        subject: &ApprovalSubject,
+        holds: &[tatarus_approval::HoldingRule],
+        recorded: &[tatarus_approval_verifier::wire::ApprovalWire],
+    ) -> Result<bool, CeremonyAssessError> {
+        let trust = self
+            .shared
+            .trust
+            .read()
+            .map_err(|_| CeremonyAssessError::Unavailable)?;
+        let registry = &trust.registry;
+        if *registry_digest != *registry.digest() {
+            return Err(CeremonyAssessError::InvalidRequest("stale_registry"));
+        }
+        Ok(approvals_satisfy_holds_in_registry(
+            subject, holds, recorded, registry,
+        ))
+    }
+}
+
+/// Failure category when staging a verified remote write approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageRemoteWriteError {
+    StaleOrInvalid,
+    CapacityOrDuplicate,
+}
+
+fn approvals_satisfy_holds_in_registry(
+    subject: &ApprovalSubject,
+    holds: &[tatarus_approval::HoldingRule],
+    recorded: &[tatarus_approval_verifier::wire::ApprovalWire],
+    registry: &Registry,
+) -> bool {
+    if holds.is_empty() {
+        return false;
+    }
+    let mut chain_owners = std::collections::BTreeSet::new();
+    for spiffe_id in &subject.actor_chain {
+        let Some(agent) = registry.agent_by_spiffe_id(spiffe_id) else {
+            return false;
+        };
+        chain_owners.insert(agent.owner.as_str().to_ascii_lowercase());
+    }
+
+    let mut eligible_by_rule: BTreeMap<&str, std::collections::BTreeSet<String>> = BTreeMap::new();
+    for hold in holds {
+        let mut candidates = std::collections::BTreeSet::new();
+        for approval in recorded {
+            if approval.rule != hold.rule.as_str() {
+                continue;
+            }
+            let Ok(person) = tatarus_core::PersonId::parse(&approval.person) else {
+                return false;
+            };
+            let Some(entry) = registry.approver_by_person(&person) else {
+                continue;
+            };
+            if entry.revoked {
+                continue;
+            }
+            let canonical_person = entry.person.as_str().to_ascii_lowercase();
+            let eligible = match &hold.approvers {
+                tatarus_policy::Approvers::SelfUser => match &subject.sub {
+                    tatarus_core::Subject::User(sub_user) => entry.user.as_ref() == Some(sub_user),
+                    _ => false,
+                },
+                tatarus_policy::Approvers::Group { group, .. } => {
+                    let sub_ok = match &subject.sub {
+                        tatarus_core::Subject::User(sub_user) => {
+                            entry.user.as_ref().is_some_and(|u| u != sub_user)
+                        }
+                        _ => true,
+                    };
+                    let owner_ok = !chain_owners.contains(&canonical_person);
+                    let in_group = registry.group_members(group).is_some_and(|members| {
+                        members
+                            .iter()
+                            .any(|m| m.as_str().to_ascii_lowercase() == canonical_person)
+                    });
+                    sub_ok && owner_ok && in_group
+                }
+            };
+            if eligible {
+                candidates.insert(canonical_person);
+            }
+        }
+        if candidates.len() < usize::from(hold.approver_count.get()) {
+            return false;
+        }
+        eligible_by_rule.insert(hold.rule.as_str(), candidates);
+    }
+
+    // Enforce `distinct_person_across_rules: true`: find a disjoint assignment
+    // of distinct canonical people satisfying every required slot across all
+    // holding rules.
+    let mut slots: Vec<&std::collections::BTreeSet<String>> = Vec::new();
+    for hold in holds {
+        let Some(candidates) = eligible_by_rule.get(hold.rule.as_str()) else {
+            return false;
+        };
+        for _ in 0..hold.approver_count.get() {
+            slots.push(candidates);
+        }
+    }
+    slots.sort_by_key(|c| c.len());
+    let mut used: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    assign_distinct_people(&slots, &mut used)
+}
+
+fn assign_distinct_people<'a>(
+    slots: &[&'a std::collections::BTreeSet<String>],
+    used: &mut std::collections::BTreeSet<&'a str>,
+) -> bool {
+    let Some((first, rest)) = slots.split_first() else {
+        return true;
+    };
+    for candidate in *first {
+        if used.insert(candidate.as_str()) {
+            if assign_distinct_people(rest, used) {
+                return true;
+            }
+            used.remove(candidate.as_str());
+        }
+    }
+    false
 }
 
 /// Verified facts derived exclusively from the processor's own Registry,
@@ -913,4 +1059,41 @@ pub(crate) struct CeremonyRevocationCheck<'a> {
     pub(crate) backend: &'a BackendName,
     pub(crate) backend_namespace: &'a tatarus_core::Namespace,
     pub(crate) tool: &'a tatarus_core::ToolName,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::assign_distinct_people;
+
+    #[test]
+    fn assign_distinct_people_requires_disjoint_bipartite_assignment() {
+        let a_or_b = BTreeSet::from(["person:a".to_owned(), "person:b".to_owned()]);
+        let only_a = BTreeSet::from(["person:a".to_owned()]);
+        let b_or_c = BTreeSet::from(["person:b".to_owned(), "person:c".to_owned()]);
+
+        // Greedy-trap ordering: first slot lists {a, b}, second slot only {a} ->
+        // backtracking assigns b -> slot 0 and a -> slot 1.
+        let mut used = BTreeSet::new();
+        assert!(assign_distinct_people(&[&a_or_b, &only_a], &mut used));
+
+        // Same single person on two distinct rules cannot satisfy two disjoint slots.
+        let mut used = BTreeSet::new();
+        assert!(!assign_distinct_people(&[&only_a, &only_a], &mut used));
+
+        // Three slots across {a, b}, {a}, {b, c} -> a, b, c satisfies all three.
+        let mut used = BTreeSet::new();
+        assert!(assign_distinct_people(
+            &[&a_or_b, &only_a, &b_or_c],
+            &mut used
+        ));
+
+        // Three slots across {a, b}, {a, b}, {a} -> only 2 distinct people total -> false.
+        let mut used = BTreeSet::new();
+        assert!(!assign_distinct_people(
+            &[&a_or_b, &a_or_b, &only_a],
+            &mut used
+        ));
+    }
 }

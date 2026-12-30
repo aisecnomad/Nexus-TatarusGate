@@ -123,6 +123,21 @@ def differences(left: dict[str, str], right: dict[str, str]) -> str:
     return ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
 
 
+def _strict_json(data: bytes) -> Any:
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            obj[key] = value
+        return obj
+
+    def reject_constant(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant {token!r}")
+
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=reject_constant)
+
+
 def check_record(downloads: Path, found: dict[str, str], commit: str, repository: str, run: str) -> None:
     """The build recorded the digest of each file it retained. Require exactly those files."""
     commissioned, prefix = (name + "/" for name in artifacts(commit))
@@ -130,10 +145,10 @@ def check_record(downloads: Path, found: dict[str, str], commit: str, repository
         if name not in found:
             raise Refused(f"the build has no {name.split('/')[1]}")
     try:
-        record = json.loads(bounded(downloads / (prefix + RECORD), MAX_SUMS_BYTES))
+        record = _strict_json(bounded(downloads / (prefix + RECORD), MAX_SUMS_BYTES))
         bound = (record["source"]["repository"], record["source"]["commit"], record["execution"]["run_id"])
         recorded = dict(record["sha256"])
-        receipt = json.loads(bounded(downloads / (commissioned + REHEARSAL), MAX_SUMS_BYTES))
+        receipt = _strict_json(bounded(downloads / (commissioned + REHEARSAL), MAX_SUMS_BYTES))
         rehearsed = (receipt["source_commit"], receipt["success"])
     except (ValueError, KeyError, TypeError) as error:
         raise Refused(f"{RECORD} or {REHEARSAL} is not a build record") from error
@@ -250,7 +265,9 @@ def check_statement(provenance: bytes, expected: Expected, sums: dict[str, str])
 
 
 class Cosign:
-    """The pinned program. Each call gets a private home and no inherited secrets."""
+    """The pinned program. Each call gets a private home, a private binary snapshot, and no inherited secrets."""
+
+    MAX_BINARY_BYTES = 256 << 20
 
     def __init__(self, program: Path, trusted_root: Path | None = None):
         if sha256(program) != COSIGN_SHA256:
@@ -263,9 +280,15 @@ class Cosign:
         keep = ("PATH", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR")
         environment = {name: os.environ[name] for name in keep if name in os.environ}
         with tempfile.TemporaryDirectory() as home:
+            executable = Path(home).resolve() / "cosign"
+            binary = bounded(self.program, self.MAX_BINARY_BYTES)
+            if hashlib.sha256(binary).hexdigest() != COSIGN_SHA256:
+                raise Refused("unrecognised cosign executable")
+            executable.write_bytes(binary)
+            executable.chmod(0o500)
             result = subprocess.run(
                 [str(part) for part in (
-                    self.program, command, *root, "--certificate-identity", identity,
+                    executable, command, *root, "--certificate-identity", identity,
                     "--certificate-oidc-issuer", ISSUER,
                     "--certificate-github-workflow-repository", expected.repository,
                     "--certificate-github-workflow-ref", expected.ref,
