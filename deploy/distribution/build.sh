@@ -60,6 +60,7 @@ tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EP
     deploy/rehearsal/commission/kind_read.py deploy/rehearsal/commission/qualify_kind.py \
     deploy/rehearsal/commission/qualify_claims.py deploy/rehearsal/commission/claim_revocation.py \
     deploy/rehearsal/commission/claim_policy.py deploy/rehearsal/commission/claim_review.py \
+    deploy/rehearsal/commission/write_image.py deploy/rehearsal/commission/write_pilot.py \
     deploy/rehearsal/commission/claim_delegation.py deploy/rehearsal/commission/claim_publication.py \
     deploy/rehearsal/commission/claim_installation.py deploy/rehearsal/commission/claim_failover.py \
     deploy/rehearsal/commission/claim_session.py \

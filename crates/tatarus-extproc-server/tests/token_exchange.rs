@@ -231,12 +231,15 @@ impl TokenServiceProcess {
         // endpoint. Only material actually acknowledged reaches the service.
         let replicas = world.replicas.clone();
         let reader = endpoint.clone();
+        let issue_time = world.now;
         let mut intents =
             tatarus_token_service::IntentFeed::new((*world.pki.roots).clone(), common::writers());
         let feed = tokio::spawn(async move {
             loop {
                 let page = replicas.quorum_page(intents.cursor());
-                reader.apply_intent_page(&mut intents, page, NOW).unwrap();
+                reader
+                    .apply_intent_page(&mut intents, page, issue_time)
+                    .unwrap();
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });

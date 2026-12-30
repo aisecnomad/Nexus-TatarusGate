@@ -62,7 +62,9 @@ ADAPTER_DIGESTS = {
 # The stock Envoy qualification needs three network namespaces. The
 # isolated-envoy workflow runs it. The MCP client run needs the pinned client
 # packages of examples/mcp-client; the envoy-wire-server workflow runs it.
-# This pack only classifies the ignores.
+# The backend restart case requires the candidate service archive, kind and
+# pinned Envoy. The engineering distribution workflow executes it in a Pod.
+# This pack only classifies those separate harnesses.
 SEPARATE_HARNESS = (
     (
         "tatarus-extproc-server",
@@ -73,6 +75,11 @@ SEPARATE_HARNESS = (
         "tatarus-extproc-server",
         "token_exchange",
         "live::an_unmodified_mcp_client_reads_through_stock_envoy",
+    ),
+    (
+        "tatarus-extproc-server",
+        "token_exchange",
+        "approved::processes::approved_write_survives_a_backend_process_restart",
     ),
 )
 

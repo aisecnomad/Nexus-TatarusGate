@@ -253,3 +253,34 @@ packaged CLI and two temporary same-host policy signers. The separate
 the two input hashes, signed envelope hashes, and the refusal mechanism and digest of each of the three counterexamples.
 See [the RC-8 procedure](../../../docs/how-to/qualify-test-environment-1a.md#review-the-rc-8-publication-exercise)
 for the evidence a reviewer must keep and how to separate signer custody.
+
+## Run the isolated write pilot
+
+On a PR or push the workflow also passes `--write-envoy "$envoy"` with
+the stock Linux amd64 binary. The runner compares its bytes to the
+[pinned digest](../../../examples/envoy-baseline/main.go) before it can run.
+This mode requires the RC-2 and RC-3 measurements and the RC-8 rehearsal
+from the first installation. It does not change the installed read route.
+
+The runner verifies the service archive, preserves its filesystem layers
+and appends the candidate's test executable and Envoy. It imports this
+new image by digest into one worker on the same disposable cluster. Only
+the pilot Pod uses it. The Pod has a read-only root, an empty scratch
+volume, no mounted service account token and deny-all network policy.
+The processor, supervisor, Token Service, identity provider and notification
+fixture run in the test harness. The approval uses a simulated authenticator.
+Stock Envoy, the packaged connector and its durable record backend run as
+separate processes in the Pod.
+
+The [test](../../../crates/tatarus-extproc-server/tests/token_exchange/approved/processes.rs)
+checks the approved note, repeats the request, and requires a gate 5
+refusal. It kills and restarts the backend, compares the saved commitment
+and single effect with the approved bytes, checks the fixture log recovery
+and retracts the note. A replaced Pod, restart, image change, skipped test
+or missing result fails the check.
+
+Retain `approved-write-pilot.json` with `policy-review.json`. Compare their
+candidate and connector digests. The pilot receipt identifies its separate
+image and test. It contains no approval bytes or process logs. This is
+engineering evidence only. A formal write still requires an actual human
+approval and the [configured chart and WAL path](../../../docs/how-to/qualify-test-environment-1a.md).
