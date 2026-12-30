@@ -1361,7 +1361,10 @@ fn approvals_satisfy_rules(
     }
     let mut by_rule: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for approval in recorded {
-        if !required.contains_key(approval.rule.as_str()) {
+        let Ok(rule_id) = RuleId::parse(&approval.rule) else {
+            return false;
+        };
+        if !required.contains_key(&rule_id) {
             return false;
         }
         let person = approval.person.to_ascii_lowercase();
@@ -1384,7 +1387,9 @@ fn approvals_satisfy_rules(
         }
         for person in people {
             if spec.competes_across_rules {
-                if competing_people.insert(person.as_str(), rule_id.as_str()).is_some()
+                if competing_people
+                    .insert(person.as_str(), rule_id.as_str())
+                    .is_some()
                     || self_people.contains(person.as_str())
                 {
                     return false;
@@ -1617,18 +1622,27 @@ mod tests {
         let self_both = BTreeMap::from([(s1.clone(), self_rule), (s2.clone(), self_rule)]);
         assert!(approvals_satisfy_rules(
             &self_both,
-            &[entry(s1.as_str(), "person:a"), entry(s2.as_str(), "PERSON:A")]
+            &[
+                entry(s1.as_str(), "person:a"),
+                entry(s2.as_str(), "PERSON:A")
+            ]
         ));
 
         // Group + SelfUser must still be distinct people.
         let mixed = BTreeMap::from([(r1.clone(), group(1)), (s1.clone(), self_rule)]);
         assert!(!approvals_satisfy_rules(
             &mixed,
-            &[entry(r1.as_str(), "person:a"), entry(s1.as_str(), "person:a")]
+            &[
+                entry(r1.as_str(), "person:a"),
+                entry(s1.as_str(), "person:a")
+            ]
         ));
         assert!(approvals_satisfy_rules(
             &mixed,
-            &[entry(r1.as_str(), "person:a"), entry(s1.as_str(), "person:b")]
+            &[
+                entry(r1.as_str(), "person:a"),
+                entry(s1.as_str(), "person:b")
+            ]
         ));
 
         // Unknown rule in recorded approvals is rejected fail-closed.

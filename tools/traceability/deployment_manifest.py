@@ -298,6 +298,13 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
             ["--skip-version-check"],
             ["/run/opa/policy"],
         ]
+        domain = values.get("trustDomain")
+        require(
+            isinstance(domain, str)
+            and 1 <= len(domain) <= 255
+            and bool(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*", domain)),
+            "invalid trustDomain for armed receipt-ledger",
+        )
         options["receipt-ledger"] = [
             ["serve"],
             ["--socket", "/run/receipt-ledger/private/ledger.sock"],
@@ -307,7 +314,7 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
             ["--trust-roots", "/run/tatarus/config/trust-roots.json"],
             trusted,
             ["--node-chain", "/run/tatarus/config/node-chain.json"],
-            ["--ledger-identity", f"spiffe://{values['trustDomain']}/ns/audit/sa/receipt-ledger"],
+            ["--ledger-identity", f"spiffe://{domain}/ns/audit/sa/receipt-ledger"],
         ]
     if "processorWalPkcs11Config" in values:
         signer = values["processorWalPkcs11Config"]

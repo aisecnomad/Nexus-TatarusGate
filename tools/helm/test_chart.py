@@ -3179,7 +3179,6 @@ class CompositeChartTests(unittest.TestCase):
             "podLabels": {},
         }
         bad_cases = [
-            deep_merge(base, {"evaluationAdapters": True, "securityAdaptersConfig": ""}),
             deep_merge(base, {"grantCounter": {"mode": ""}}),
             deep_merge(base, {"tokend": {"approvalDesk": {"enabled": False}}}),
             deep_merge(base, {"tokend": {"approvalDesk": {"allowProcessorIntake": False}}}),

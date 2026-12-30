@@ -183,6 +183,7 @@ def distribution(commit="b" * 40):
 def values(*, armed=False):
     """What `helm get values --all -o json` prints, as far as the checks read it."""
     return {"images": {"services": SERVICES, "envoy": ENVOY, "opa": OPA}, "trustRootsSha256": ROOTS,
+            "trustDomain": "drill.example",
             "walAccess": {"version": 3, "sha256": ACCESS}, "securityAdaptersConfig": ADAPTERS if armed else "",
             "tokend": {"approvalDesk": {"enabled": False, "port": 8444}},
             "evaluationAdapters": not armed, "storage": {"size": "1Gi"}, "inputRevision": "1",
@@ -218,8 +219,17 @@ def pod(workload, on, *, armed=False):
                              {"gateway": ["-c", "/etc/tatarus/envoy.yaml"],
                               "opa": ["run", "--server", "--addr=unix:///run/opa/private/opa.sock",
                                       "--unix-socket-perm=660", "--skip-version-check", "/run/opa/policy"],
-                              "receipt-ledger": ["receipt-ledger", "serve", "--trust-roots-sha256", ROOTS,
-                                                 "--processor-uid", "10011", "--socket-group", "12001"],
+                              "receipt-ledger": [
+                                  "receipt-ledger", "serve",
+                                  "--socket", "/run/receipt-ledger/private/ledger.sock",
+                                  "--processor-uid", "10011",
+                                  "--socket-group", "12001",
+                                  "--state-dir", "/var/lib/tatarus/receipt-ledger/private",
+                                  "--trust-roots", "/run/tatarus/config/trust-roots.json",
+                                  "--trust-roots-sha256", ROOTS,
+                                  "--node-chain", "/run/tatarus/config/node-chain.json",
+                                  "--ledger-identity", "spiffe://drill.example/ns/audit/sa/receipt-ledger",
+                              ],
                               "backend": ["backend", "--require-attribution"]}.get(name, ["serve"]))
         if name == "tokend":
             container["args"] += ["--expected-token-port", "8443"]

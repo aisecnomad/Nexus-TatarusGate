@@ -801,6 +801,22 @@ class CheckActionPins(unittest.TestCase):
                 errors, _ = self.check(body)
                 self.assertTrue(errors, f"expected error for {case}")
 
+    def test_services_nested_env_flow_and_unicode_line_separators(self):
+        digest = "a" * 64
+        ok_body = (
+            f"permissions: {{}}\njobs:\n  a:\n    services:\n      db:\n"
+            f"        image: postgres@sha256:{digest}\n"
+            f"        env: {{ POSTGRES_PASSWORD: test }}\n    steps: []\n"
+            f"  b:\n    services:\n      cache:\n        image: redis@sha256:{digest}\n    steps: []\n"
+        )
+        errors, _ = self.check(ok_body)
+        self.assertEqual(errors, [], errors)
+
+        for sep_name, sep in (("LS", "\u2028"), ("PS", "\u2029"), ("NEL", "\u0085"), ("FS", "\u001c")):
+            with self.subTest(separator=sep_name):
+                smuggled = f"permissions: {{}}{sep}uses: actions/checkout@v4\n"
+                self.assertEqual(len(cap._split_yaml_lines(smuggled)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

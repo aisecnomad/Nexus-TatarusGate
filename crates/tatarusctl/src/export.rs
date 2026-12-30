@@ -82,6 +82,7 @@ use crate::reconcile::{
 };
 
 /// The ordinary export keeps the original 16 MiB output ceiling.
+#[cfg(test)]
 const EXPORT_LIMIT: usize = 16 * 1024 * 1024;
 const LARGE_EXPORT_LIMIT: usize = 384 * 1024 * 1024;
 const SCHEMA: &str = "tatarusgate/wal-export/v1";

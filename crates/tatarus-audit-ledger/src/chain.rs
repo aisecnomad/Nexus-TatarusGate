@@ -639,11 +639,17 @@ pub enum NodeRegistrationUndo {
     Inserted(NodeInstanceId),
     /// An existing replica rotated to a new active key.
     Rotated {
+        /// Replica identity whose key rotated.
         instance: NodeInstanceId,
+        /// Active key ID before rotation.
         prev_active_key_id: KeyId,
+        /// Active key issue timestamp before rotation.
         prev_active_issued_at: UnixMillis,
+        /// Prior `retired_at` timestamp of `prev_active_key_id`.
         prev_retired_at: Option<UnixMillis>,
+        /// Stream state before rotation.
         prev_stream_state: NodeStreamState,
+        /// Newly inserted active key ID.
         inserted_key_id: KeyId,
     },
 }
@@ -2328,10 +2334,7 @@ impl AuditLedger {
     /// # Errors
     /// Returns [`LedgerError::UnenrolledNode`] if `instance` is unknown, or
     /// [`LedgerError::OpenGapBlocksLiveAppend`] if an open gap exists.
-    pub fn reopen_stream_instance(
-        &mut self,
-        instance: &NodeInstanceId,
-    ) -> Result<(), LedgerError> {
+    pub fn reopen_stream_instance(&mut self, instance: &NodeInstanceId) -> Result<(), LedgerError> {
         let state = self
             .nodes
             .get_mut(instance)
@@ -2367,7 +2370,9 @@ impl AuditLedger {
             state.receipts.truncate(point.receipts_len);
             state.merkle.truncate(point.receipts_len);
             state.checkpoints.truncate(point.checkpoints_len);
-            state.quarantined_checkpoints.truncate(point.quarantined_len);
+            state
+                .quarantined_checkpoints
+                .truncate(point.quarantined_len);
             state.stream_state = point.stream_state;
         }
     }

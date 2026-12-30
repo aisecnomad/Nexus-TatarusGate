@@ -364,6 +364,26 @@ class Containers(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "outside an armed test environment"):
                 cluster.check(nodes, pods, "test-environment", self.deployment)
 
+        for bad_opa in (
+            ["-c/tmp/evil.yaml"],
+            ["--watch"],
+            ["/tmp/override.rego"],
+        ):
+            with self.subTest(bad_opa=bad_opa):
+                nodes, pods = inventory(armed=True)
+                opa = next(c for c in pods["items"][3]["spec"]["containers"] if c["name"] == "opa")
+                opa["args"] += bad_opa
+                with self.assertRaisesRegex(ValueError, "opa passes unexpected arguments"):
+                    cluster.check(nodes, pods, "production", armed)
+
+        nodes, pods = inventory(armed=True)
+        ledger = next(
+            c for c in pods["items"][3]["spec"]["containers"] if c["name"] == "receipt-ledger"
+        )
+        ledger["args"] += ["--max-bytes", "1024"]
+        with self.assertRaisesRegex(ValueError, "receipt-ledger passes unexpected arguments"):
+            cluster.check(nodes, pods, "production", armed)
+
     def test_the_pods_run_with_the_values_of_the_manifest(self):
         reason = " is not started with the manifest's "
         for workload, option, value in (

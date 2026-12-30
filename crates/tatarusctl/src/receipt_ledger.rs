@@ -601,7 +601,10 @@ fn open_and_fold_journal(
             }
             LedgerEvent::Reopen { stream, position } => {
                 let actual = head_of(&ledger, stream)?;
-                ensure!(actual == *position, "reopen position mismatch during replay");
+                ensure!(
+                    actual == *position,
+                    "reopen position mismatch during replay"
+                );
                 ledger
                     .reopen_stream_instance(stream)
                     .map_err(|err| anyhow::anyhow!("replay reopen failed: {err}"))?;
@@ -782,8 +785,8 @@ impl StoreState {
         }
 
         if self.journal_file.is_none() {
-            let nofollow =
-                i32::try_from(OFlags::NOFOLLOW.bits()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let nofollow = i32::try_from(OFlags::NOFOLLOW.bits())
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             let file = OpenOptions::new()
                 .create_new(true)
                 .append(true)
@@ -791,12 +794,15 @@ impl StoreState {
                 .custom_flags(nofollow)
                 .open(&self.journal_path)
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            let meta = file.metadata().map_err(|_| {
-                drop(file);
-                let _removed = fs::remove_file(&self.journal_path);
-                self.poisoned = true;
-                StatusCode::SERVICE_UNAVAILABLE
-            })?;
+            let meta = match file.metadata() {
+                Ok(meta) => meta,
+                Err(_) => {
+                    drop(file);
+                    let _removed = fs::remove_file(&self.journal_path);
+                    self.poisoned = true;
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+            };
             if check_private_meta(&meta, self.owner, "ledger journal").is_err()
                 || !meta.is_file()
                 || meta.nlink() != 1
@@ -853,18 +859,19 @@ impl StoreState {
         let mut added_chains = Vec::new();
 
         for chain in chains {
-            let (certified, undo) = match self
-                .ledger
-                .register_node_chain_undoable(chain.clone(), roots, now)
-            {
-                Ok(pair) => pair,
-                Err(err) => {
-                    for u in undos.into_iter().rev() {
-                        self.ledger.rollback_node_registration(u);
+            let (certified, undo) =
+                match self
+                    .ledger
+                    .register_node_chain_undoable(chain.clone(), roots, now)
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        for u in undos.into_iter().rev() {
+                            self.ledger.rollback_node_registration(u);
+                        }
+                        return Err(anyhow::anyhow!("register node chain failed: {err}"));
                     }
-                    return Err(anyhow::anyhow!("register node chain failed: {err}"));
-                }
-            };
+                };
             undos.push(undo);
             newly_enrolled.push(NodeInstanceId::new(
                 certified.subject().clone(),
@@ -941,9 +948,8 @@ fn handle_protocol(receiver: &Receiver, raw: &[u8]) -> Result<Vec<u8>, StatusCod
                 == Some(NodeStreamState::FlushedClosed);
             let applied: Result<(Head, Vec<LedgerEvent>), StatusCode> = (|| {
                 let mut expected = current;
-                let mut events = Vec::with_capacity(
-                    msg.entries.len().saturating_add(usize::from(was_closed)),
-                );
+                let mut events =
+                    Vec::with_capacity(msg.entries.len().saturating_add(usize::from(was_closed)));
                 if was_closed {
                     state
                         .ledger

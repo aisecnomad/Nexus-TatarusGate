@@ -93,8 +93,7 @@ impl ScanBudget {
                 events: usize::try_from(STANDARD_EVENTS)?,
             },
             Some(bytes) => {
-                let stream_bytes_u64 =
-                    (bytes / 16).clamp(STANDARD_STREAM_BYTES, MAX_STREAM_BYTES);
+                let stream_bytes_u64 = (bytes / 16).clamp(STANDARD_STREAM_BYTES, MAX_STREAM_BYTES);
                 let stream_bytes = usize::try_from(stream_bytes_u64)?;
                 let stream_tokens =
                     usize::try_from((stream_bytes_u64 / 44).clamp(1_000_000, 6_000_000))?;

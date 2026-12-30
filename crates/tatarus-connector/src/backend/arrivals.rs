@@ -16,7 +16,7 @@
 //!   record snapshot or expand its 16 MiB recovery bound.
 
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -225,7 +225,10 @@ fn parse_and_verify_stream(file: File, max_bytes: u64) -> io::Result<(Vec<Chaine
 
     loop {
         line_buf.clear();
-        let read = reader.by_ref().take(max_line_read).read_until(b'\n', &mut line_buf)?;
+        let read = reader
+            .by_ref()
+            .take(max_line_read)
+            .read_until(b'\n', &mut line_buf)?;
         if read == 0 {
             break;
         }

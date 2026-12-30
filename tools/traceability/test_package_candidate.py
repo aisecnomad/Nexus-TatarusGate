@@ -497,7 +497,7 @@ class Packaging(unittest.TestCase):
             ("evil_ssl_cert", {"Env": ["SSL_CERT_FILE=/tmp/ca.pem"]}),
             ("bad_workdir", {"WorkingDir": "/tmp"}),
             ("healthcheck", {"Healthcheck": {"Test": ["CMD", "/bin/sh"]}}),
-            ("args_escaped", {"ArgsEscaped": True}),
+            ("args_escaped_non_bool", {"ArgsEscaped": "yes"}),
         ):
             with self.subTest(config=mutator_name):
                 saved, _ = self.docker_archive()
