@@ -202,7 +202,10 @@ pub struct Config {
     /// Whether a client certificate must name a pod instance. True unless set to `false`.
     #[serde(default)]
     require_pod_uid: Option<bool>,
-    /// ADR 0035 test-environment profile only. Production refuses this.
+    /// ADR 0035 test-environment profile. Refused under hardware-custody
+    /// trust roots; an evaluation-custody deployment can enable it, and
+    /// its records are profile-marked and cannot merge into a production
+    /// history.
     #[serde(default)]
     test_environment_evaluation_custody: bool,
 }
