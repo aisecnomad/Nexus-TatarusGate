@@ -1,6 +1,7 @@
 """Read the live Helm release and validate the complete namespace against its build.
 
-Only the deployment digest and aggregate inventory counts leave the cluster.
+Only the deployment digest and aggregate inventory counts enter public results.
+The optional source dictionary is private and must stay with the reviewers.
 The caller verifies the two observer Pods separately, in their own namespace.
 """
 
@@ -15,6 +16,9 @@ from qualify_kind import cluster_kube, commission, namespaced, read_bounded, sha
 cluster = review.cluster_record
 manifest = review.deployment_manifest
 REFUSED = "commissioned deployment inventory refused"
+SOURCE_LIMITS = {"distribution.json": 1 << 20, "values.json": 1 << 20,
+                 "deployment.json": cluster.MAX_REPORT_BYTES, "nodes.json": cluster.MAX_REPORT_BYTES,
+                 "pods.json": cluster.MAX_REPORT_BYTES}
 
 
 def _document(cmd, limit=1 << 20):
@@ -38,27 +42,39 @@ def _context(kube, fixture):
     return command
 
 
-def _identities(pods, fixture, *, check_restarts=False):
-    """Verify the same assigned UIDs, including the gateway's generated Pod name."""
-    uids = commission.strict_json(read_bounded(fixture / "pod-uids.json", 1 << 20))
+def _workload_uids(pods, *, check_restarts=False, retained=False):
+    """Validate release identities and readiness without reading credential fixtures."""
     gateway = commission.RELEASE + "-gateway"
     workloads = {gateway, *(commission.stateful_pod_name(r) for r in commission.STATEFUL_ROLES)}
-    if (set(uids) != {*workloads, commission.CHECKER, commission.AUDITOR}
-            or not all(cluster.text(uid) for uid in uids.values()) or len(set(uids.values())) != len(uids)):
-        raise ValueError
+    found = {}
     for pod in cluster.listed(pods, "Pod"):
         role = cluster.workload(pod, commission.RELEASE)
         key = gateway if role == "gateway" else commission.stateful_pod_name(role)
         meta = pod["metadata"]
         if (key not in workloads or (role != "gateway" and key != meta["name"])
-                or meta["uid"] != uids[key] or not cluster.ready(pod)):
+                or not cluster.text(meta["uid"]) or meta["uid"] in found.values() or not cluster.ready(pod)):
             raise ValueError
-        if check_restarts:
-            for status in pod["status"]["containerStatuses"]:
-                if type(status.get("restartCount")) is not int or status["restartCount"] != 0:
+        if check_restarts or retained:
+            statuses = (commission.container_statuses(pod).values() if retained
+                        else pod["status"]["containerStatuses"])
+            for status in statuses:
+                if (status.get("ready") is not True or type(status.get("restartCount")) is not int
+                        or status["restartCount"] != 0):
                     raise ValueError
+        found[key] = meta["uid"]
         workloads.remove(key)
     if workloads:
+        raise ValueError
+    return found
+
+
+def _identities(pods, fixture, *, check_restarts=False, retained=False):
+    """Verify the same assigned UIDs, including the gateway's generated Pod name."""
+    uids = commission.strict_json(read_bounded(fixture / "pod-uids.json", 1 << 20))
+    found = _workload_uids(pods, check_restarts=check_restarts, retained=retained)
+    if (set(uids) != {*found, commission.CHECKER, commission.AUDITOR}
+            or not all(cluster.text(uid) for uid in uids.values()) or len(set(uids.values())) != len(uids)
+            or any(uids[key] != uid for key, uid in found.items())):
         raise ValueError
 
 
@@ -114,9 +130,47 @@ def assess(proofs, candidate, deployment):
     return outcomes
 
 
-def _snapshot(kube, fixture, distribution, receipt, *, before_read=False, candidate=None, policy=None):
+def _summary(nodes, pods, deployment):
+    summary = cluster.check(nodes, pods, PROFILE, deployment)
+    return {"profile": PROFILE, "deployment_sha256": deployment.sha256, "nodes": summary["nodes"],
+            "log_replica_nodes": summary["log_replica_nodes"], "workloads": len(summary["containers"]),
+            "containers": sum(map(len, summary["containers"].values()))}
+
+
+def _check_source(source):
+    if (type(source) is not dict or source.keys() != SOURCE_LIMITS.keys()
+            or any(type(data) is not bytes or not 0 < len(data) <= SOURCE_LIMITS[name]
+                   for name, data in source.items())):
+        raise ValueError
+
+
+def replay(source):
+    """Recheck one private snapshot offline. Source authentication is separate."""
+    try:
+        _check_source(source)
+        inventory = source["distribution.json"]
+        values, nodes, pods = (cluster.parse(source[name]) for name in ("values.json", "nodes.json", "pods.json"))
+        if (manifest.encode(values) != source["values.json"] or manifest.encode(nodes) != source["nodes.json"]
+                or manifest.encode(pods) != source["pods.json"]):
+            raise ValueError
+        raw = manifest.describe(inventory, values, nodes, commission.RELEASE, commission.NAMESPACE)
+        if raw != source["deployment.json"]:
+            raise ValueError
+        deployment = manifest.check(raw, inventory)
+        result = _summary(nodes, pods, deployment)
+        _workload_uids(pods, retained=True)
+        return result, deployment
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError, OverflowError):
+        pass
+    raise RuntimeError(REFUSED)
+
+
+def _snapshot(kube, fixture, distribution, receipt, *, before_read=False, candidate=None, policy=None, source=None):
     """Check identity, real Helm values, placement and every live and staging container."""
     try:
+        stage = "private inventory destination"
+        if source is not None and (type(source) is not dict or source):
+            raise ValueError
         stage = "context and build"
         command = _context(kube, fixture)
         inventory = read_bounded(distribution / "distribution.json", 1 << 20)
@@ -143,12 +197,9 @@ def _snapshot(kube, fixture, distribution, receipt, *, before_read=False, candid
         # Never filter out a caller, diagnostic Pod, extra container or old workload.
         stage = "workload inventory"
         pods = _document([*namespaced(command), "get", "pods", "-o", "json"], cluster.MAX_REPORT_BYTES)
-        summary = cluster.check(nodes, pods, PROFILE, deployment)
+        result = _summary(nodes, pods, deployment)
         stage = "Pod UID validation"
-        _identities(pods, fixture, check_restarts=before_read or policy is not None)
-        result = {"profile": PROFILE, "deployment_sha256": deployment.sha256, "nodes": summary["nodes"],
-                  "log_replica_nodes": summary["log_replica_nodes"], "workloads": len(summary["containers"]),
-                  "containers": sum(map(len, summary["containers"].values()))}
+        _identities(pods, fixture, check_restarts=before_read or policy is not None, retained=source is not None)
         if candidate is not None:
             stage = "evidence review"
             proofs = fixture.parent
@@ -159,16 +210,24 @@ def _snapshot(kube, fixture, distribution, receipt, *, before_read=False, candid
                 policy.recheck()
                 proofs = policy.proofs
             result["evidence_checks"] = assess(proofs, candidate, deployment)
+        if source is not None:
+            stage = "private inventory capture"
+            documents = {"distribution.json": inventory, "deployment.json": raw, "values.json": manifest.encode(values),
+                         "nodes.json": manifest.encode(nodes), "pods.json": manifest.encode(pods)}
+            _check_source(documents)
+            source.update(documents)
         return result, deployment
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError, AttributeError,
+            RecursionError, OverflowError):
         pass
     raise RuntimeError(f"{REFUSED} during {stage}")
 
-def snapshot(kube, fixture, distribution, build):
+
+def snapshot(kube, fixture, distribution, build, *, source=None):
     """Pin the exact installed build before issuing any call. No result is inferred."""
     if set(build) != {"source_commit", "service_image", "chart_sha256", "distribution_sha256"}:
         raise RuntimeError(REFUSED)
-    return _snapshot(kube, fixture, distribution, build, before_read=True)
+    return _snapshot(kube, fixture, distribution, build, before_read=True, source=source)
 
 
 def run(kube, fixture, distribution, receipt, *, candidate=None, policy=None):

@@ -132,6 +132,73 @@ class Delegation(unittest.TestCase):
         for private in (TXN, CHILD_ID, ROOT_ID, hashed(TXN), hashed(CHILD_ID), "private log detail", "spiffe://"):
             self.assertNotIn(private, json.dumps(data))
 
+    def test_private_observations_replay_offline_without_keys_logs_or_raw_identifiers(self):
+        source = {}
+        measured = evidence.collect(self.kube, self.fixture, self.parent, self.records, TXN, source=source)
+        self.assertEqual(source, {
+            "schema": "tatarus.delegation-source.v1",
+            "parent": self.parent, "child": self.child, "issued": self.issued,
+            "agent_leaf_sha256": self.parent["caller_key_sha256"],
+            "envoy_leaf_sha256": self.child["caller_key_sha256"],
+        })
+        raw = json.dumps(source)
+        for private in (TXN, CHILD_ID, ROOT_ID, "private log detail", "CERTIFICATE", "spiffe://"):
+            self.assertNotIn(private, raw)
+        self.command.reset_mock()
+        with patch.object(evidence, "_leaf", side_effect=AssertionError("offline")):
+            replayed = evidence.replay(json.loads(raw), list(reversed(self.records)))
+        self.command.assert_not_called()
+        self.assertEqual(measured, replayed)
+        self.parent.clear()
+        measured["hops"][0]["granted_scopes"].append("records:write")
+        self.assertEqual(source, json.loads(raw))
+
+    def test_no_partial_source_on_failure_or_overwrite(self):
+        source = {}
+        for transaction, change in ((TXN[:-1] + "9", {}), (TXN, {"token": "private"}),
+                                    (TXN, {"checks": {}})):
+            self.command.return_value = (0, line(self.child | change))
+            with self.assertRaisesRegex(RuntimeError, "^commissioned delegation evidence refused$"):
+                evidence.collect(self.kube, self.fixture, self.parent, self.records, transaction, source=source)
+            self.assertEqual(source, {})
+        source["previous"] = True
+        self.command.return_value = (0, line(self.child))
+        with self.assertRaises(RuntimeError):
+            evidence.collect(self.kube, self.fixture, self.parent, self.records, TXN, source=source)
+        self.assertEqual(source, {"previous": True})
+
+    def test_replay_rejects_mixed_or_malformed_sources_and_unrelated_records(self):
+        source = {}
+        evidence.collect(self.kube, self.fixture, self.parent, self.records, TXN, source=source)
+
+        def reject(observed, records):
+            with self.assertRaisesRegex(ValueError, "^commissioned delegation evidence refused$"):
+                evidence.replay(observed, records)
+
+        for field in source:
+            reject({key: value for key, value in source.items() if key != field}, self.records)
+        for change in (
+            {"schema": "other"}, {"secret": "private"}, {"agent_leaf_sha256": hashed("other")},
+            {"envoy_leaf_sha256": None}, {"parent": self.parent | {"token": "private"}},
+            {"issued": self.issued | {"other": "private"}}, {"child": self.child | {"token": "private"}},
+            {"parent": self.parent | {"jti_sha256": hashed(CHILD_ID)}},
+            {"child": self.child | {"checks": {}}}, {"issued": self.issued | {"checks": {}}},
+            {"issued": self.issued | {"jti_sha256": hashed(ROOT_ID)}},
+            {"child": self.child | {"expires_ms": ISSUED + 61000}},
+            {"agent_leaf_sha256": "private",
+             "parent": self.parent | {"caller_key_sha256": "private", "bound_key_sha256": "private"}},
+        ):
+            with self.subTest(fields=list(change)):
+                reject(source | change, self.records)
+        other = read_records()
+        for row in other:
+            if "txn" in row["statement"]:
+                row["statement"]["txn"] = TXN[:-1] + "9"
+        reject(source, other)
+        reject(source, self.records[:-1])
+        reject(source, [*self.records[:3], self.records[0]])
+        reject(source, [*self.records[:3], self.records[3] | {"digest": self.records[0]["digest"]}])
+
     def test_ambiguous_incomplete_malformed_or_oversize_logs_never_count(self):
         good = line(self.child)
         for status, raw in (

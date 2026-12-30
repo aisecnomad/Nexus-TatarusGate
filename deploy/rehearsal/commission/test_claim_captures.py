@@ -105,7 +105,14 @@ class CaptureStaging(unittest.TestCase):
     def test_fixture_archive_packages_all_commission_claim_modules(self):
         repo = Path(__file__).resolve().parents[3]
         build_sh = (repo / "deploy/distribution/build.sh").read_text(encoding="utf-8")
-        for name in ("qualify_kind.py", "qualify_claims.py", "claim_revocation.py",
-                     "claim_installation.py", "claim_failover.py", "claim_session.py", "claim_floor.py",
-                     "claim_captures.py", "claim_journal.py", "claim_collect.py", "claim_write.py"):
-            self.assertIn(f"deploy/rehearsal/commission/{name}", build_sh)
+        directory = repo / "deploy/rehearsal/commission"
+
+        def members(recipe):
+            paths = recipe.split("-cf - crates/tatarus-extproc-server/examples/commission_fixture.rs", 1)[1]
+            return paths.split("| gzip -n", 1)[0].replace("\\", "").split()
+
+        packaged = members(build_sh)
+        self.assertEqual(members((directory / "README.md").read_text(encoding="utf-8")), packaged)
+        expected = [path for path in directory.glob("*.py") if not path.name.startswith("test_")]
+        expected.extend((directory / "README.md", directory / "calico.lock.json"))
+        self.assertCountEqual(packaged, [str(path.relative_to(repo)) for path in expected])

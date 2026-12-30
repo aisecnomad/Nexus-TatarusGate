@@ -63,7 +63,7 @@ tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EP
     deploy/rehearsal/commission/write_image.py deploy/rehearsal/commission/write_pilot.py \
     deploy/rehearsal/commission/claim_delegation.py deploy/rehearsal/commission/claim_publication.py \
     deploy/rehearsal/commission/claim_installation.py deploy/rehearsal/commission/claim_failover.py \
-    deploy/rehearsal/commission/claim_session.py \
+    deploy/rehearsal/commission/claim_session.py deploy/rehearsal/commission/claim_private.py \
     deploy/rehearsal/commission/claim_captures.py deploy/rehearsal/commission/claim_journal.py \
     deploy/rehearsal/commission/claim_collect.py deploy/rehearsal/commission/claim_write.py \
     deploy/rehearsal/commission/claim_floor.py deploy/rehearsal/commission/calico.lock.json \
