@@ -35,6 +35,7 @@ class KindDiagnostics(unittest.TestCase):
             "success": True,
             "read": self.read,
             "installed_policy": {"floor_sha256": "1" * 64},
+            "write_authority": {"grant_refused": True, "unknown_ticket_refused": True},
             "pods": self.uids,
             "audit_export": {
                 "refusal": None, "exit_code": 0, "replicas": 3,
@@ -56,11 +57,11 @@ class KindDiagnostics(unittest.TestCase):
         chart.write_bytes(b"chart")
         self.mock(commission, "packaged", return_value=(chart, "archive", "service", "b" * 64))
         self.mock(commission, "public_image", return_value="image")
-        self.mock(commission, "fixtures", side_effect=self.populate)
+        self.generate = self.mock(commission, "fixtures", side_effect=self.populate)
         self.cluster = self.mock(commission, "new_cluster", return_value=nullcontext(("cluster", "config", {})))
         self.mock(commission, "import_images")
         self.checked = self.mock(commission, "checked")
-        self.mock(commission, "commission", return_value=self.receipt)
+        self.commission = self.mock(commission, "commission", return_value=self.receipt)
         self.observed = self.mock(commission, "observed_identities", return_value=(self.uids, "gateway"))
         pods = {commission.stateful_pod_name("connector"): {"status": {"podIP": "192.0.2.1"}}}
         self.mock(commission, "snapshot", return_value=pods)
@@ -102,6 +103,10 @@ class KindDiagnostics(unittest.TestCase):
         report = json.loads((self.out / "run-report.json").read_bytes())
         self.assertEqual(report["claim_diagnostics"], {"annotation_refused": True})
         self.assertEqual(report["installation"], self.installed)
+        self.assertEqual(self.generate.call_args.args[0], "generate-authority")
+        self.assertTrue(self.commission.call_args.kwargs["authority"])
+        fresh = json.loads((self.out / "commissioned-read.json").read_bytes())
+        self.assertEqual(fresh["write_authority"], self.receipt["write_authority"])
         self.assertEqual(report["candidate"]["deployment_sha256"], self.installed["deployment_sha256"])
         self.assertEqual(self.installation.call_args.kwargs["candidate"], report["candidate"])
         self.assertEqual(len(report["claims"]), 10)
@@ -133,6 +138,8 @@ class KindDiagnostics(unittest.TestCase):
         self.assertEqual(len(report["read_samples"]), 1)
         self.assertEqual(self.smoke.call_args.args[2], self.uids)
         self.assertEqual(self.verify.call_count, 2)
+        self.assertEqual(self.generate.call_args.args[0], "generate")
+        self.assertFalse(self.commission.call_args.kwargs["authority"])
         receipt = json.loads((self.out / "commissioned-read.json").read_text())
         self.assertIs(receipt["audit_export_confirmed"], True)
         self.assertNotIn("audit_export", receipt)

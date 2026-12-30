@@ -40,6 +40,10 @@ def exercise_claims(kube, fixture, uids, *, minutes):
             )
             report["gateway_after_ack"] = monitor.summary()
         report["wal_failover"] = claim_failover.run(kube, fixture, uids)
+    # Verify the same role boundaries again after the timed window and
+    # replica outages, before the driver verifies the unmodified record.
+    response, _ = diagnostic.commissioned_client(kube, fixture, uids, "--authority-check")
+    report["write_authority"] = diagnostic.commission.confirmed_refusals(response)
     return report
 
 

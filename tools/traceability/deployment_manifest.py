@@ -133,6 +133,88 @@ def describe(inventory: bytes, values, nodes, release: str, namespace: str) -> b
     })
 
 
+def _enrolled(ids, domain):
+    """The chart and SpiffeId::parse require exact, canonical workload IDs."""
+    prefix = f"spiffe://{domain}/"
+    require(isinstance(ids, list) and ids and all(
+        isinstance(identity, str) and len(identity) <= 2048 and identity.startswith(prefix)
+        and all(segment not in (".", "..") and re.fullmatch(r"[a-zA-Z0-9._-]+", segment)
+                for segment in identity[len(prefix):].split("/"))
+        for identity in ids) and len(set(ids)) == len(ids), "invalid or repeated write authority identity")
+    return set(ids)
+
+
+def _caller_namespace(selector, *, optional=False):
+    namespaces = selector.get("namespaceLabels", {})
+    pods = selector.get("podLabels", {})
+    if optional and namespaces == pods == {}:
+        return None
+    require(all(isinstance(labels, dict) and labels and
+                all(cluster_record.text(k) and isinstance(v, str) for k, v in labels.items())
+                for labels in (namespaces, pods)), "write authority requires namespace and Pod selectors")
+    return namespaces.get("kubernetes.io/metadata.name")
+
+
+def _write_authority_options(values, release, namespace):
+    """Pin the chart's dedicated mTLS control plane. No approval is inferred."""
+    processor = values.get("processor", {})
+    require(isinstance(processor, dict), "invalid processor settings")
+    if "writeAuthority" not in processor:  # Older chart.
+        return []
+    control = processor["writeAuthority"]
+    require(isinstance(control, dict) and type(control.get("enabled")) is bool,
+            "write authority requires a boolean switch")
+    if not control["enabled"]:
+        return []
+    desk = values["tokend"]["approvalDesk"]
+    require(desk["enabled"] and desk.get("allowProcessorIntake") is True,
+            "write authority requires processor intake on the Token Service approval Desk")
+    port = control["port"]
+    require(type(port) is int and 1024 <= port <= 65535 and port != 9443, "invalid write authority port")
+    origin, rp = control["approvalOrigin"], control["approvalRpId"]
+    # RelyingParty::new requires canonical DNS labels. Helm additionally pins the exact origin host.
+    require(isinstance(rp, str) and len(rp) <= 253 and "." in rp and not rp.replace(".", "").isdigit()
+            and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in rp.split(".")),
+            "invalid write authority relying party")
+    match = isinstance(origin, str) and re.fullmatch(r"https://" + re.escape(rp) + r"(?::([1-9][0-9]{0,4}))?", origin)
+    require(match and (not match[1] or int(match[1]) <= 65535), "write authority origin must match the relying party")
+    domain, roles = values["trustDomain"], values["identities"]
+    require(isinstance(domain, str) and re.fullmatch(r"[a-z0-9.-]{1,255}", domain)
+            and isinstance(roles["wal"], list) and len(roles["wal"]) == 3, "invalid write authority trust settings")
+    enrolled = _enrolled([roles["agent"], roles["gateway"], roles["processor"], roles["envoyClient"],
+                          roles["connector"], roles["tokenService"], roles["revocation"], *roles["wal"]], domain)
+    issuers = _enrolled(control["taskGrantSpiffeIds"], domain)
+    agents = _enrolled(control["writeCeremonySpiffeIds"], domain)
+    require(issuers.isdisjoint(enrolled | agents) and agents.isdisjoint(enrolled - {roles["agent"]}),
+            "write authority caller roles overlap each other or an infrastructure identity")
+    grant = _caller_namespace(control["taskGrantCallers"])
+    ceremony = _caller_namespace(control["writeCeremonyCallers"])
+    intake = _caller_namespace(desk.get("intakeCallers", {}), optional=True)
+    verifier = _caller_namespace(desk["ceremonyCallers"])
+    notifier = values["externalDependencies"]["notifier"]
+    _caller_namespace(notifier)
+    require(type(notifier["port"]) is int and 1 <= notifier["port"] <= 65535, "invalid approval notifier port")
+    if not values["evaluationAdapters"]:
+        # Match tg.validate. An agent may initiate its ceremony from the client namespace.
+        reserved = {namespace, *(_caller_namespace(values.get(name, {}), optional=True)
+                                 for name in ("tokenEntry", "walReader"))}
+        names = [grant, ceremony, verifier]
+        if desk.get("intakeCallers", {}).get("podLabels"):
+            names.append(intake)
+        require(all(cluster_record.text(n) for n in names) and len(set(names)) == len(names)
+                and reserved.isdisjoint(names) and grant != _caller_namespace(values["client"], optional=True),
+                "write authority and approval Desk require distinct caller namespaces")
+    return [
+        ["--listen", "0.0.0.0:9443"], ["--trust-domain", domain], ["--envoy", roles["gateway"]],
+        ["--token-service", roles["tokenService"]], ["--token-service-address", f"{release}-tokend:8443"],
+        ["--write-authority-listen", f"0.0.0.0:{port}"],
+        ["--approval-desk-address", f"{release}-tokend:{desk['port']}"],
+        ["--approval-origin", origin], ["--approval-rp-id", rp],
+        *[["--task-grant-caller", caller] for caller in control["taskGrantSpiffeIds"]],
+        *[["--write-ceremony-caller", caller] for caller in control["writeCeremonySpiffeIds"]],
+    ]
+
+
 def check(manifest: bytes, inventory: bytes) -> Deployment:
     """Check a manifest against the image inventory it names, and return what its cluster has to show."""
     record = cluster_record.parse(manifest)
@@ -188,6 +270,10 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
                                     else ["--node-key", "/run/tatarus/identity/node.key"])
     if enabled:
         options["tokend"].append(["--expected-desk-port", str(port)])
+    try:
+        options["processor"].extend(_write_authority_options(values, record["release"], record["namespace"]))
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError("incomplete write authority settings") from error
     return Deployment(
         sha256=hashlib.sha256(manifest).hexdigest(), commit=commit, release=record["release"],
         namespace=record["namespace"], kubernetes_version=record["kubernetes_version"],

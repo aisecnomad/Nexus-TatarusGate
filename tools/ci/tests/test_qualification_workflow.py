@@ -99,6 +99,8 @@ class ReadDiagnostics(unittest.TestCase):
                          publication=publication, run_id="123")
             (root / "commissioned-read.json").write_text(json.dumps(build))
             receipt.update(policy)
+            authority = {"grant_refused": True, "unknown_ticket_refused": True}
+            receipt["write_authority"] = authority.copy()
             for name, item in report["claims"].items():
                 item["evidence_check"] = "receipt-adapters-disabled" if name == "RC-9" else "missing-index"
             inventory = {"profile": "test-environment", "nodes": 3, "log_replica_nodes": 3, "workloads": 8,
@@ -109,6 +111,7 @@ class ReadDiagnostics(unittest.TestCase):
             wal = {"scope": "single-wal-pause", "replicas_exercised": 3, "reads_during_pause": 2,
                    "reads_after_resume": 3}
             report["claim_diagnostics"] = {"annotation_refused": True, "revocation": drill,
+                                           "write_authority": authority,
                                            "gateway_after_ack": probes, "wal_failover": wal}
             check("0", claims=True)
             check("0", expected=False)
@@ -116,7 +119,8 @@ class ReadDiagnostics(unittest.TestCase):
                                      (receipt, "chart_sha256", "a" * 64), (receipt, "audit_export_confirmed", False),
                                      (receipt, "profile", "production"), (receipt, "release_authorized", True),
                                      (inventory, "containers", 17), (inventory, "deployment_sha256", "3" * 64),
-                                     (probes, "unauthorized", 60), (probes, "allowed", True),
+                                     (authority, "grant_refused", 1), (authority, "unknown_ticket_refused", False),
+                                     (receipt, "write_authority", {}), (probes, "unauthorized", 60), (probes, "allowed", True),
                                      (wal, "replicas_exercised", 2), (wal, "reads_during_pause", 4),
                                      (receipt, "floor_sha256", "e" * 64),
                                      (report["claims"]["RC-2"], "evidence_check", "receipt-adapters-disabled"),
