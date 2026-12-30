@@ -181,6 +181,19 @@ class Window(unittest.TestCase):
                 diagnostic.run_window(KUBE, read, 1)
         self.kill.assert_not_called()
 
+    def test_probe_requires_matching_ack_and_timing_and_must_finish_in_the_same_slot(self):
+        probe = Mock()
+        with patch.object(diagnostic, "_kill", return_value=(1, "a" * 64)), \
+                patch.object(diagnostic, "_read_timing", side_effect=[0, 1, 2]):
+            with self.assertRaisesRegex(RuntimeError, "timing"):
+                diagnostic.run_window(KUBE, lambda: TXN, 1, timing=True, after_ack=probe)
+            probe.assert_not_called()
+            diagnostic.run_window(KUBE, lambda: TXN, 1, timing=True, after_ack=probe)
+            probe.assert_called_once_with(TXN)
+            probe.side_effect = lambda _: self.advance(MINUTE)
+            with self.assertRaisesRegex(RuntimeError, "overran"):
+                diagnostic.run_window(KUBE, lambda: TXN, 1, timing=True, after_ack=probe)
+
     def test_each_timed_read_requires_its_own_verified_head_and_exports_only_the_count(self):
         second = TXN[:-1] + "9"
         first = signed_output()

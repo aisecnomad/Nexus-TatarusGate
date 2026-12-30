@@ -723,7 +723,7 @@ class CompositeChartTests(unittest.TestCase):
         policies = by_kind(render(values), "NetworkPolicy")
         caller = kind_read.checker(image)["metadata"]
         reader = kind_read.auditor(image, image)["metadata"]
-        outside = (kind_read.NAMESPACE, {"kubernetes.io/metadata.name": kind_read.NAMESPACE})
+        outside = (kind_read.OBSERVERS_NAMESPACE, {"kubernetes.io/metadata.name": kind_read.OBSERVERS_NAMESPACE})
         sources = {
             caller["name"]: (*outside, caller["labels"]),
             reader["name"]: (*outside, reader["labels"]),
@@ -778,7 +778,7 @@ class CompositeChartTests(unittest.TestCase):
         self.assertEqual(
             values["walReader"],
             {
-                "namespaceLabels": {"kubernetes.io/metadata.name": kind_read.NAMESPACE},
+                "namespaceLabels": {"kubernetes.io/metadata.name": kind_read.OBSERVERS_NAMESPACE},
                 "podLabels": {"tatarusgate.io/commission-auditor": "true"},
             },
         )
@@ -797,9 +797,10 @@ class CompositeChartTests(unittest.TestCase):
 
     def test_the_audit_pod_has_only_wal_and_cluster_dns_egress(self) -> None:
         policy = kind_read.auditor_policy()
-        policy["metadata"]["namespace"] = kind_read.NAMESPACE
+        policy["metadata"]["namespace"] = kind_read.OBSERVERS_NAMESPACE
         namespace = (kind_read.NAMESPACE, {"kubernetes.io/metadata.name": kind_read.NAMESPACE})
-        auditor = (*namespace, kind_read.auditor("service", "client")["metadata"]["labels"])
+        clients = (kind_read.OBSERVERS_NAMESPACE, {"kubernetes.io/metadata.name": kind_read.OBSERVERS_NAMESPACE})
+        auditor = (*clients, kind_read.auditor("service", "client")["metadata"]["labels"])
         dns = ("kube-system", {"kubernetes.io/metadata.name": "kube-system"}, {"k8s-app": "kube-dns"})
         self.assertTrue(permits([policy], auditor, dns, 53))
         self.assertFalse(permits([policy], auditor, dns, 443))
@@ -807,7 +808,7 @@ class CompositeChartTests(unittest.TestCase):
         wal = self.pod("wal")[2]
         self.assertTrue(permits([policy], auditor, (*namespace, wal), 8443))
         self.assertFalse(permits([policy], auditor, (*namespace, wal), 8444))
-        for target in ((*namespace, {}), (*namespace, self.pod("processor")[2]),
+        for target in ((*clients, wal), (*namespace, {}), (*namespace, self.pod("processor")[2]),
                        (*namespace, {**wal, "app.kubernetes.io/instance": "other"}),
                        ("other", {}, wal), ("other", {}, {"k8s-app": "kube-dns"})):
             with self.subTest(target=target):

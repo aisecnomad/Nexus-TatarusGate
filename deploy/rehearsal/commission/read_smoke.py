@@ -6,7 +6,9 @@ import http.client
 import json
 from pathlib import Path
 import re
+import signal
 import ssl
+import sys
 import time
 
 
@@ -56,6 +58,23 @@ def unique_members(pairs):
 def request(host, port, identity, peer, path, body=None, headers=None):
     status, raw, _ = exchange(host, port, identity, peer, path, body, headers)
     return status, json.loads(raw, object_pairs_hook=unique_members)
+
+
+def checked_root_ttl(response, root):
+    """Check the Token Service's root grant before sending the bearer to the gateway."""
+    ttl = response.get("expires_in")
+    hops = response.get("hops_left")
+    if (
+        response.get("issued_token_type") != "urn:ietf:params:oauth:token-type:access_token"
+        or response.get("token_type") != "Bearer"
+        or response.get("audience") != "https://refund-agent.internal/a2a"
+        or response.get("scope") != " ".join(root["scope"])
+        or response.get("cnf") != root["agent_cnf"]
+        or type(hops) is not int or not 0 <= hops <= root["requested_hops"]
+        or type(ttl) is not int or not 0 < ttl <= 60
+    ):
+        raise SystemExit("invalid root grant")
+    return ttl
 
 
 def rpc_response(response, request_id, member):
@@ -128,6 +147,35 @@ def open_session(args, agent, headers):
     raise SystemExit(1)
 
 
+def matches_seed(result, record_id, digest):
+    record = result.get("structuredContent") if isinstance(result, dict) else None
+    return (isinstance(record, dict) and record.get("id") == record_id
+            and result.get("isError", False) is False and record.get("notes") == []
+            and isinstance(record.get("body"), str)
+            and hashlib.sha256(record["body"].encode("utf-8")).hexdigest() == digest.lower())
+
+
+def after_ack(args, agent, headers, call, txn, deadline):
+    """Keep the bearer and MCP session here. The driver releases one read after the signed ack."""
+    print(json.dumps({"txn": txn}), flush=True)
+    challenge = sys.stdin.buffer.readline(34)
+    if not re.fullmatch(rb"[0-9a-f]{32}\n", challenge) or time.monotonic() >= deadline:
+        raise SystemExit("missing or late read challenge")
+    status, raw, _ = exchange(args.gateway_host, args.gateway_port, agent, GATEWAY, "/mcp",
+                              dict(call, id=2), headers)
+    if time.monotonic() >= deadline:
+        raise SystemExit("late gateway response")
+    allowed = False
+    if status == 200:
+        try:
+            response = json.loads(raw, object_pairs_hook=unique_members)
+            allowed = (rpc_response(response, 2, "result")
+                       and matches_seed(response["result"], args.record, args.record_body_sha256))
+        except (ValueError, RecursionError):
+            pass
+    print(json.dumps({"challenge": challenge[:-1].decode("ascii"), "status": status, "allowed": allowed}))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--secrets", type=Path, required=True, help="Directory with edge/ and agent/ SVIDs")
@@ -150,7 +198,11 @@ def main():
                        help="Require the signed team's error probe before the audited seeded read")
     probe.add_argument("--expect-floor-denial", action="store_true",
                        help="Require the classified read to be denied at authorization")
+    probe.add_argument("--after-ack", action="store_true",
+                       help="Wait for the operator driver's challenge and repeat the successful read once")
     args = parser.parse_args()
+    if args.after_ack and not (args.report_transaction and args.record_body_sha256):
+        parser.error("the interactive read requires a transaction and known record digest")
     if args.expect_evaluation_error and not (args.report_transaction and args.record_body_sha256):
         parser.error("the evaluation probe requires a transaction and known record digest")
     if args.expect_floor_denial and (not args.report_transaction or args.record_body_sha256):
@@ -192,7 +244,13 @@ def main():
         "scope": ["a2a:invoke"],
         "requested_hops": 2,
     }
+    if args.after_ack:
+        # Also bound the checker if the operator or kubectl disappears.
+        signal.alarm(45)
+        started = time.monotonic()
     status, response = request(args.token_host, args.token_port, edge, TOKEN_SERVICE, "/v1/token/root", root)
+    if not isinstance(response, dict):
+        raise SystemExit("invalid root token response")
     if status != 200:
         if args.report_transaction or args.expect_annotation_refusal:
             raise SystemExit("root token request failed")
@@ -204,6 +262,12 @@ def main():
     txn = response.get("txn")
     if args.report_transaction and not (isinstance(txn, str) and TXN.fullmatch(txn)):
         raise SystemExit("invalid root transaction ID")
+    ttl = checked_root_ttl(response, root)
+    if args.after_ack:
+        if ttl <= 2:
+            raise SystemExit("invalid root credential lifetime")
+        # expires_in is in whole seconds. Leave margin for truncation and clock skew.
+        deadline = started + min(45, ttl - 2)
     call = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -241,14 +305,16 @@ def main():
     report = {"root_status": 200, "gateway_status": status, "record_id_matched": matched,
               "reason": response.get("reason"), "stage": response.get("stage")}
     if args.record_body_sha256:
-        matched = (matched and result.get("isError", False) is False and record.get("notes") == []
-                   and isinstance(record.get("body"), str)
-                   and hashlib.sha256(record["body"].encode("utf-8")).hexdigest() == args.record_body_sha256.lower())
+        matched = matches_seed(result, args.record, args.record_body_sha256)
         report["record_content_matched"] = matched
     if args.report_transaction:
         if (status != 200 or not matched or not rpc_response(response, 1, "result")
                 or result.get("isError", False) is not False):
             raise SystemExit("transaction read failed")
+        if args.after_ack:
+            if time.monotonic() >= deadline:
+                raise SystemExit("late initial read")
+            return after_ack(args, agent, headers, call, txn, deadline)
         report["txn"] = txn
         if args.expect_evaluation_error:
             report["evaluation_error_refused"] = True

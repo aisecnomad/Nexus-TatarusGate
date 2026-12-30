@@ -89,12 +89,37 @@ class ReadDiagnostics(unittest.TestCase):
             check("0", claims=True, expected=False)
             drill = {"scope": "acknowledgements-only", "minutes": 60, "timing_samples": 60,
                      "acknowledgements": 60, "elapsed_ns": 3_600_000_000_000, "sequences": list(range(1, 61))}
-            report["claim_diagnostics"] = {"annotation_refused": True, "revocation": drill}
+            policy = {"floor_sha256": "1" * 64}
+            denied = {"success": True, "installed_policy": policy, "audit_export": {"root_mint_only": True},
+                      "read": {"reason": "policy_denied", "stage": "gate5", "gateway_status": 403}}
+            publication = dict(policy, corpus="synthetic", results={
+                "unchanged": "signed", "weaker_probe": "probe", "weaker_corpus": "recorded_input",
+                "weaker_structure": "subsumption"})
+            build.update(installed_policy=policy, evaluation_error_refused=True, floor_denial_control=denied,
+                         publication=publication, run_id="123")
+            (root / "commissioned-read.json").write_text(json.dumps(build))
+            receipt.update(policy)
+            for name, item in report["claims"].items():
+                item["evidence_check"] = "receipt-adapters-disabled" if name == "RC-9" else "missing-index"
+            inventory = {"profile": "test-environment", "nodes": 3, "log_replica_nodes": 3, "workloads": 8,
+                         "containers": 18, "deployment_sha256": "2" * 64}
+            report["candidate"]["deployment_sha256"] = inventory["deployment_sha256"]
+            report["installation"] = inventory
+            probes = {"probes": 60, "unauthorized": 58, "allowed": 1, "other": 1}
+            wal = {"scope": "single-wal-pause", "replicas_exercised": 3, "reads_during_pause": 2,
+                   "reads_after_resume": 3}
+            report["claim_diagnostics"] = {"annotation_refused": True, "revocation": drill,
+                                           "gateway_after_ack": probes, "wal_failover": wal}
             check("0", claims=True)
             check("0", expected=False)
             for data, key, value in ((drill, "timing_samples", 59), (drill, "sequences", [1] * 60),
                                      (receipt, "chart_sha256", "a" * 64), (receipt, "audit_export_confirmed", False),
                                      (receipt, "profile", "production"), (receipt, "release_authorized", True),
+                                     (inventory, "containers", 17), (inventory, "deployment_sha256", "3" * 64),
+                                     (probes, "unauthorized", 60), (probes, "allowed", True),
+                                     (wal, "replicas_exercised", 2), (wal, "reads_during_pause", 4),
+                                     (receipt, "floor_sha256", "e" * 64),
+                                     (report["claims"]["RC-2"], "evidence_check", "receipt-adapters-disabled"),
                                      (report, "claims", {}), (report, "accepted_claims", 1),
                                      (report, "release_authorized", True), (sample, "gateway_status", 403),
                                      (report["read_samples"][0], "offset_ns", 60_000_000_000)):

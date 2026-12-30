@@ -28,6 +28,10 @@ class EngineeringClaims(unittest.TestCase):
         self.assertIn(checks.READ, checks.CASES["RC-1"])
         self.assertIn(checks.WRITE, checks.CASES["RC-7"])
         self.assertIn(checks.TIMING, checks.CASES["RC-10"])
+        for claim in ("RC-7", "RC-9"):
+            self.assertIn(checks.RECOVERY, checks.CASES[claim])
+        for claim in ("RC-7", "RC-10"):
+            self.assertIn(checks.FAILOVER, checks.CASES[claim])
 
     @patch.object(checks, "command")
     def test_revision_and_clean_checkout_are_mandatory(self, command):
@@ -79,8 +83,12 @@ class EngineeringClaims(unittest.TestCase):
     def test_optional_observation_set_is_checked_in_full_or_absent(self):
         qualifier = Mock()
         args = argparse.Namespace(revision="a" * 40, proofs=None, deployment=None, image_inventory=None,
-                                  environment=None)
+                                  environment=None, profile=None)
         self.assertIsNone(checks.observations(args, qualifier))
+        args.profile = "test-environment"
+        with self.assertRaisesRegex(ValueError, "--profile"):
+            checks.observations(args, qualifier)
+        args.profile = None
         args.proofs = Path("/proofs")
         with self.assertRaises(ValueError):
             checks.observations(args, qualifier)
@@ -96,14 +104,39 @@ class EngineeringClaims(unittest.TestCase):
             checks.observations(args, qualifier)
         candidate = {"deployment_sha256": "b" * 64, "commit": args.revision, "environment": "cluster"}
         qualifier.deployment_manifest.load.assert_called_once_with(args.deployment, args.image_inventory)
-        qualifier.collect.assert_called_once_with(args.proofs, candidate, deployment)
+        qualifier.collect.assert_called_once_with(args.proofs, candidate, deployment, qualification="production")
         qualifier.collect.side_effect = None
-        qualifier.collect.return_value = {"reports_sha256": {"RC-1": "c" * 64}, "measurements": "private"}
+        qualifier.collect.return_value = {"reports_sha256": {"RC-1": "c" * 64}, "measurements": "private",
+                                          "candidate": candidate, "profile": "production", "release_authorized": False}
         with self.assertRaisesRegex(ValueError, "all ten"):
             checks.observations(args, qualifier)
         pins = {claim: f"{i:064x}" for i, claim in enumerate(checks.CASES, 1)}
         qualifier.collect.return_value["reports_sha256"] = pins
-        self.assertEqual(checks.observations(args, qualifier), {"candidate": candidate, "reports_sha256": pins})
+        self.assertEqual(checks.observations(args, qualifier),
+                         {"profile": "production", "candidate": candidate, "reports_sha256": pins})
+
+    def test_test_environment_requires_an_explicit_choice_and_a_matching_complete_result(self):
+        qualifier = Mock()
+        deployment = qualifier.deployment_manifest.load.return_value
+        deployment.sha256 = "b" * 64
+        args = argparse.Namespace(revision="a" * 40, proofs=Path("/proofs"), deployment=Path("/manifest"),
+                                  image_inventory=Path("/images"), environment="kind", profile=None)
+        candidate = {"deployment_sha256": deployment.sha256, "commit": args.revision, "environment": args.environment}
+        pins = {claim: f"{i:064x}" for i, claim in enumerate(checks.CASES, 1)}
+        public = {"candidate": candidate, "reports_sha256": pins, "profile": "test-environment"}
+        checked = dict(public, measurements="private", release_authorized=False)
+        qualifier.collect.return_value = checked
+        with self.assertRaisesRegex(ValueError, "profile"):
+            checks.observations(args, qualifier)
+        qualifier.collect.assert_called_once_with(args.proofs, candidate, deployment, qualification="production")
+        args.profile = "test-environment"
+        self.assertEqual(checks.observations(args, qualifier), public)
+        qualifier.collect.assert_called_with(args.proofs, candidate, deployment, qualification=args.profile)
+        for mismatch in ({"profile": "production"}, {"release_authorized": True}, {"candidate": {}},
+                         {"reports_sha256": {"RC-1": "c" * 64}}):
+            with self.subTest(changed=list(mismatch)), self.assertRaises(ValueError):
+                qualifier.collect.return_value = checked | mismatch
+                checks.observations(args, qualifier)
 
     @patch.object(checks, "capture", side_effect=ValueError("missing pass"))
     def test_failed_run_never_installs_or_overwrites_a_report(self, capture):

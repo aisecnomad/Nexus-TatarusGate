@@ -747,6 +747,14 @@ fn generate_read_fixture(mode: FixtureMode) -> Result<()> {
     // under the paths the configuration names.
     store("auditor", "access.json", &data);
     store("auditor", "trust-roots.json", &fixture.roots_bytes);
+    // The audit Pod has no access to the namespace that holds service Secrets.
+    // Resolve each WAL Service there without relying on a client DNS search path.
+    let mut audit_peers = peers.clone();
+    for (index, peer) in audit_peers.iter_mut().enumerate() {
+        peer["host"] = json!(format!(
+            "{release}-wal-{index}.{namespace}.svc.cluster.local"
+        ));
+    }
     let export_config = json!({
         "identity":{
             "certificate_chain":"/run/tatarus/identity/tls.crt",
@@ -756,7 +764,7 @@ fn generate_read_fixture(mode: FixtureMode) -> Result<()> {
         },
         "trust_roots":"/run/tatarus/config/trust-roots.json", "trust_roots_sha256":pin,
         "access":"/run/tatarus/config/access.json", "deployment":cluster,
-        "replicas":peers, "state_dir":"/var/lib/tatarus/private",
+        "replicas":audit_peers, "state_dir":"/var/lib/tatarus/private",
         "max_copies":1000, "deadline_ms":20000
     });
     store(

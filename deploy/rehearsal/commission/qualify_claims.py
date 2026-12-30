@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check a refused annotation and signed revocation acknowledgements on disposable kind.
+"""Exercise annotation refusal, transaction revocation and WAL failover on disposable kind.
 
 The fixture cannot supply independent backend, gateway and approval evidence.
 These diagnostics neither construct qualification captures nor advance any claim.
@@ -27,20 +27,19 @@ def exercise_claims(kube, fixture, uids, *, minutes):
     seed = json.loads(diagnostic.read_bounded(fixture / "records.json", 1 << 20))
     digest = diagnostic.sha256_bytes(seed[0]["body"].encode())
 
-    def read_transaction():
-        payload, _ = diagnostic.commissioned_client(
-            kube, fixture, uids, "--record-body-sha256", digest, "--report-transaction"
-        )
-        if (not payload or not diagnostic.read_succeeded(diagnostic.commission.read_observation(payload))
-                or not isinstance(payload.get("txn"), str)):
-            raise RuntimeError("no authenticated read transaction for the diagnostic")
-        return payload["txn"]
-
-    # No synthetic transaction identifiers. The acknowledgement only establishes
-    # the operator commit, never dispatch or arrival latency, or denial at a gateway.
     report = {"annotation_refused": True}
     if minutes:
-        report["revocation"] = claim_revocation.run_window(kube, read_transaction, minutes, timing=True)
+        import claim_session
+        import claim_failover
+
+        # Keep the credential inside the Pod. The additional HTTP observation
+        # is distinct from both the signed acknowledgement and dispatch timing.
+        with claim_session.LiveReads(kube, fixture, uids, digest) as monitor:
+            report["revocation"] = claim_revocation.run_window(
+                kube, monitor.read, minutes, timing=True, after_ack=monitor.probe
+            )
+            report["gateway_after_ack"] = monitor.summary()
+        report["wal_failover"] = claim_failover.run(kube, fixture, uids)
     return report
 
 

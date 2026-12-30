@@ -1,0 +1,95 @@
+name: Release 1a engineering checks
+
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - .github/workflows/engineering-claims.yml
+      - .github/workflows/test-environment-claims.yml
+      - tools/ci/engineering_claims.py
+      - tools/ci/tests/test_engineering_claims*.py
+      - deploy/rehearsal/commission/**
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  controls:
+    name: Exercise RC-1 through RC-10 on one host
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Verify the exact source revision and preload locked dependencies
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          rustup show active-toolchain
+          cargo fetch --locked
+          python3 -m venv "$RUNNER_TEMP/checks"
+          "$RUNNER_TEMP/checks/bin/python" -m pip install --require-hashes --only-binary=:all: -r tools/ci/requirements-traceability.txt
+      - name: Download and verify the pinned stock Envoy
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            --output "$RUNNER_TEMP/envoy" \
+            https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
+          digest=$(sed -n 's/^[[:space:]]*envoySHA[[:space:]]*=[[:space:]]*"\([0-9a-f]\{64\}\)"$/\1/p' examples/envoy-baseline/main.go)
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$digest" "$RUNNER_TEMP/envoy" | sha256sum --check --strict
+          chmod 0500 "$RUNNER_TEMP/envoy"
+      - name: Run the engineering suite without private deployment inputs
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/tests"
+          "$RUNNER_TEMP/checks/bin/python" -I -B tools/ci/engineering_claims.py "$RUNNER_TEMP/engineering.json" \
+            --revision "$GITHUB_SHA" --envoy "$RUNNER_TEMP/envoy"
+      - name: Verify scope and report counts for every claim
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/engineering.json"
+          [[ -f "$report" && ! -L "$report" ]]
+          counts=$(jq -ecs --arg sha "$GITHUB_SHA" '
+            select(length == 1) | .[0] |
+            select(.schema == "tatarus.engineering-claims.v1" and .scope == "local" and
+                   .source.revision == $sha and .release_authorized == false and
+                   has("checked_observations") and .checked_observations == null and
+                   (.claims | keys == ([range(1;11) | "RC-\(.)"] | sort)) and
+                   all(.claims[].passed_local_tests; type == "array" and length > 0 and
+                       length == (unique | length) and all(.[]; type == "string" and length > 0)) and
+                   .unique_tests == ([.claims[].passed_local_tests[]] | unique | length) and
+                   (.validator_fixture_tests | type == "object" and length > 0 and
+                    all(.[]; type == "number" and . > 0 and . == floor))) |
+            {scope, revision: .source.revision, unique_tests, validator_tests: (.validator_fixture_tests | add),
+             groups: (.claims | map_values(.passed_local_tests | length))}' "$report")
+          printf '%s\n' "$counts"
+          jq -r '
+            "## Release 1a engineering checks",
+            "One host ran \(.unique_tests) distinct Rust tests and \(.validator_tests) validator tests.",
+            "Groups share tests. These checks award no cluster claims.",
+            "",
+            "| Claim | Passing Rust tests |",
+            "| --- | ---: |",
+            (range(1;11) as $n | "RC-\($n)" as $id | "| \($id) | \(.groups[$id]) |")
+          ' <<< "$counts" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain only the engineering report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineering-checks-${{ github.sha }}
+          path: ${{ runner.temp }}/engineering.json
+          if-no-files-found: error
+          retention-days: 14

@@ -26,6 +26,12 @@ jobs:
           [[ "$GITHUB_REPOSITORY_ID" == 1481738990 && "$GITHUB_REPOSITORY_OWNER_ID" == 193167434 ]]
           [[ "$GITHUB_ACTOR_ID" == "$GITHUB_REPOSITORY_OWNER_ID" && "$GITHUB_TRIGGERING_ACTOR" == "$GITHUB_REPOSITORY_OWNER" ]]
 
+  engineering:
+    needs: preflight
+    permissions:
+      contents: read
+    uses: $/.github/workflows/engineering-claims.yml
+
   qualify:
     needs: preflight
     permissions:

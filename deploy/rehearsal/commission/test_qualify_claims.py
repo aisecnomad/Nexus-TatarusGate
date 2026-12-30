@@ -25,25 +25,34 @@ class CommissionedClaims(unittest.TestCase):
     def exercise(self, minutes=1):
         return claims.exercise_claims(["kubectl"], self.fixture, {"probe": "private"}, minutes=minutes)
 
+    @patch("claim_failover.run")
+    @patch("claim_session.LiveReads")
     @patch.object(claims.claim_revocation, "run_window")
     @patch.object(claims.diagnostic, "commissioned_client")
-    def test_only_a_successful_transaction_is_used_and_the_identifier_stays_private(self, client, window):
-        client.side_effect = [(self.refusal, 1), (self.read, 2)]
+    def test_only_a_successful_transaction_is_used_and_the_identifier_stays_private(self, client, window, live, wal):
+        client.return_value = (self.refusal, 1)
+        session = live.return_value.__enter__.return_value
+        session.read.return_value = TXN
+        session.summary.return_value = {"probes": 1, "unauthorized": 1, "allowed": 0, "other": 0}
+        wal.return_value = {"reads_during_pause": 2, "reads_after_resume": 3}
 
-        def sample(kube, read, minutes, *, timing):
+        def sample(kube, read, minutes, *, timing, after_ack):
             self.assertIs(timing, True)
             self.assertEqual(read(), TXN)
             self.assertEqual(minutes, 1)
+            after_ack(TXN)
             return {"minutes": 1, "acknowledgements": 1, "sequences": [1]}
 
         window.side_effect = sample
         report = self.exercise()
+        session.probe.assert_called_once_with(TXN)
+        self.assertEqual(report["gateway_after_ack"], session.summary.return_value)
+        self.assertEqual(report["wal_failover"], wal.return_value)
         self.assertTrue(report["annotation_refused"])
         self.assertEqual(report["revocation"]["acknowledgements"], 1)
         self.assertNotIn("private", json.dumps(report))
         self.assertNotIn(TXN, json.dumps(report))
-        self.assertIn("--expect-annotation-refusal", client.call_args_list[0].args)
-        self.assertIn("--report-transaction", client.call_args_list[1].args)
+        self.assertIn("--expect-annotation-refusal", client.call_args.args)
 
     @patch.object(claims.claim_revocation, "run_window")
     @patch.object(claims.diagnostic, "commissioned_client")
@@ -62,16 +71,17 @@ class CommissionedClaims(unittest.TestCase):
         self.assertEqual(self.exercise(0), {"annotation_refused": True})
         kill.assert_not_called()
 
+    @patch("claim_failover.run")
+    @patch("claim_session.LiveReads")
     @patch.object(claims.claim_revocation, "run_window")
     @patch.object(claims.diagnostic, "commissioned_client")
-    def test_partial_read_cannot_supply_an_operator_selector(self, client, window):
-        window.side_effect = lambda kube, read, minutes, **kwargs: read()
-        for key in self.read.keys() - {"error"}:
-            with self.subTest(field=key), self.assertRaisesRegex(RuntimeError, "authenticated read"):
-                bad = self.read.copy()
-                del bad[key]
-                client.side_effect = [(self.refusal, 1), (bad, 2)]
-                self.exercise()
+    def test_interrupted_window_closes_the_client_before_exit(self, client, window, live, wal):
+        client.return_value = (self.refusal, 1)
+        window.side_effect = RuntimeError("missing read")
+        with self.assertRaisesRegex(RuntimeError, "missing read"):
+            self.exercise()
+        live.return_value.__exit__.assert_called_once()
+        wal.assert_not_called()
 
     @patch.object(claims.diagnostic, "run")
     def test_invalid_window_fails_before_commissioning(self, run):

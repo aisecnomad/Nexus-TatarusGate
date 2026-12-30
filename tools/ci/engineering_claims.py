@@ -13,11 +13,15 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "traceability")]
 from deterministic_benchmark import ROOT, command, digest, save
 import isolated_pilot
+import qualification_profile
 from reference_rig import hex_value, require
 
 CONTRACT = ROOT / "docs/release-contract.md"
 EXCHANGE = "tatarus-extproc-server::token_exchange::"
 READ, WRITE, TIMING = [EXCHANGE + case for case in isolated_pilot.CASES]
+RECOVERY = EXCHANGE + "approved::an_unrecorded_approved_write_through_stock_envoy_recovers_its_original_outcome"
+CEREMONY = "tatarus-tokend::deployed_write_ceremony::"
+FAILOVER = CEREMONY + "replication::an_authenticated_read_survives_each_single_wal_failure_but_not_loss_of_quorum"
 
 # Use the same package::test-target::case IDs as the evidence register.
 # Several claims examine different properties of the same pilot transaction.
@@ -28,6 +32,7 @@ CASES = {
         "tatarus-connector::mtls_path::the_gateway_reaches_the_connector_over_mutual_tls_and_the_agent_cannot_use_its_credential",
         "tatarus-connector::connector_path::an_agent_presenting_its_own_direct_exchanged_credential_is_refused",
         "tatarus-connector::uds_backend::the_connector_reads_and_writes_through_the_socket_and_the_operator_reverses",
+        CEREMONY + "startup_matches_a_pod_bound_wal_node_to_the_live_identity",
         READ, WRITE,
     ),
     "RC-2": (
@@ -36,6 +41,9 @@ CASES = {
         "tatarus-policy::shipped_floor::without_a_team_permit_nothing_is_allowed",
         "tatarus-extproc-server::inputs::two_valid_signatures_cannot_substitute_a_different_release_floor",
         "tatarus-engine::engine_conformance::engine_enforces_floor_cedar_and_json_rules_typed_values_advisor_and_errors_deny",
+        EXCHANGE + "floor_controls::team_permit_dispatches_once",
+        EXCHANGE + "floor_controls::shipped_floor_overrides_team_permit_without_dispatch",
+        EXCHANGE + "floor_controls::evaluation_error_overrides_team_permit_without_dispatch",
     ),
     "RC-3": (
         "tatarus-token::exchange_rules::exactly_one_canonical_resource_the_tree_may_reach",
@@ -45,23 +53,31 @@ CASES = {
         "tatarus-token::exchange_rules::an_unbound_token_is_never_issued",
         "tatarus-token-service::phase1_attack_matrix::authenticated_actor_and_gateway_keys_have_distinct_roles",
         EXCHANGE + "the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_only_from_it",
+        EXCHANGE + "after_the_gateways_certificate_is_renewed_the_next_token_is_bound_to_the_new_one",
+        EXCHANGE + "a_call_whose_forwarded_certificate_names_no_pod_gets_no_exchange",
     ),
     "RC-4": (
         "tatarus-engine::task_grants::a_trusted_destination_still_needs_explicit_authority",
         "tatarus-pap::advisor_and_properties::prop_advisor_never_widens_any_cedar_decision",
         EXCHANGE + "the_pilot_refuses_even_a_team_permitted_write_before_minting",
         EXCHANGE + "live::exact_task_requires_all_roles_and_the_same_authenticated_actor_and_body",
+        CEREMONY + "hosted_approval_desk_runs_mtls_ceremony_hands_off_in_process_and_enforces_sign_count",
+        CEREMONY + "annotation::hosted_annotation_hands_off_the_exact_request_and_stops_at_evaluation_custody",
     ),
     "RC-5": (
         "tatarus-engine::task_grants::dispatch_binds_the_exact_final_message_and_the_registry_audience",
         "tatarus-token-service::phase1_attack_matrix::operation_bound_exchange_rejects_every_intent_field_mismatch",
         "tatarus-connector::commit_guard::commit_guard_requires_matching_operation_versions_approval_and_preview",
         EXCHANGE + "approved::an_approved_write_joins_the_signed_grant_intent_mint_and_resource_commit",
+        EXCHANGE + "approved::dispatch_rechecks_the_approved_route_at_the_review_boundary",
+        EXCHANGE + "approved::annotation_requires_the_exact_signed_task_private_files_and_current_sender",
         READ, WRITE,
     ),
     "RC-6": (
         "tatarus-token-service::phase1_attack_matrix::all_seven_revocation_selectors_refuse_mint_and_renewal_without_collateral_damage",
         "tatarus-tokend::revocation_view::a_kill_that_cannot_be_read_refuses_every_mint_and_is_not_dropped",
+        "tatarus-tokend::revocation_view::nothing_is_minted_before_a_heartbeat_for_the_verified_head",
+        "tatarus-tokend::revocation_view::a_signed_shorter_or_rewritten_feed_cannot_clear_mints_after_restart",
         "tatarus-pep::fail_closed::a_node_with_a_stale_heartbeat_writes_nothing_however_small",
         "tatarus-pep::fail_closed::a_newly_revoked_or_unverified_dispatch_closes_the_intent",
         "tatarus-revocation::freshness::without_stale_writes_only_a_read_on_a_live_tree_survives_a_stale_heartbeat",
@@ -73,23 +89,34 @@ CASES = {
         "tatarus-extproc-server::server_path::a_failed_outcome_append_marks_both_release_and_withhold_replies",
         EXCHANGE + "unavailable_intent_quorum_prevents_even_a_read_mint",
         EXCHANGE + "approved::an_unrecorded_write_is_recovered_without_a_second_effect",
-        WRITE,
+        EXCHANGE + "a_durable_intent_does_not_replace_the_mint_quorum",
+        CEREMONY + "replication::duplicate_and_conflicting_intents_at_different_positions_share_one_decision",
+        "tatarus-tokend::config_verify::intent_feeds_use_only_the_checked_receipt_wal_topology",
+        "tatarus-token-service::cumulative_limits::a_quorum_mint_requires_independent_replicas_to_release_the_amount",
+        "tatarus-token-service::cumulative_limits::a_signed_status_check_after_an_inconclusive_resend_releases_both_debits",
+        WRITE, RECOVERY, FAILOVER,
     ),
     "RC-8": (
         "tatarus-pap::shipped_floor_proofs::the_shipped_floor_proves_and_signs_with_a_registry_backend",
         "tatarus-pap::shipped_floor_proofs::dropping_a_floor_rule_without_an_exception_is_refused",
+        "tatarus-pap::shipped_floor_proofs::the_probes_notice_the_loss_of_one_shipped_rule",
+        "tatarus-pap::shipped_floor_proofs::a_recorded_call_reveals_a_floor_weakened_for_its_team",
+        "tatarus-pap::shipped_floor_proofs::a_candidate_schema_rejection_is_not_evidence_of_a_floor_decision",
         "tatarus-pap::floor_scope_retype::a_floor_forbid_retyped_to_a_type_no_request_carries_fails_proof_2",
         "tatarus-pap::proofs_and_lint::floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions",
     ),
     "RC-9": (
-        WRITE,
+        WRITE, RECOVERY,
+        "tatarus-tokend::config_verify::a_node_key_from_a_file_is_refused_under_a_chain_that_claims_hardware_custody",
+        "tatarus-tokend::config_verify::the_wal_requires_one_explicit_key_source_and_never_falls_back",
+        "tatarus-tokend::config_verify::hardware_signer_settings_fail_closed_before_any_module_load",
         "tatarus-wal::suite::reconcile::a_high_impact_intent_that_left_the_node_with_no_mint_is_reported",
         "tatarus-wal::suite::reconcile::approved_intent_with_unapproved_mint_or_missing_approval_use_is_reported",
         "tatarus-wal::suite::reconcile::a_record_that_did_not_verify_is_reported_and_not_joined",
         "tatarus-audit-ledger::reconciliation::signed_execution_receipt_must_match_the_dispatch_pod_and_pinned_tool",
         "tatarus-audit-ledger::reconciliation::three_way_completeness_reconciliation_catches_orphan_tokens_missing_receipts_open_intents_and_forged_records",
     ),
-    "RC-10": (TIMING,),
+    "RC-10": (TIMING, FAILOVER),
 }
 
 DEPLOYMENT = {
@@ -98,7 +125,8 @@ DEPLOYMENT = {
     "RC-3": "Record the audience, scopes, parent and child expiries and caller key at every live hop.",
     "RC-4": "Exercise an out-of-grant proposer and benign inspectors against deployed task authority.",
     "RC-5": "Match read and annotation bytes, operation and destination at every stage through the backend.",
-    "RC-6": "Measure the full rolling 30 days of kills, mint, dispatch, arrival and disconnected boundaries.",
+    "RC-6": "Measure kills, mint, dispatch, arrival and disconnected boundaries for 60 consecutive UTC minutes "
+            "in the test environment or 30 rolling days in production.",
     "RC-7": "Observe intent loss and post-effect outage, caller signal and single-effect recovery on persistent volumes.",
     "RC-8": "Check publication probes, recorded corpus and structural weakening against the deployed floor.",
     "RC-9": "Independently reconcile all five record types for the RC-5 and RC-7 operations.",
@@ -113,6 +141,13 @@ FIXTURES = (
     "tools/traceability/test_revocation_capture.py",
     "tools/traceability/test_route_capture.py",
     "tools/ci/tests/test_route_latency.py",
+    "deploy/rehearsal/commission/test_claim_checklist.py",
+    "deploy/rehearsal/commission/test_claim_collect.py",
+    "deploy/rehearsal/commission/test_claim_floor.py",
+    "deploy/rehearsal/commission/test_claim_installation.py",
+    "deploy/rehearsal/commission/test_claim_failover.py",
+    "deploy/rehearsal/commission/test_claim_session.py",
+    "deploy/rehearsal/commission/test_qualify_revocation.py",
 )
 
 
@@ -187,16 +222,24 @@ def fixtures(path):
 def observations(args, qualifier):
     supplied = (args.proofs, args.deployment, args.image_inventory, args.environment)
     if all(value is None for value in supplied):
+        require(args.profile is None, "--profile needs deployment observations")
         return None
     require(all(supplied), "supply --proofs, --deployment, --image-inventory and --environment together")
+    # Existing four-argument invocations retain production checks. Never infer
+    # the relaxed profile from the environment name or the submitted evidence.
+    profile = (qualification_profile.PRODUCTION if args.profile is None
+               else qualification_profile.require_profile(args.profile))
     deployment = qualifier.deployment_manifest.load(args.deployment, args.image_inventory)
     candidate = {"commit": args.revision, "environment": args.environment,
                  "deployment_sha256": deployment.sha256}
     # Always validate the entire set, including the cross-claim join. Do not export raw captures.
-    pins = qualifier.collect(args.proofs, candidate, deployment)["reports_sha256"]
+    checked = qualifier.collect(args.proofs, candidate, deployment, qualification=profile)
+    require(checked["profile"] == profile and checked["candidate"] == candidate
+            and checked["release_authorized"] is False, "unexpected observation profile, candidate or authority")
+    pins = checked["reports_sha256"]
     require(pins.keys() == CASES.keys() and all(hex_value(pin, 64) for pin in pins.values()),
             "expected all ten validated observation indices")
-    return {"candidate": candidate, "reports_sha256": pins}
+    return {"profile": profile, "candidate": candidate, "reports_sha256": pins}
 
 
 def capture(args):
@@ -241,6 +284,8 @@ def main(argv=None):
     parser.add_argument("--deployment", type=Path)
     parser.add_argument("--image-inventory", type=Path)
     parser.add_argument("--environment")
+    parser.add_argument("--profile", choices=qualification_profile.PROFILES,
+                        help="profile for a complete observation set (defaults to production)")
     args = parser.parse_args(argv)
     try:
         require(not args.output.resolve().is_relative_to(ROOT) and not args.output.exists(),
