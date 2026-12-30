@@ -36,7 +36,6 @@ pub(super) enum WriteSpend {
 pub(super) struct Authority {
     grants: Mutex<BTreeMap<(Txn, SpiffeId), VerifiedTaskGrant>>,
     writes: Mutex<BTreeMap<WriteKey, ApprovedWrite>>,
-    spent: Mutex<BTreeMap<WriteKey, WriteSpend>>,
 }
 
 pub(super) struct ApprovedWrite {
@@ -77,28 +76,13 @@ impl Authority {
             && approval.subject.sub == claims.sub
             && approval.subject.backend == *backend
             && approval.subject.expires_at > now;
-        self.record_spend(
-            key,
-            if matched {
-                WriteSpend::Selected
-            } else {
-                WriteSpend::BindingMismatch
-            },
-        );
-        matched.then_some(approval)
-    }
-
-    fn record_spend(&self, key: WriteKey, reason: WriteSpend) {
-        let Ok(mut spent) = self.spent.lock() else {
-            return;
+        let reason = if matched {
+            WriteSpend::Selected
+        } else {
+            WriteSpend::BindingMismatch
         };
-        if spent.len() >= CAPACITY
-            && let Some(oldest) = spent.keys().next().cloned()
-        {
-            spent.remove(&oldest);
-        }
-        spent.insert(key, reason);
         tracing::info!(?reason, "staged write approval spent");
+        matched.then_some(approval)
     }
 
     pub(super) fn grant(
