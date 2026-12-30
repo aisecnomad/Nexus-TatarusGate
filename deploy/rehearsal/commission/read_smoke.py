@@ -13,10 +13,13 @@ import signal
 import ssl
 import sys
 import time
+import uuid
 
 
 TOKEN_SERVICE = "spiffe://drill.example/ns/tatarus-system/sa/token-service"
 GATEWAY = "spiffe://drill.example/ns/gateway/sa/envoy"
+PROCESSOR = "spiffe://drill.example/ns/gateway/sa/engine"
+AUTHORITY_HOST = "r1a-processor.commissioned-read.svc.cluster.local"
 MAX_RESPONSE_BYTES = 262_144
 PROTOCOL = "2025-11-25"
 TXN = re.compile(r"del-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -89,6 +92,28 @@ def unique_members(pairs):
 def request(host, port, identity, peer, path, body=None, headers=None):
     status, raw, _ = exchange(host, port, identity, peer, path, body, headers)
     return status, json.loads(raw, object_pairs_hook=unique_members)
+
+
+def authority_refusals(agent):
+    """Only test the two closed refusals on the disposable processor. Never open a ticket."""
+    try:
+        # The service returns the same 404 for invalid syntax and for an absent
+        # ticket. Use the canonical TicketId format from tatarus-core.
+        ticket = f"apr-{uuid.uuid4()}"
+        for path, code, reason in (
+            ("/v1/task-grants", 403, "caller_not_allowed"),
+            (f"/v1/write-ceremonies/{ticket}/commit", 404, "unknown_ticket"),
+        ):
+            status, raw, headers = exchange(AUTHORITY_HOST, 9444, agent, PROCESSOR, path, {})
+            types = [v for k, v in headers.items() if k.lower() == "content-type"]
+            if type(status) is not int or status != code or types != ["application/json"]:
+                return False
+            if json.loads(raw.decode("utf-8"), object_pairs_hook=unique_members) != {"error": reason}:
+                return False
+        return True
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        # Keep TLS, transport and response details private.
+        return False
 
 
 def checked_root_ttl(response, root):
@@ -314,6 +339,8 @@ def main():
                            help="measure 100 independently authorized reads in the commissioned fixture")
     operation.add_argument("--keys", action="store_true", help="Return only the public working certificates")
     operation.add_argument("--health", action="store_true", help="Verify the engineering Token Service's health")
+    operation.add_argument("--authority-check", action="store_true",
+                           help="Check the processor's grant and unknown-ticket refusals with agent mTLS only")
     operation.add_argument("--report-transaction", action="store_true",
                            help="Include the authenticated transaction ID for a successful diagnostic read")
     operation.add_argument("--expect-annotation-refusal", action="store_true",
@@ -337,11 +364,11 @@ def main():
     if args.expect_floor_denial and (not args.report_transaction or args.record_body_sha256):
         parser.error("the denial probe requires a transaction without a record digest")
     if args.record_body_sha256 is not None:
-        if args.keys or args.health or args.expect_annotation_refusal:
+        if args.keys or args.health or args.expect_annotation_refusal or args.authority_check:
             parser.error("--record-body-sha256 applies only to a record read")
         if not re.fullmatch(r"[0-9a-fA-F]{64}", args.record_body_sha256):
             parser.error("--record-body-sha256 requires exactly 64 hexadecimal characters")
-    if not (args.keys or args.health or (args.pod_uid and args.gateway_host)):
+    if not (args.keys or args.health or args.authority_check or (args.pod_uid and args.gateway_host)):
         parser.error("an MCP call requires --pod-uid and --gateway-host")
     if args.sample_read_latency:
         if not args.record_body_sha256 or args.expect_evaluation_error or args.expect_floor_denial or args.after_ack:
@@ -358,6 +385,11 @@ def main():
 
 def run(args):
     edge, agent = args.secrets / "edge", args.secrets / "agent"
+    if args.authority_check:
+        if not authority_refusals(agent):
+            raise SystemExit("write-authority refusal check failed")
+        print('{"grant_refused":true,"unknown_ticket_refused":true}')
+        return
     if args.health:
         status, response = request(args.token_host, args.token_port, edge, TOKEN_SERVICE, "/v1/token/health")
         if status != 200 or not isinstance(response, dict):

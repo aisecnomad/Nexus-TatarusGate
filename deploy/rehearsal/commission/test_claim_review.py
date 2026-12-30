@@ -50,6 +50,25 @@ class PartialReview(unittest.TestCase):
                    "conditions": "Three kind nodes with Calico.", "evidence_url": "https://example.org/run/123"}
         return pack.review(**(options | changes))
 
+    def test_post_drill_review_joins_both_private_captures_and_rejects_drift(self):
+        import claim_policy
+        import claim_installation
+
+        review = object.__new__(claim_policy.InstalledReview)
+        review.candidate, review.deployment, review.proofs = self.candidate, self.deployment, self.root
+        review.reports = [self.review(), self.review("RC-3", self.rc3)]
+        review.recheck()
+        outcomes = claim_installation.assess(self.root, self.candidate, self.deployment)
+        self.assertEqual({name for name, status in outcomes.items() if status == "requires-joint-review"},
+                         {"RC-2", "RC-3"})
+        for key, change in (("observations", {}), ("index_sha256", "0" * 64),
+                            ("cluster", {"record_sha256": "0" * 64})):
+            with self.subTest(key=key), patch.dict(review.reports[1], {key: change}), self.assertRaises(ValueError):
+                review.recheck()
+        (self.root / "RC-2.capture").write_bytes(b"{}")
+        with self.assertRaises(ValueError):
+            review.recheck()
+
     def test_three_separate_indexes_can_be_rechecked_without_exposing_inventory(self):
         for name, cases in (("RC-2", self.rc2), ("RC-3", self.rc3), ("RC-8", self.rc8)):
             report = self.review(name, cases)

@@ -18,19 +18,21 @@ class CommissionedClaims(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.fixture = Path(temp.name)
         (self.fixture / "records.json").write_text(json.dumps([{"body": "seed"}]))
+        self.authority = {"grant_refused": True, "unknown_ticket_refused": True}
         self.refusal = {"annotation_refused": True, "gateway_status": 403, "reason": "private"}
         self.read = {"root_status": 200, "gateway_status": 200, "record_id_matched": True,
                      "record_content_matched": True, "txn": TXN, "error": "private"}
 
-    def exercise(self, minutes=1):
-        return claims.exercise_claims(["kubectl"], self.fixture, {"probe": "private"}, minutes=minutes)
+    def exercise(self, minutes=1, *, measure_latency=False):
+        return claims.exercise_claims(["kubectl"], self.fixture, {"probe": "private"}, minutes=minutes,
+                                     measure_latency=measure_latency)
 
     @patch("claim_failover.run")
     @patch("claim_session.LiveReads")
     @patch.object(claims.claim_revocation, "run_window")
     @patch.object(claims.diagnostic, "commissioned_client")
     def test_only_a_successful_transaction_is_used_and_the_identifier_stays_private(self, client, window, live, wal):
-        client.return_value = (self.refusal, 1)
+        client.side_effect = [(self.refusal, 1), (self.authority, 2)]
         session = live.return_value.__enter__.return_value
         session.read.return_value = TXN
         session.summary.return_value = {"probes": 1, "unauthorized": 1, "allowed": 0, "other": 0}
@@ -44,7 +46,8 @@ class CommissionedClaims(unittest.TestCase):
             return {"minutes": 1, "acknowledgements": 1, "sequences": [1]}
 
         window.side_effect = sample
-        report = self.exercise()
+        report = self.exercise(measure_latency=True)
+        wal.assert_called_once_with(["kubectl"], self.fixture, {"probe": "private"}, measure_latency=True)
         session.probe.assert_called_once_with(TXN)
         self.assertEqual(report["gateway_after_ack"], session.summary.return_value)
         self.assertEqual(report["wal_failover"], wal.return_value)
@@ -52,7 +55,9 @@ class CommissionedClaims(unittest.TestCase):
         self.assertEqual(report["revocation"]["acknowledgements"], 1)
         self.assertNotIn("private", json.dumps(report))
         self.assertNotIn(TXN, json.dumps(report))
-        self.assertIn("--expect-annotation-refusal", client.call_args.args)
+        self.assertIn("--expect-annotation-refusal", client.call_args_list[0].args)
+        self.assertIn("--authority-check", client.call_args_list[1].args)
+        self.assertEqual(report["write_authority"], self.authority)
 
     @patch.object(claims.claim_revocation, "run_window")
     @patch.object(claims.diagnostic, "commissioned_client")
@@ -67,8 +72,8 @@ class CommissionedClaims(unittest.TestCase):
     @patch.object(claims.claim_revocation, "kill_transaction")
     @patch.object(claims.diagnostic, "commissioned_client")
     def test_zero_minutes_does_not_submit_an_operator_request(self, client, kill):
-        client.return_value = (self.refusal, 1)
-        self.assertEqual(self.exercise(0), {"annotation_refused": True})
+        client.side_effect = [(self.refusal, 1), (self.authority, 2)]
+        self.assertEqual(self.exercise(0), {"annotation_refused": True, "write_authority": self.authority})
         kill.assert_not_called()
 
     @patch("claim_failover.run")
@@ -76,7 +81,7 @@ class CommissionedClaims(unittest.TestCase):
     @patch.object(claims.claim_revocation, "run_window")
     @patch.object(claims.diagnostic, "commissioned_client")
     def test_interrupted_window_closes_the_client_before_exit(self, client, window, live, wal):
-        client.return_value = (self.refusal, 1)
+        client.side_effect = [(self.refusal, 1), (self.authority, 2)]
         window.side_effect = RuntimeError("missing read")
         with self.assertRaisesRegex(RuntimeError, "missing read"):
             self.exercise()
@@ -113,3 +118,11 @@ class CommissionedClaims(unittest.TestCase):
         self.assertEqual(delete.args[:3], ("kind", "delete", "cluster"))
         self.assertEqual(create.args[4], delete.args[4])
         self.assertEqual(delete.args[6], self.fixture / "kubeconfig")
+
+    @patch.object(claims.diagnostic, "commissioned_client")
+    def test_missing_or_ambiguous_authority_result_aborts(self, client):
+        for bad in (None, {}, {"grant_refused": True}, dict(self.authority, detail="private"),
+                    dict(self.authority, grant_refused=1), dict(self.authority, unknown_ticket_refused=False)):
+            client.side_effect = [(self.refusal, 1), (bad, 1)]
+            with self.subTest(bad=bad), self.assertRaisesRegex(RuntimeError, "authority refusals"):
+                self.exercise(0)

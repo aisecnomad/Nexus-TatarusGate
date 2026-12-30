@@ -1,14 +1,17 @@
 """Offline checks for the diagnostic MCP client used in the disposable cluster."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from email.message import Message
 import hashlib
+import http.client
 import io
 import json
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import kind_read
 import read_smoke as client
 
 
@@ -35,6 +38,89 @@ def refusal(reason="tool_unavailable", stage="gate4"):
         "error": {"code": -32080, "message": "The tool is not available.",
                   "data": {"reason": reason, "stage": stage, "trace_id": "a" * 32}},
     }
+
+
+class AuthorityClient(unittest.TestCase):
+    ARGV = ["read_smoke", "--secrets", "/identities", "--token-host", "tokens", "--authority-check"]
+    SUCCESS = '{"grant_refused":true,"unknown_ticket_refused":true}\n'
+    TICKET = r"apr-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+
+    def setUp(self):
+        self.headers = Message()
+        self.headers["Content-Type"] = "application/json"
+        self.grant = (403, b'{"error":"caller_not_allowed"}', self.headers)
+        self.ticket = (404, b'{"error":"unknown_ticket"}', self.headers)
+
+    def invoke(self, *flags, fails=False):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, "argv", self.ARGV + list(flags)), redirect_stdout(stdout), redirect_stderr(stderr):
+            if fails:
+                with self.assertRaises(SystemExit) as error:
+                    client.main()
+                self.assertNotIn(TOKEN, str(error.exception))
+                self.assertIsNone(error.exception.__context__)
+            else:
+                client.main()
+        self.assertEqual(stdout.getvalue(), "" if fails else self.SUCCESS)
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_only_two_empty_agent_posts_to_the_commissioned_processor(self):
+        with (patch.object(client.ssl, "SSLContext") as tls,
+              patch.object(client.http.client, "HTTPSConnection") as connect):
+            connection = connect.return_value
+            connection.sock.getpeercert.return_value = {"subjectAltName": [("URI", kind_read.PROCESSOR_IDENTITY)]}
+            replies = [Mock(status=status, headers=headers, read=Mock(return_value=body))
+                       for status, body, headers in (self.grant, self.ticket)]
+            connection.getresponse.side_effect = replies * 2
+            self.invoke()
+            self.invoke("--gateway-host", "unused", "--pod-uid", "checker", "--record", "sample-1")
+        self.assertEqual(connect.call_count, 4)
+        for call in connect.call_args_list:
+            self.assertEqual(call.args, (kind_read.service_host("processor"), 9444))
+            self.assertEqual(call.kwargs["context"], tls.return_value)
+        tls.return_value.load_verify_locations.assert_called_with("/identities/agent/ca.crt")
+        tls.return_value.load_cert_chain.assert_called_with("/identities/agent/tls.crt", "/identities/agent/tls.key")
+        tls.return_value.set_alpn_protocols.assert_called_with(["http/1.1"])
+        self.assertEqual(tls.return_value.minimum_version, client.ssl.TLSVersion.TLSv1_3)
+        calls = connection.request.call_args_list
+        self.assertEqual(len(calls), 4)
+        for i, call in enumerate(calls):
+            method, path, body, headers = call.args
+            self.assertEqual((method, body, headers), ("POST", b"{}", {"content-type": "application/json"}))
+            if i % 2:
+                self.assertRegex(path, rf"^/v1/write-ceremonies/{self.TICKET}/commit$")
+            else:
+                self.assertEqual(path, "/v1/task-grants")
+        self.assertNotEqual(calls[1].args[1], calls[3].args[1])
+
+    def test_wrong_peer_sends_no_http_request(self):
+        with (patch.object(client.ssl, "SSLContext"),
+              patch.object(client.http.client, "HTTPSConnection") as connect):
+            connection = connect.return_value
+            connection.sock.getpeercert.return_value = {"subjectAltName": [("URI", client.GATEWAY)]}
+            self.invoke(fails=True)
+            connection.request.assert_not_called()
+            connection.close.assert_called_once()
+
+    def test_wrong_refusals_and_unreadable_replies_never_count_or_leak(self):
+        duplicate = Message()
+        for _ in range(2):
+            duplicate["Content-Type"] = "application/json"
+        for i, (code, expected, headers) in enumerate((self.grant, self.ticket)):
+            for bad in (
+                (200, expected, headers), (503, expected, headers), (float(code), expected, headers),
+                (code, b'{"error":"no_such_route"}', headers), (code, b'{"error":"pod_uid_required"}', headers),
+                (code, expected[:-1] + b',"token":"' + TOKEN.encode() + b'"}', headers),
+                (code, b'{"error":"hidden",' + expected[1:], headers), (code, TOKEN.encode(), headers),
+                (code, expected, {}), (code, expected, duplicate), (code, b"\xff", headers),
+                TimeoutError(TOKEN), http.client.BadStatusLine(TOKEN),
+            ):
+                with self.subTest(step=i, response=bad):
+                    replies = [self.grant, self.ticket]
+                    replies[i] = bad
+                    with patch.object(client, "exchange", side_effect=replies) as exchange:
+                        self.invoke(fails=True)
+                    self.assertEqual(exchange.call_count, i + 1)
 
 
 class ClaimClient(unittest.TestCase):
@@ -216,7 +302,10 @@ class ClaimClient(unittest.TestCase):
             self.assertEqual(len(self.calls), step + 1)
 
     def test_modes_are_exclusive_before_sending_any_request(self):
-        for flags in [(REPORT, REFUSAL), (REFUSAL, *READ), (REPORT, "--keys"), (REFUSAL, "--health")]:
+        for flags in [(REPORT, REFUSAL), (REFUSAL, *READ), (REPORT, "--keys"), (REFUSAL, "--health"),
+                      *(("--authority-check", flag) for flag in [REPORT, REFUSAL, "--keys", "--health", "--after-ack",
+                                                                "--expect-floor-denial", "--expect-evaluation-error"]),
+                      ("--authority-check", *READ), ("--authority-check", "--sample-read-latency", *READ)]:
             self.invoke(*flags, fails=True)
             self.assertFalse(self.calls)
 
