@@ -315,6 +315,11 @@ For a negative case the event count must be zero.
 
 ## RC-6 drill series
 
+Before collecting a live series, run the [journal capacity preflight](collect-revocation-evidence.md#start-a-series).
+The production profile needs 43,200 new commits in one window. The current
+`tatarusctl serve` journal holds up to 10,000 records, so it cannot record that
+window. Retain the existing journal and its kills.
+
 For the selected rolling 30 days, include `profile` set to `production`,
 `start_ms` (UTC epoch), `deadline_ns` for the route, `boundary` and `days`.
 The last field is a list

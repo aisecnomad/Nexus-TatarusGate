@@ -25,6 +25,27 @@ Choose the profile before collecting measurements. Use `production` for
 30 days or `test-environment` for the [60-minute test](qualify-test-environment-1a.md).
 Set `PROFILE` to that exact name. Each profile needs its own store.
 
+Before scheduling new drills, check the journal that will record them. Set
+`REQUIRED_FREE_SLOTS` to the number of planned minutes plus the space you need
+for other kills during the window. A new production window requires at least
+43,200 slots. A new test-environment window requires at least 60. Run the check
+as the authority's operator, using its local socket directory and independently
+pinned public keys.
+
+```sh
+tatarusctl revocation-checkpoint --dir "$REVOCATION_SOCKET_DIR" \
+  --cluster "$REVOCATION_CLUSTER" --key "$REVOCATION_ENTRY_PUBLIC_KEY" \
+  --freshness-key "$REVOCATION_FRESHNESS_PUBLIC_KEY" \
+  --require-free-slots "$REQUIRED_FREE_SLOTS"
+```
+
+The command gives the signed history up to 30 seconds to replay. When the plan
+fits, it reports the verified `head`, total `capacity`, `free_slots`, and
+`required_free_slots`. The current `tatarusctl serve` journal caps at 10,000
+records, so even an empty journal refuses the 30-day plan with a nonzero exit.
+Keep the existing journal and its durable kills. Other writes can consume
+slots after the check. Automated kills have separate admission pools.
+
 ```sh
 set -eu
 umask 077
