@@ -3533,3 +3533,225 @@ async fn another_caller_cannot_spend_a_staged_approval() {
     harness.stop().await;
     Box::pin(cluster.stop()).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_rechecks_policy_version_after_approval_desk_roundtrip() {
+    let cluster = MultiServiceCluster::start().await;
+
+    let issuer_client = MtlsClient::new(cluster.grant_issuer_id.clone());
+    let grant_payload = canonical_bytes_of(cluster.grant.record()).unwrap();
+    let (status, _) = post_json(
+        &issuer_client,
+        &cluster.write_dest,
+        "/v1/task-grants",
+        &grant_payload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Stub Approval Desk forwarding directly on the first call (`open`) and
+    // pausing the second call (`GET /v1/tickets/{id}` inside `/commit`).
+    let status_arrived = Arc::new(Notify::new());
+    let status_release = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let stub_tls = server_config(
+        cluster.tokend_id.clone(),
+        ServerTlsPolicy {
+            allowed_trust_domains: BTreeSet::from([domain()]),
+            require_pod_uid: true,
+        },
+    )
+    .unwrap();
+    let stub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stub_addr = Address::new("127.0.0.1", stub_listener.local_addr().unwrap().port()).unwrap();
+    let (stub_stop, stub_stopped) = oneshot::channel::<()>();
+    let stub_task = tokio::spawn({
+        let arrived = Arc::clone(&status_arrived);
+        let release = Arc::clone(&status_release);
+        let calls = Arc::clone(&calls);
+        let real_desk_api = Arc::clone(&cluster.desk_api);
+        async move {
+            let _ = serve(
+                stub_listener,
+                stub_tls,
+                ServerLimits::default(),
+                move |req, peer| {
+                    let arrived = Arc::clone(&arrived);
+                    let release = Arc::clone(&release);
+                    let calls = Arc::clone(&calls);
+                    let real_desk_api = Arc::clone(&real_desk_api);
+                    async move {
+                        let idx = calls.fetch_add(1, Ordering::SeqCst);
+                        if idx == 1 {
+                            arrived.notify_one();
+                            release.notified().await;
+                        }
+                        real_desk_api.handle(req, &peer).await
+                    }
+                },
+                async move {
+                    stub_stopped.await.ok();
+                },
+            )
+            .await;
+        }
+    });
+
+    let rp = RelyingParty::new(webauthn::ORIGIN, webauthn::RP_ID).unwrap();
+    let gated_api = Arc::new(WriteAuthorityApi::new(
+        cluster.deployment.clone(),
+        cluster.processor_id.clone(),
+        WriteAuthorityConfig {
+            approval_desk_address: stub_addr,
+            token_service: token_service_id(),
+            relying_party: rp.clone(),
+            task_grant_callers: BTreeSet::from([grant_issuer_id()]),
+            write_ceremony_callers: BTreeSet::from([agent()]),
+            desk_timeout: DEFAULT_DESK_TIMEOUT,
+        },
+    ));
+    let gated_tls = server_config(
+        cluster.processor_id.clone(),
+        ServerTlsPolicy {
+            allowed_trust_domains: BTreeSet::from([domain()]),
+            require_pod_uid: true,
+        },
+    )
+    .unwrap();
+    let gated_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gated_addr =
+        Address::new("127.0.0.1", gated_listener.local_addr().unwrap().port()).unwrap();
+    let (gated_stop, gated_stopped) = oneshot::channel::<()>();
+    let gated_task = tokio::spawn({
+        let api = Arc::clone(&gated_api);
+        async move {
+            let _ = serve(
+                gated_listener,
+                gated_tls,
+                ServerLimits::default(),
+                move |req, peer| {
+                    let api = Arc::clone(&api);
+                    async move { api.handle(req, &peer).await }
+                },
+                async move {
+                    gated_stopped.await.ok();
+                },
+            )
+            .await;
+        }
+    });
+    let gated_dest = Destination {
+        address: gated_addr,
+        expected: ExpectedServer::Exact(engine()),
+    };
+
+    let agent_client = MtlsClient::new(cluster.agent_id.clone());
+    let open_bytes = serde_json::to_vec(&WriteCeremonyRequest {
+        route: ROUTE.to_owned(),
+        subject_token: cluster.root.compact_jws.clone(),
+        body: String::from_utf8(cluster.body.clone()).unwrap(),
+        preview_digest: cluster.preview_digest.to_prefixed(),
+        preview_summary: Some(cluster.preview_summary.clone()),
+        proof: cluster.proof.clone(),
+    })
+    .unwrap();
+    let (status, resp_bytes) = post_json(
+        &agent_client,
+        &gated_dest,
+        "/v1/write-ceremonies",
+        &open_bytes,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let opened: WriteCeremonyResponse = serde_json::from_slice(&resp_bytes).unwrap();
+    let tid = TicketId::parse(&opened.ticket_id).unwrap();
+
+    // Approve the ticket on the desk before committing.
+    let rule = RuleId::parse(CEDAR_HOLD_RULE).unwrap();
+    let entry = cluster
+        .registry
+        .approver_by_person(&PersonId::parse("person:requester").unwrap())
+        .unwrap()
+        .clone();
+    let challenge = cluster
+        .remote_desk
+        .challenge(&tid, &rule, CeremonyDecision::Approve)
+        .await
+        .unwrap();
+    let expected_h = Sha256Digest::from_hex(opened.h.strip_prefix("sha256:").unwrap()).unwrap();
+    let assertion = webauthn::build_es256_assertion(
+        &rp,
+        &cluster.approver_key,
+        &decode_challenge_id(&challenge.challenge_id),
+        &expected_h,
+        0x05,
+        2,
+    );
+    let outcome = cluster
+        .remote_desk
+        .submit(
+            &tid,
+            AssertionSubmission {
+                rule: rule.as_str().to_owned(),
+                decision: CeremonyDecision::Approve,
+                challenge_id: challenge.challenge_id,
+                credential_id: entry.credentials[0].credential_id.as_str().to_owned(),
+                authenticator_data: b64url_encode(&assertion.auth_data),
+                client_data_json: b64url_encode(&assertion.client_data_json),
+                signature: b64url_encode(&assertion.signature_der),
+                entry_code: None,
+                spc_used: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.outcome, OutcomeKind::Approved);
+
+    // Start `/commit` and pause it inside the Approval Desk status poll.
+    let commit_path = format!("/v1/write-ceremonies/{}/commit", opened.ticket_id);
+    let commit_client = MtlsClient::new(cluster.agent_id.clone());
+    let commit_dest = gated_dest.clone();
+    let commit_req =
+        tokio::spawn(
+            async move { post_json(&commit_client, &commit_dest, &commit_path, b"").await },
+        );
+    status_arrived.notified().await;
+
+    // Bump the active policy store to v2 while `/commit` is waiting on the desk.
+    let hold_policy_v2 = format!(
+        r#"{TEAM_POLICY}
+@id("approve-annotation")
+@effect("require_approval")
+@approvers("self")
+forbid (principal, action == Tatarus::Action::"tools/call", resource)
+when {{ resource.name == "annotate_record" }}
+unless {{ context.approved_rules.contains("{CEDAR_HOLD_RULE}") }};
+"#
+    );
+    let updated_store =
+        World::policy_store_with_team_at_version(&cluster.registry, &hold_policy_v2, 2);
+    cluster
+        .deployment
+        .replace_engine(tatarus_engine::DecisionEngine::new(
+            updated_store,
+            tatarus_engine::BudgetLedger::new(tatarus_engine::BudgetPolicy::default()),
+        ));
+
+    status_release.notify_one();
+    let (status, resp_bytes) = commit_req.await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "{}",
+        String::from_utf8_lossy(&resp_bytes)
+    );
+    let err: ErrorResponse = serde_json::from_slice(&resp_bytes).unwrap();
+    assert_eq!(err.error, "stale_policy");
+    assert_eq!(gated_api.pending_count(), 0);
+
+    gated_stop.send(()).ok();
+    stub_stop.send(()).ok();
+    drop(tokio::time::timeout(GENEROUS, gated_task).await);
+    drop(tokio::time::timeout(GENEROUS, stub_task).await);
+    Box::pin(cluster.stop()).await;
+}
