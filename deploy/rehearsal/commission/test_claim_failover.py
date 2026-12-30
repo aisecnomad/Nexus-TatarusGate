@@ -231,6 +231,39 @@ class Failover(unittest.TestCase):
         self.assertNotIn("private", json.dumps(result))
         self.assertNotIn("secret", json.dumps(result))
 
+    def test_post_batch_faults_identify_only_the_public_phase_and_always_resume(self):
+        rows = [[1, "ok"] for _ in range(100)]
+        cases = (
+            ("peer", None, "peer state after reads"),
+            ("probe", (1, b"connect-timeout\n"), "paused service after reads (TCP connect timed out)"),
+            ("probe", (1, b"connect-error\n"), "paused service after reads (DNS or TCP connection failed)"),
+            ("probe", (0, b"connect-timeout\n"), "paused service after reads"),
+            ("probe", (1, b"timeout\n"), "paused service after reads"),
+            ("probe", (1, b"private"), "paused service after reads"),
+            ("probe", (0, b"handshake\n"), "paused service after reads"),
+        )
+        for fault, response, stage in cases:
+            with self.subTest(fault=fault, stage=stage, response=response):
+                self.client.reset_mock()
+                self.client.side_effect = [({"samples": rows}, 1), self.private, ({"samples": rows}, 1)]
+
+                def check(command, *args, fault=fault, response=response):
+                    result = self.command(command, *args)
+                    if self.client.call_count == 3 and self.paused:
+                        if fault == "peer" and command[-1] == "list":
+                            raise RuntimeError("private")
+                        if fault == "probe" and "reader" in command:
+                            return response
+                    return result
+
+                self.output.side_effect = check
+                with self.assertRaises(RuntimeError) as caught:
+                    failover.run(self.kube, self.fixture, self.uids, measure_latency=True)
+                self.assertEqual(str(caught.exception), f"WAL failover diagnostic failed during wal-0 {stage}")
+                self.assertIsNone(caught.exception.__context__)
+                self.assertFalse(self.paused)
+                self.assertEqual(self.changes[-2:], [("pause", "a" * 64), ("resume", "a" * 64)])
+
     def test_incomplete_or_unsanitized_sample_aborts_and_resumes_the_paused_wal(self):
         rows = [[1, "ok"] for _ in range(100)]
         for bad in ({"samples": rows[:-1]}, {"samples": rows, "bearer": "private"},
@@ -240,7 +273,9 @@ class Failover(unittest.TestCase):
                                        bad if isinstance(bad, Exception) else (bad, 1)]
             with self.subTest(payload=type(bad)), self.assertRaises(RuntimeError) as caught:
                 failover.run(self.kube, self.fixture, self.uids, measure_latency=True)
-            self.assertNotIn("private", str(caught.exception))
+            suffix = " (command timed out)" if isinstance(bad, subprocess.TimeoutExpired) else ""
+            expected = "WAL failover diagnostic failed during wal-0 paused read latency"
+            self.assertEqual(str(caught.exception), expected + suffix)
             self.assertIsNone(caught.exception.__context__)
             self.assertFalse(self.paused)
             self.assertEqual(self.changes[-2:], [("pause", "a" * 64), ("resume", "a" * 64)])
@@ -349,6 +384,12 @@ class Failover(unittest.TestCase):
                     exec(failover.TLS_PROBE, {})
                 self.assertEqual(output.getvalue().strip(), expected)
                 self.assertTrue(conn.sendall.call_args.args[0].startswith(bytes([22])))
-            connect.side_effect = TimeoutError
-            with self.assertRaises(TimeoutError):
-                exec(failover.TLS_PROBE, {})
+            for fault, marker in ((TimeoutError("private"), "connect-timeout"),
+                                  (OSError("secret"), "connect-error")):
+                connect.side_effect = fault
+                output = io.StringIO()
+                with self.subTest(marker=marker), contextlib.redirect_stdout(output):
+                    with self.assertRaises(SystemExit) as caught:
+                        exec(failover.TLS_PROBE, {})
+                self.assertEqual(caught.exception.code, 1)
+                self.assertEqual(output.getvalue(), marker + "\n")
