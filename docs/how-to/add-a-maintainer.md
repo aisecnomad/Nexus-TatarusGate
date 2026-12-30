@@ -15,6 +15,21 @@ Apply it only after the second maintainer holds write access. With a single
 maintainer the gate would make every merge impossible; the script below
 refuses to run in that state.
 
+## Preview the change
+
+Run the following command from a reviewed checkout with read access.
+
+```bash
+tools/governance/apply-review-gate.sh --plan
+```
+
+With no arguments the script also previews. It reads the target ruleset,
+validates its source and ID, checks the proposed configuration against both
+policy checkers and prints just the two settings that would change. A plan
+always has `applied: false`. An empty change list means the settings already
+meet the baseline. Run `--check` for a verdict on the current ruleset.
+A successful plan cannot be used as evidence of live enforcement.
+
 ## Prerequisites
 
 - The second maintainer has accepted an invitation with at least **Write**
@@ -44,8 +59,17 @@ From a clean checkout of `main`:
    snapshot first — keep that file; it is the rollback path.
 
    ```bash
-   tools/governance/apply-review-gate.sh
+   tools/governance/apply-review-gate.sh --apply
    ```
+
+   The script requires two distinct direct user accounts with push access
+   across all pages. A user account may belong to automation. The owner
+   must independently confirm both identities and their custody arrangements.
+   Serialize ruleset edits. The script compares a second read with the
+   backup before writing and checks the returned settings against the
+   submitted payload. Concurrent edits between the last read and write
+   remain possible. Stop on a mismatch and review a fresh export before
+   taking further action.
 
    Following [branch protection](../governance/branch-protection.md#enabling-independent-review),
    the script does not replace the live ruleset with the committed file. It
