@@ -9,9 +9,36 @@ python3 -I -B deploy/rehearsal/commission/kind_read.py /path/to/engineering-dist
   --report "$PWD/commissioned-read.json"
 ```
 
-The runner creates a disposable cluster with a control plane and two workers. It verifies the package hashes, imports the service image into each node and selects the Linux amd64 manifests from the pinned Envoy and Python image indexes. It obtains ten distinct Pod UIDs from Kubernetes (eight service Pods, the smoke client and the auditor) before issuing SVIDs, stages the signed inputs, and queries the running Token Service over mTLS. The gateway and connector start with its published working certificates. The smoke client checks authenticated revocation health before minting one root for its agent and reading one randomly seeded record.
+The runner creates two disposable installations in sequence, each with a control plane and two workers.
+The first uses a read-only Registry. The second gives the same pinned read the additional
+`code_execution` classification. There is no code execution handler. Both installations
+use the same service image, chart, team policy and reviewed platform floor. Each gets
+fresh evaluation keys, Pod identities and storage. The runner verifies the processor's
+mounted bundle before and after the calls with `tatarusctl policy verify`. Two distinct
+fixture signers must verify and the floor must match the Cedar blob of the exact build commit.
 
-Before network checks and again after the read, the runner verifies each of the eight ClusterIP Services selects only its intended Pod and routes to the correct named TLS container port. Service selectors and port checks complement the live Calico checks. A successful check requires HTTP 200 from both root mint and gateway, the exact record ID and body hash, an empty notes list, the expected ready containers and image IDs, three distinct WAL nodes, and the audit reader's listing described below. The receipt records the actual read attempt. A refusal fails the check. The private working directory and cluster are removed when the runner exits. Only the sanitized JSON receipt is intended for upload. A single kind host supplies all three nodes. The test measures application behavior under the installed CNI. Independent fault domains and NetworkPolicy enforcement require separate evidence.
+The first installation sends a read for the reserved fixture ID `policy-error` before
+the ordinary read in the same MCP session. A test-only team rule triggers a Cedar integer
+overflow on that input. The response must be HTTP 403 with `policy_error` at gate 5.
+The ordinary read must succeed, leaving the four records described below. The auditor
+checks the signed root and child audience, scope, actor, tree and hop budget. These
+records omit token expiry and sender binding, which the mTLS exchange test checks separately.
+
+The classified installation must return HTTP 403 with `policy_denied` at gate 5.
+Its separate audit must find exactly the matching root mint on all three replicas.
+A denial before policy, a transport failure, an unexpected dispatch or a missing replica
+fails the run. The receipt holds this result under `floor_denial_control`.
+
+Before mounting version 1, the fixture verifies the signed predecessor and attempts four
+version 2 publications against its schema and teams. The unchanged floor must sign.
+The three weaker candidates must fail at the probe, replay and structural checks respectively.
+The report binds the outcomes to the generated bundle and installed floor by digest.
+No candidate is installed. The replay corpus is synthetic and the two installations
+have different Registries. These engineering controls leave RC-2, RC-3 and RC-8 open.
+
+For each installation the runner follows the same commissioning procedure. It verifies the package hashes, imports the service image into each node and selects the Linux amd64 manifests from the pinned Envoy and Python image indexes. It obtains ten distinct Pod UIDs from Kubernetes (eight service Pods, the smoke client and the auditor) before issuing SVIDs, stages the signed inputs, and queries the running Token Service over mTLS. The gateway and connector start with its published working certificates. The smoke client checks authenticated revocation health before minting one root for its agent and requesting the randomly seeded record.
+
+Before network checks and again after the read, the runner verifies each of the eight ClusterIP Services selects only its intended Pod and routes to the correct named TLS container port. Service selectors and port checks complement the live Calico checks. The positive control requires HTTP 200 from both root mint and gateway, the exact record ID and body hash, an empty notes list, the expected ready containers and image IDs, three distinct WAL nodes, and the audit reader's listing described below. The receipt records the actual read attempt. Any unexpected refusal fails the check. The private working directory and cluster are removed when the runner exits. Only the sanitized JSON receipt is intended for upload. A single kind host supplies all three nodes. The test measures application behavior under the installed CNI. Independent fault domains and NetworkPolicy enforcement require separate evidence.
 
 After the read succeeds, the runner reads the deployed receipt log as an audit reader. A second Pod beside the smoke client, the auditor, exists before identities are issued, so its SVID names its Pod UID. Its identity is `spiffe://drill.example/ns/audit/sa/wal-reader`. The signed WAL access document enrols that identity as a reader and gives it no write grant. The Pod carries its own label, and the chart's `walReader` selectors open TCP 8443 on the three WAL replicas to that label. Until the read is done the Pod waits in an init container. From there the runner checks that each WAL replica accepts a connection and that the gateway, processor, connector, Token Service and revocation authority do not. The smoke client still reaches no WAL replica.
 
@@ -95,7 +122,7 @@ tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s -
   deploy/rehearsal/commission/qualify_claims.py deploy/rehearsal/commission/claim_revocation.py \
   deploy/rehearsal/commission/claim_captures.py deploy/rehearsal/commission/claim_journal.py \
   deploy/rehearsal/commission/claim_collect.py deploy/rehearsal/commission/claim_write.py \
-  deploy/rehearsal/commission/calico.lock.json | gzip -n > engineering-fixture-source.tar.gz
+  deploy/rehearsal/commission/claim_floor.py deploy/rehearsal/commission/calico.lock.json | gzip -n > engineering-fixture-source.tar.gz
 tar -tzf engineering-fixture-source.tar.gz
 ```
 

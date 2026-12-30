@@ -74,6 +74,33 @@ class ClaimClient(unittest.TestCase):
         self.flow[-1] = reply(403, refusal())
         self.invoke(*READ, REPORT, fails=True)
 
+    def test_denial_requires_the_exact_policy_response(self):
+        flags = (REPORT, "--expect-floor-denial")
+        self.invoke(*flags, fails=True)
+        self.flow[-1] = reply(403, refusal("policy_denied", "gate5"))
+        self.assertEqual(self.invoke(*flags), {"txn": TXN, "root_status": 200, "gateway_status": 403,
+                                               "stage": "gate5", "reason": "policy_denied"})
+        for response in (refusal(), refusal("policy_error", "gate5"), refusal("policy_denied", "gate4"),
+                         dict(refusal("policy_denied", "gate5"), id=True)):
+            self.flow[-1] = reply(403, response)
+            self.invoke(*flags, fails=True)
+
+    def test_evaluation_error_must_precede_success_under_the_same_root(self):
+        flags = (*READ, REPORT, "--expect-evaluation-error")
+        error = dict(refusal("policy_error", "gate5"), id=2)
+        self.flow.insert(-1, reply(403, error))
+        result = self.invoke(*flags)
+        self.assertIs(result["evaluation_error_refused"], True)
+        self.assertEqual(self.calls[-2][5]["params"]["arguments"], {"record_id": "policy-error"})
+        self.assertEqual(self.calls[-2][6], self.calls[-1][6])
+        self.assertNotIn("trace_id", json.dumps(result))
+        for status, body in ((200, error), (503, error), (403, dict(error, id=1)),
+                             (403, dict(refusal("policy_denied", "gate5"), id=2)),
+                             (403, dict(refusal("policy_error", "gate4"), id=2))):
+            self.flow[-2] = reply(status, body)
+            self.invoke(*flags, fails=True)
+            self.assertEqual(len(self.calls), 4)
+
     def test_malformed_or_ambiguous_root_transaction_stops_before_gateway(self):
         for txn in [None, 1, TXN.upper(), TXN[:-1], TXN + "\n", TXN.replace("-", ""), TOKEN]:
             with self.subTest(txn=txn):

@@ -67,20 +67,31 @@ def rpc_response(response, request_id, member):
     )
 
 
-def expected_annotation_refusal(status, response):
+def explicit_refusal(status, response, request_id, allowed):
     # tatarus_mcp::refusal_reply uses JSONRPC_REFUSAL and numbered gates.
     # A transport error, expired session or authorization outage is not evidence.
-    if status != 403 or not rpc_response(response, 1, "error"):
+    if status != 403 or not rpc_response(response, request_id, "error"):
         return False
     error = response["error"]
     data = error.get("data")
     return (
         type(error.get("code")) is int and error["code"] == -32080
         and isinstance(error.get("message"), str) and isinstance(data, dict)
-        and (data.get("reason"), data.get("stage")) in (
-            ("tool_unavailable", "gate4"), ("policy_denied", "gate5")
-        )
+        and (data.get("reason"), data.get("stage")) in allowed
     )
+
+
+def expected_annotation_refusal(status, response):
+    return explicit_refusal(status, response, 1, (("tool_unavailable", "gate4"), ("policy_denied", "gate5")))
+
+
+def check_evaluation_error(args, agent, headers):
+    """Share a session and root with the positive control. Only the positive read may add a dispatch."""
+    message = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "get_record", "arguments": {"record_id": "policy-error"}}}
+    status, response = request(args.gateway_host, args.gateway_port, agent, GATEWAY, "/mcp", message, headers)
+    if not explicit_refusal(status, response, 2, (("policy_error", "gate5"),)):
+        raise SystemExit("missing expected policy evaluation error")
 
 
 def open_session(args, agent, headers):
@@ -134,7 +145,16 @@ def main():
                            help="Include the authenticated transaction ID for a successful diagnostic read")
     operation.add_argument("--expect-annotation-refusal", action="store_true",
                            help="Require the read-only fixture to refuse an annotation")
+    probe = parser.add_mutually_exclusive_group()
+    probe.add_argument("--expect-evaluation-error", action="store_true",
+                       help="Require the signed team's error probe before the audited seeded read")
+    probe.add_argument("--expect-floor-denial", action="store_true",
+                       help="Require the classified read to be denied at authorization")
     args = parser.parse_args()
+    if args.expect_evaluation_error and not (args.report_transaction and args.record_body_sha256):
+        parser.error("the evaluation probe requires a transaction and known record digest")
+    if args.expect_floor_denial and (not args.report_transaction or args.record_body_sha256):
+        parser.error("the denial probe requires a transaction without a record digest")
     if args.record_body_sha256 is not None:
         if args.keys or args.health or args.expect_annotation_refusal:
             parser.error("--record-body-sha256 applies only to a record read")
@@ -201,7 +221,15 @@ def main():
         "host": "records.internal",
     }
     headers = open_session(args, agent, headers)
+    if args.expect_evaluation_error:
+        check_evaluation_error(args, agent, headers)
     status, response = request(args.gateway_host, args.gateway_port, agent, GATEWAY, "/mcp", call, headers)
+    if args.expect_floor_denial:
+        if not explicit_refusal(status, response, 1, (("policy_denied", "gate5"),)):
+            raise SystemExit("missing expected policy denial")
+        print(json.dumps({"root_status": 200, "gateway_status": status, "txn": txn,
+                          "reason": "policy_denied", "stage": "gate5"}))
+        return
     if args.expect_annotation_refusal:
         if not expected_annotation_refusal(status, response):
             raise SystemExit("expected an explicit refusal of the annotation")
@@ -222,6 +250,8 @@ def main():
                 or result.get("isError", False) is not False):
             raise SystemExit("transaction read failed")
         report["txn"] = txn
+        if args.expect_evaluation_error:
+            report["evaluation_error_refused"] = True
     print(json.dumps(report))
     if status != 200 or not matched:
         raise SystemExit(1)

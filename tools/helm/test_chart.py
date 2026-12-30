@@ -252,7 +252,7 @@ def read_listing() -> dict:
                 "statement": {
                     **mint,
                     "audience": "https://records.internal/mcp",
-                    "hops_left": 1,
+                    "hops_left": 2,
                     "jti": "5b1d7a20-61e8-4d1f-8c2b-7e3f1a5b0002",
                     "operation_id": operation,
                     "request_digest": request,
@@ -276,6 +276,15 @@ def read_listing() -> dict:
             },
         ],
     }
+
+
+def denial_listing() -> dict:
+    """The same self-entry root, followed by a refusal before dispatch."""
+    listing = read_listing()
+    listing["verified"] = [listing["verified"][-1]]
+    for head in listing["heads"].values():
+        head["last_position"] = 1
+    return listing
 
 
 def canonical(listing: dict) -> bytes:
@@ -965,6 +974,99 @@ class CompositeChartTests(unittest.TestCase):
             record["writer"] = {"workload": kind_read.PROCESSOR_IDENTITY, "pod_uid": "8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c01"}
         self.assertEqual(kind_read.audit_export(canonical(bound), 0, ACCESS_DIGEST, ROOTS_DIGEST, TRANSACTION)["records"]["mint_record"], 2)
 
+    def test_floor_denial_requires_the_commissioned_root_and_no_other_wal_record(self) -> None:
+        def audit(listing, transaction=TRANSACTION, code=0):
+            return kind_read.audit_export(
+                canonical(listing), code, ACCESS_DIGEST, ROOTS_DIGEST, transaction, denial_only=True
+            )
+
+        single = denial_listing()
+        self.assertTrue(audit(single)["root_mint_only"])
+        with self.assertRaises(kind_read.ExportRefused):
+            kind_read.audit_export(canonical(single), 0, ACCESS_DIGEST, ROOTS_DIGEST, TRANSACTION)
+        for transaction in (None, "private", TRANSACTION[:-1] + "2"):
+            with self.subTest(transaction=transaction), self.assertRaises(kind_read.ExportRefused):
+                audit(single, transaction)
+        for code in (False, None, 1):
+            with self.subTest(code=code), self.assertRaises(kind_read.ExportRefused):
+                audit(single, code=code)
+        # Keep the replica positions consistent even when an extra record was
+        # found on just one replica. No dispatch may be overlooked.
+        for record in read_listing()["verified"]:
+            listing = denial_listing()
+            peer = kind_read.WAL_IDENTITIES[0]
+            record.update(replicas=[peer], digest="ab" * 32)
+            listing["verified"].append(record)
+            listing["heads"][peer]["last_position"] += 1
+            with self.subTest(record=record["kind"]), self.assertRaises(kind_read.ExportRefused):
+                audit(listing)
+
+        mint = ("verified", 0)
+        head = ("heads", kind_read.WAL_IDENTITIES[0])
+        for path, value in (
+            (("deployment",), "another-deployment"), (("profile",), "test-environment"),
+            (("trust_roots_sha256",), "ab" * 32), (("custody",), "hardware"),
+            (("verified",), []), (("unverified",), [{"kind": "dispatch_intent"}]),
+            ((*head, "access_digest"), "ab" * 32), ((*head, "conflicts_refused"), 1),
+            ((*head, "last_position"), 2), ((*head, "last_position"), True),
+            ((*mint, "replicas"), sorted(kind_read.WAL_IDENTITIES)[:-1]),
+            ((*mint, "writer", "workload"), kind_read.PROCESSOR_IDENTITY),
+            ((*mint, "writer", "key_id"), ""),
+            ((*mint, "statement", "node"), kind_read.PROCESSOR_IDENTITY),
+            ((*mint, "statement", "actor"), kind_read.PROCESSOR_IDENTITY),
+            ((*mint, "statement", "sub"), kind_read.AGENT_IDENTITY),
+            ((*mint, "statement", "audience"), "https://records.internal/mcp"),
+            ((*mint, "statement", "scope"), ["a2a:invoke", "records:read"]),
+            ((*mint, "statement", "kind"), "renewal"), ((*mint, "statement", "hops_left"), 1),
+            ((*mint, "statement", "jti"), "invalid"), ((*mint, "statement", "time"), True),
+            ((*mint, "statement", "operation_id"), None), ((*mint, "statement", "approval_h"), "ab" * 32),
+            ((*mint, "statement", "request_digest"), "ab" * 32),
+        ):
+            listing = denial_listing()
+            target = listing
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            with self.subTest(path=path, value=value), self.assertRaises(kind_read.ExportRefused):
+                audit(listing)
+
+    def test_floor_denial_receipt_only_confirms_a_verified_root(self) -> None:
+        def observe(listing, code=0):
+            with mock.patch.multiple(
+                kind_read,
+                release_auditor=mock.Mock(),
+                export_exit_code=mock.Mock(return_value=code),
+                read_export=mock.Mock(return_value=canonical(listing)),
+            ):
+                return kind_read.observe_export([], ACCESS_DIGEST, ROOTS_DIGEST, TRANSACTION, denial_only=True)
+
+        single = denial_listing()
+        good = observe(single)
+        self.assertEqual(good, {
+            "refusal": None, "exit_code": 0, "replicas": 3, "unverified": 0,
+            "records": {"mint_record": 1}, "records_sha256": hashlib.sha256(canonical(single)).hexdigest(),
+            "read_operation_found": False, "root_mint_only": True,
+        })
+        self.assertTrue(kind_read.export_confirms_denial(good))
+        self.assertFalse(kind_read.export_confirms_read(good))
+        private = denial_listing()
+        private["verified"][0]["statement"]["sub"] = "private-value"
+        for refused in (observe(read_listing()), observe(private), observe(single, code=1)):
+            self.assertIs(refused["read_operation_found"], False)
+            self.assertIs(refused["root_mint_only"], False)
+            self.assertIsNotNone(refused["refusal"])
+            self.assertFalse(kind_read.export_confirms_denial(refused))
+            self.assertNotIn("private-value", json.dumps(refused))
+            self.assertNotIn(TRANSACTION, json.dumps(refused))
+        for change in (
+            {"refusal": "failed"}, {"records": {"mint_record": True}}, {"records": kind_read.READ_RECORDS},
+            {"exit_code": False}, {"unverified": False}, {"replicas": 3.0}, {"root_mint_only": 1},
+            {"read_operation_found": 0}, {"read_operation_found": True}, {"records_sha256": None},
+            {"extra": "private"},
+        ):
+            with self.subTest(change=change):
+                self.assertFalse(kind_read.export_confirms_denial({**good, **change}))
+
     def test_the_rehearsal_refuses_a_listing_that_one_governed_read_does_not_leave(self) -> None:
         for transaction in (TRANSACTION[:-1] + "2", None, "", "private"):
             with self.subTest(transaction=transaction):
@@ -1087,6 +1189,18 @@ class CompositeChartTests(unittest.TestCase):
                 change((*root_mint, "statement", "txn"), "del-6c3e8b30-72f9-4e20-9d3c-8f4a2b6c0002"),
                 "delegation tree of the read",
             ),
+            "wrong parent audience": (
+                change((*root_mint, "statement", "audience"), "https://other.internal"), "commissioned root"),
+            "additional audience": (
+                change((*call_mint, "statement", "audience"), ["other", "records"]), "commissioned delegation"),
+            "wider scope": (
+                change((*call_mint, "statement", "scope"), ["records:read", "records:write"]), "commissioned delegation"),
+            "wrong acting identity": (
+                change((*call_mint, "statement", "actor"), other), "commissioned delegation"),
+            "changed budget": (
+                change((*call_mint, "statement", "hops_left"), 3), "commissioned delegation"),
+            "late exchange": (
+                change((*call_mint, "statement", "time"), 1798568859114), "commissioned delegation"),
             "a status lookup": (change((*call_mint, "statement", "kind"), "status_lookup"), "not an exchange"),
             "a mint record of another operation": (
                 change((*call_mint, "statement", "operation_id"), "op-3f2a9c10-51d7-4c0e-9b1a-6d2e0f4a0002"),
@@ -1683,9 +1797,32 @@ class CompositeChartTests(unittest.TestCase):
             fixtures=mock.DEFAULT, create_files=mock.DEFAULT,
         ) as patched:
             with self.assertRaisesRegex(RuntimeError, "unexpected containers"):
-                kind_read.commission([], Path(root), images, {})
+                kind_read.commission([], Path(root), images, {}, "a" * 40, ROOTS_DIGEST)
             patched["fixtures"].assert_not_called()
             patched["create_files"].assert_not_called()
+
+    def test_publication_must_match_the_seeded_bundle_and_mounted_floor(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Path(root)
+            source = fixture / "inputs/configs/processor/policy-bundle.json"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"signed bundle")
+            proof = fixture / "publication-checks.json"
+            floor = {"floor_sha256": "9" * 64}
+            checks = {"unchanged": "signed", "weaker_probe": "probe", "weaker_corpus": "recorded_input",
+                      "weaker_structure": "subsumption"}
+            correct = {**floor, "bundle_sha256": kind_read.digest(source), "corpus": "synthetic", "results": checks}
+            proof.write_bytes(canonical(correct))
+            self.assertEqual(kind_read.publication_observation(fixture, floor), correct)
+            for change in ({"floor_sha256": "8" * 64}, {"corpus": "measured"}, {"unexpected": True},
+                           {"results": {}}, *({"results": {**checks, k: "error"}} for k in checks)):
+                proof.write_bytes(canonical({**correct, **change}))
+                with self.subTest(change=change), self.assertRaises(RuntimeError):
+                    kind_read.publication_observation(fixture, floor)
+            proof.write_bytes(canonical(correct))
+            source.write_bytes(b"different signed bundle")
+            with self.assertRaises(RuntimeError):
+                kind_read.publication_observation(fixture, floor)
 
     def test_the_rehearsal_exports_only_after_a_read_that_succeeded(self) -> None:
         images = {
@@ -1702,9 +1839,9 @@ class CompositeChartTests(unittest.TestCase):
             "unverified": 1, "read_operation_found": False,
         }
         read = {"root_status": 200, "gateway_status": 200, "record_id_matched": True, "record_content_matched": True,
-                "txn": TRANSACTION}
+                "txn": TRANSACTION, "evaluation_error_refused": True}
 
-        def commission(read_code: int, read_reply: dict, observation: dict | None):
+        def commission(read_code: int, read_reply: dict, observation: dict | None, *, denial=False):
             events, stages = [], []
 
             def run(command, **_kwargs):
@@ -1717,9 +1854,11 @@ class CompositeChartTests(unittest.TestCase):
                     return mock.Mock(returncode=0, stdout=json.dumps(reply).encode())
                 events.append("read")
                 self.assertIn("--report-transaction", command)
+                self.assertIn("--expect-floor-denial" if denial else "--expect-evaluation-error", command)
                 return mock.Mock(returncode=read_code, stdout=json.dumps(read_reply).encode())
 
-            def observe(_kube, access, roots, transaction):
+            def observe(_kube, access, roots, transaction, *, denial_only):
+                self.assertIs(denial_only, denial)
                 self.assertEqual(transaction, TRANSACTION)
                 events.append(f"export {access} {roots}")
                 return observation
@@ -1759,11 +1898,15 @@ class CompositeChartTests(unittest.TestCase):
                         verify_network_isolation=isolation,
                         service_ports=mock.DEFAULT,
                         observe_export=observe,
+                        publication_observation=lambda *_args: {"corpus": "synthetic"},
                     ) as patched,
                     mock.patch.object(kind_read.subprocess, "run", run),
                     mock.patch("sys.stderr", new_callable=io.StringIO) as shown,
                 ):
-                    report = kind_read.commission(["kubectl"], fixture, images, {})
+                    with mock.patch("claim_floor.verify_installed_floor", return_value={"floor_sha256": "9" * 64}) as floor:
+                        report = kind_read.commission(["kubectl"], fixture, images, {}, "a" * 40, ROOTS_DIGEST,
+                                                      denial_only=denial)
+                        self.assertEqual(floor.call_count, 2)
                 created = [call.args[1:3] for call in patched["create_files"].call_args_list]
                 for call in patched["create_files"].call_args_list:
                     if call.args[2] == "auditor-identity":
@@ -1788,8 +1931,22 @@ class CompositeChartTests(unittest.TestCase):
         self.assertIn(("secret", "auditor-identity"), created)
         self.assertIn(("configmap", "auditor-config"), created)
 
+        denied = {"root_status": 200, "gateway_status": 403, "txn": TRANSACTION,
+                  "reason": "policy_denied", "stage": "gate5"}
+        root_only = {**good, "records": {"mint_record": 1}, "read_operation_found": False, "root_mint_only": True}
+        result, calls, _, _, _ = commission(0, denied, root_only, denial=True)
+        self.assertIs(result["success"], True)
+        self.assertEqual(calls[-1], export)
+        self.assertNotIn(TRANSACTION, json.dumps(result))
+        for reply in (read, {**denied, "stage": "gate4"}, {**denied, "reason": "policy_error"}):
+            bad, calls, _, _, _ = commission(0, reply, root_only, denial=True)
+            self.assertFalse(bad["success"])
+            self.assertNotIn(export, calls)
+        self.assertFalse(commission(0, denied, good, denial=True)[0]["success"])
+        self.assertFalse(commission(0, read, root_only)[0]["success"])
+
         # A read that failed leaves the auditor waiting: no export runs, and nothing reports success.
-        for code, reply in ((1, read), (0, {**read, "gateway_status": 403}), (0, {**read, "txn": "other"}),
+        for code, reply in ((1, read), (0, {**read, "evaluation_error_refused": 1}), (0, {**read, "gateway_status": 403}), (0, {**read, "txn": "other"}),
                             (0, {**read, "txn": None}), (0, {**read, "record_content_matched": False})):
             with self.subTest(code=code, reply=reply):
                 report, events, stages, _, shown = commission(code, reply, good)

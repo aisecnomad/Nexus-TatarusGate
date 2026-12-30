@@ -128,16 +128,30 @@ impl FloorPublisher<'_> {
     /// Tries to sign the case as version 2. Gives the counterexample if it was refused as
     /// weaker. Any other refusal shows nothing about the floor and ends the exercise.
     pub fn publish(&self, case: &FloorCase) -> Option<FloorCounterexample> {
+        self.publish_over(
+            case,
+            FLOOR_POLICY,
+            vec![TeamBundleEntry {
+                namespace: Namespace::parse("finance").unwrap(),
+                cedar: TEAM_POLICY.to_owned(),
+            }],
+        )
+    }
+
+    /// Keep the predecessor's teams and schema fixed across all four attempts.
+    pub fn publish_over(
+        &self,
+        case: &FloorCase,
+        previous: &str,
+        teams: Vec<TeamBundleEntry>,
+    ) -> Option<FloorCounterexample> {
         let signed = sign_platform_bundle(SignPlatformRequest {
             trust_domain: self.trust_domain.clone(),
             version: BundleVersion(2),
             schema: self.schema,
             floor_cedar: case.floor.clone(),
-            teams: vec![TeamBundleEntry {
-                namespace: Namespace::parse("finance").unwrap(),
-                cedar: TEAM_POLICY.to_owned(),
-            }],
-            previous_floor: Some((FLOOR_POLICY, self.schema)),
+            teams,
+            previous_floor: Some((previous, self.schema)),
             floor_exceptions: Vec::new(),
             inventory: &TeamInventory::default(),
             recorded_corpus: self.corpus,

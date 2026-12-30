@@ -141,7 +141,7 @@ def delegation(data):
     require(isinstance(hops, list) and 1 <= len(hops) <= MAX_ACTOR_DEPTH, "invalid exchange depth")
     hop_fields = {"id", "parent_scopes", "parent_audience", "audiences", "expected_audience",
                   "caller_key_sha256", "bound_key_sha256", "issued_ms", "expires_ms",
-                  "parent_expires_ms", "granted_scopes", "permitted_scopes"}
+                  "parent_issued_ms", "parent_expires_ms", "granted_scopes", "permitted_scopes"}
     spent = 0
     lineage = {}
     for index, hop in enumerate(hops):
@@ -162,16 +162,18 @@ def delegation(data):
                 and hop["caller_key_sha256"] == hop["bound_key_sha256"],
                 "unmatched exchange binding")
         issued, end, parent = hop["issued_ms"], hop["expires_ms"], hop["parent_expires_ms"]
-        # The parent was already issued, so its remaining lifetime is at most 60 s.
-        require(all(count(v) for v in (issued, end, parent))
-                and issued < end <= parent <= issued + 60_000, "invalid exchange lifetime")
+        # A long-lived parent can have less than a minute left. Check its
+        # original lifetime, then require the child interval to fit inside it.
+        start = hop["parent_issued_ms"]
+        require(all(count(v) for v in (start, issued, end, parent))
+                and start <= issued < end <= parent <= start + 60_000, "invalid exchange lifetime")
         parent_audience = hop["parent_audience"]
         parent_scopes = scopes(hop["parent_scopes"])
         require(parent_scopes and identifier(parent_audience) and parent_audience in grants
                 and parent_scopes <= grants[parent_audience], "parent exceeds root grant")
         if index:
             previous = hops[index - 1]
-            require(previous["expires_ms"] == parent and previous["issued_ms"] <= issued
+            require(previous["expires_ms"] == parent and previous["issued_ms"] == start
                     and previous["expected_audience"] == parent_audience
                     and set(previous["granted_scopes"]) == parent_scopes,
                     "disconnected exchange chain")

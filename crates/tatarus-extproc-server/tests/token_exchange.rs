@@ -630,10 +630,73 @@ async fn the_gateway_exchanges_the_agents_credential_for_one_the_backend_takes_o
             NOW,
         )
         .expect("the backend takes the token from the gateway");
+    // RC-3. Compare both ends of the actual exchange to the commissioned
+    // audience mapping and to the certificate observed at the backend.
+    let parent = &minted.claims;
     let claims = verified.claims();
+    assert_eq!(parent.aud.as_str(), common::deployment::AGENT_RESOURCE);
+    assert_eq!(parent.scope.to_claim(), common::deployment::SELF_SCOPE);
+    assert_eq!(
+        parent.cnf,
+        Confirmation::SvidThumbprint(world.agent_thumbprint)
+    );
+    assert_eq!(claims.aud.as_str(), CONNECTOR_RESOURCE);
+    assert_eq!(claims.scope.to_claim(), "records:read");
+    assert_eq!(
+        claims.cnf,
+        Confirmation::SvidThumbprint(*peer.certificate_thumbprint())
+    );
+    assert_ne!(parent.cnf, claims.cnf);
+    assert_ne!(parent.jti, claims.jti);
+    assert_eq!(parent.sub, claims.sub);
+    assert!(parent.iat <= claims.iat && claims.iat < claims.exp);
+    assert!(claims.exp <= parent.exp);
+    assert!(
+        parent
+            .exp
+            .checked_sub(parent.iat)
+            .is_some_and(|ttl| (1..=60).contains(&ttl))
+    );
     assert_eq!(claims.txn, minted.claims.txn);
     assert_eq!(claims.act.as_ref().map(ActorChain::current), Some(&agent()));
     assert!(!claims.scope.contains(&scope("records:write")));
+
+    let destination = OAuthResourceServer::new(parent.aud.clone(), issuer(), token_service_id());
+    let gateway = engine();
+    let presented = connection(&gateway, &gateway_pod, *peer.certificate_thumbprint());
+    assert!(matches!(
+        destination.verify_access_token(
+            Some(&token),
+            &working,
+            &world.roots,
+            &presented,
+            None,
+            NOW
+        ),
+        Err(ResourceVerifyError::AudienceMismatch { .. })
+    ));
+    assert!(matches!(
+        backend().verify_access_token(
+            Some(&token),
+            &working,
+            &world.roots,
+            &presented,
+            Some(&scope("records:write")),
+            NOW
+        ),
+        Err(ResourceVerifyError::InsufficientScope(_))
+    ));
+    assert!(matches!(
+        backend().verify_access_token(
+            Some(&token),
+            &working,
+            &world.roots,
+            &presented,
+            None,
+            NOW.plus(Duration::from_secs(61))
+        ),
+        Err(ResourceVerifyError::ExpiredOrInvalidWindow)
+    ));
 
     // The agent itself cannot use it: the token is bound to the gateway's
     // certificate, not to the one the agent holds.
@@ -1004,6 +1067,8 @@ fn all_first_party_connector_definitions_compile_without_regex_support() {
     }
 }
 
+#[path = "token_exchange/floor_controls.rs"]
+mod floor_controls;
 #[path = "token_exchange/live.rs"]
 mod live;
 #[path = "token_exchange/store.rs"]
