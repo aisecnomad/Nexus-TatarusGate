@@ -815,6 +815,10 @@ WORKFLOWS = (
             "      - name: The checker's own tests",
             "        run: python3 -m unittest discover -s tools/ci/tests",
         ],
+        [
+            "      - name: Report dated security and release inputs ahead of expiry",
+            "        run: python3 -I tools/ci/check_dated_inputs.py --warn-days 30 --fail-days 0",
+        ],
         SETUP_PYTHON,
         [
             "      - name: Install audit tools from hash-locked requirements",

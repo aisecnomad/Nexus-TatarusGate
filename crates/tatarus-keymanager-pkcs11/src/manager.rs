@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
 use cryptoki::mechanism::{Mechanism, MechanismType};
@@ -358,13 +358,13 @@ pub(crate) fn open_session(
         SessionMode::WalSigner => Some(MechanismType::EDDSA),
         SessionMode::Checkpoint => Some(MechanismType::ECDSA),
     };
+    // cryptoki decodes CK_TOKEN_INFO's label with from_utf8_lossy.
+    // Never select a token through a replacement for invalid bytes or empty labels.
+    if token_label.is_empty() || token_label.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(Pkcs11Error::InvalidLabel);
+    }
     if required_mechanism.is_some() {
         validate_label(token_label, 32)?;
-        // cryptoki decodes CK_TOKEN_INFO's label with from_utf8_lossy.
-        // Never select a token through a replacement for invalid bytes.
-        if token_label.contains(char::REPLACEMENT_CHARACTER) {
-            return Err(Pkcs11Error::InvalidLabel);
-        }
     }
     let pin = read_pin_file(pin_file)?;
     let module = check_module(module)?;
@@ -405,14 +405,9 @@ pub(crate) fn open_session(
         .get_slot_info(slot)
         .map_err(|_| Pkcs11Error::Token)?
         .hardware_slot();
-    let custody = if hardware {
-        KeyCustody::Hardware
-    } else {
-        KeyCustody::Evaluation
-    };
     // Check both the selected slot and the operation before sending a
     // PIN. A hardware slot can advertise a software mechanism.
-    if let Some(mechanism) = required_mechanism {
+    let custody = if let Some(mechanism) = required_mechanism {
         if !hardware {
             return Err(Pkcs11Error::HardwareRequired);
         }
@@ -422,7 +417,23 @@ pub(crate) fn open_session(
         if !info.hardware() || !info.sign() {
             return Err(Pkcs11Error::HardwareRequired);
         }
-    }
+        KeyCustody::Hardware
+    } else if hardware {
+        let mechanisms_hw = [MechanismType::ECDSA, MechanismType::SHA256_HMAC]
+            .into_iter()
+            .all(|mechanism| {
+                pkcs11
+                    .get_mechanism_info(slot, mechanism)
+                    .is_ok_and(|info| info.hardware() && info.sign())
+            });
+        if mechanisms_hw {
+            KeyCustody::Hardware
+        } else {
+            KeyCustody::Evaluation
+        }
+    } else {
+        KeyCustody::Evaluation
+    };
     let read_write = mode == SessionMode::Provision;
     let session = if read_write {
         pkcs11.open_rw_session(slot)
@@ -431,26 +442,22 @@ pub(crate) fn open_session(
     }
     .map_err(|_| Pkcs11Error::Token)?;
     let pin_text = std::str::from_utf8(&pin).map_err(|_| Pkcs11Error::Token)?;
-    {
-        // Serialize token login with PIN-ledger registration so concurrent
-        // managers opening the same initially logged-out slot cannot observe
-        // `UserAlreadyLoggedIn` before the winning thread records its PIN MAC.
-        let mut ledger = pin_ledger()?.lock().map_err(|_| Pkcs11Error::Token)?;
+    login_with_ledger(&module, slot.id(), &serial, pin.as_slice(), || {
         match session.login(
             UserType::User,
             Some(&AuthPin::new(pin_text.to_owned().into_boxed_str())),
         ) {
-            Ok(()) => record_session_pin(&mut ledger, &module, slot, &serial, pin.as_slice()),
+            Ok(()) => Ok(LoginAttempt::Authenticated),
             // Login state is per application. A second manager in this process may
             // reuse the logged-in token only when its configured PIN matches the
             // one that authenticated this token slot.
             Err(cryptoki::error::Error::Pkcs11(
                 cryptoki::error::RvError::UserAlreadyLoggedIn,
                 _,
-            )) => verify_session_pin(&ledger, &module, slot, &serial, pin.as_slice())?,
-            Err(_) => return Err(Pkcs11Error::Token),
+            )) => Ok(LoginAttempt::AlreadyLoggedIn),
+            Err(_) => Err(Pkcs11Error::Token),
         }
-    }
+    })?;
     let logged_in = session.get_session_info().map_err(|_| Pkcs11Error::Token)?;
     let required = if read_write {
         SessionState::RwUser
@@ -461,6 +468,41 @@ pub(crate) fn open_session(
         return Err(Pkcs11Error::Token);
     }
     Ok((pkcs11, session, custody))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginAttempt {
+    Authenticated,
+    AlreadyLoggedIn,
+}
+
+fn slot_login_mutex(module: &Path, slot_id: u64) -> Result<Arc<Mutex<()>>, Pkcs11Error> {
+    type SlotLockMap = BTreeMap<(PathBuf, u64), Arc<Mutex<()>>>;
+    static SLOT_LOCKS: OnceLock<Mutex<SlotLockMap>> = OnceLock::new();
+    let locks = SLOT_LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = locks.lock().map_err(|_| Pkcs11Error::Token)?;
+    Ok(guard
+        .entry((module.to_path_buf(), slot_id))
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone())
+}
+
+fn login_with_ledger<F>(
+    module: &Path,
+    slot_id: u64,
+    serial: &str,
+    pin: &[u8],
+    login_fn: F,
+) -> Result<(), Pkcs11Error>
+where
+    F: FnOnce() -> Result<LoginAttempt, Pkcs11Error>,
+{
+    let slot_lock = slot_login_mutex(module, slot_id)?;
+    let _slot_guard = slot_lock.lock().map_err(|_| Pkcs11Error::Token)?;
+    match login_fn()? {
+        LoginAttempt::Authenticated => record_session_pin(module, slot_id, serial, pin),
+        LoginAttempt::AlreadyLoggedIn => verify_session_pin(module, slot_id, serial, pin),
+    }
 }
 
 struct PinLedger {
@@ -482,36 +524,37 @@ fn pin_ledger() -> Result<&'static Mutex<PinLedger>, Pkcs11Error> {
     }))
 }
 
-fn slot_pin_mac(key: &[u8; 32], slot: cryptoki::slot::Slot, serial: &str, pin: &[u8]) -> [u8; 32] {
-    let slot_bytes = slot.id().to_le_bytes();
+fn slot_pin_mac(key: &[u8; 32], slot_id: u64, serial: &str, pin: &[u8]) -> [u8; 32] {
+    let slot_bytes = slot_id.to_le_bytes();
     let framed = Zeroizing::new(frame_fields(&[key, &slot_bytes, serial.as_bytes(), pin]));
     *sha256(&framed).as_bytes()
 }
 
 fn record_session_pin(
-    ledger: &mut PinLedger,
     module: &Path,
-    slot: cryptoki::slot::Slot,
-    serial: &str,
-    pin: &[u8],
-) {
-    let mac = slot_pin_mac(&ledger.key, slot, serial, pin);
-    ledger
-        .pins
-        .insert((module.to_path_buf(), slot.id(), serial.to_owned()), mac);
-}
-
-fn verify_session_pin(
-    ledger: &PinLedger,
-    module: &Path,
-    slot: cryptoki::slot::Slot,
+    slot_id: u64,
     serial: &str,
     pin: &[u8],
 ) -> Result<(), Pkcs11Error> {
-    let mac = slot_pin_mac(&ledger.key, slot, serial, pin);
+    let mut ledger = pin_ledger()?.lock().map_err(|_| Pkcs11Error::Token)?;
+    let mac = slot_pin_mac(&ledger.key, slot_id, serial, pin);
+    ledger
+        .pins
+        .insert((module.to_path_buf(), slot_id, serial.to_owned()), mac);
+    Ok(())
+}
+
+fn verify_session_pin(
+    module: &Path,
+    slot_id: u64,
+    serial: &str,
+    pin: &[u8],
+) -> Result<(), Pkcs11Error> {
+    let ledger = pin_ledger()?.lock().map_err(|_| Pkcs11Error::Token)?;
+    let mac = slot_pin_mac(&ledger.key, slot_id, serial, pin);
     let expected = ledger
         .pins
-        .get(&(module.to_path_buf(), slot.id(), serial.to_owned()))
+        .get(&(module.to_path_buf(), slot_id, serial.to_owned()))
         .ok_or(Pkcs11Error::Token)?;
     if !constant_time_eq(expected, &mac) {
         return Err(Pkcs11Error::Token);
@@ -961,5 +1004,60 @@ mod tests {
             std::os::unix::fs::chown(dir.path(), Some(61_234), None).unwrap();
             assert!(matches!(check_module(&module), Err(Pkcs11Error::Module)));
         }
+    }
+
+    #[test]
+    fn slot_login_serialization_prevents_concurrent_already_logged_in_race() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let (_dir, module) = good();
+        let slot_id = 918_273_u64;
+        let serial = "unit-race-serial-01";
+        let right_pin = b"correct-pin-1234";
+        let wrong_pin = b"wrong-pin-9999";
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mod_t1 = module.clone();
+        let t1 = std::thread::spawn(move || {
+            super::login_with_ledger(&mod_t1, slot_id, serial, right_pin, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(super::LoginAttempt::Authenticated)
+            })
+        });
+
+        entered_rx.recv().unwrap();
+
+        let t2_entered = Arc::new(AtomicBool::new(false));
+        let t2_entered_flag = Arc::clone(&t2_entered);
+        let mod_t2 = module.clone();
+        let t2 = std::thread::spawn(move || {
+            super::login_with_ledger(&mod_t2, slot_id, serial, wrong_pin, || {
+                t2_entered_flag.store(true, Ordering::SeqCst);
+                Ok(super::LoginAttempt::AlreadyLoggedIn)
+            })
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !t2_entered.load(Ordering::SeqCst),
+            "second login entered closure before first login finished registering the PIN"
+        );
+
+        release_tx.send(()).unwrap();
+        assert!(t1.join().unwrap().is_ok());
+        assert!(t2.join().unwrap().is_err());
+        assert!(t2_entered.load(Ordering::SeqCst));
+
+        let mod_t3 = module.clone();
+        let t3 = std::thread::spawn(move || {
+            super::login_with_ledger(&mod_t3, slot_id, serial, right_pin, || {
+                Ok(super::LoginAttempt::AlreadyLoggedIn)
+            })
+        });
+        assert!(t3.join().unwrap().is_ok());
     }
 }

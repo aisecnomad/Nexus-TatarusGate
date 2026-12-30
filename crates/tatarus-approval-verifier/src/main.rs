@@ -199,7 +199,7 @@ struct Enrolment {
 /// Reads the IdP-bridge public key: PEM `PUBLIC KEY` (SubjectPublicKeyInfo)
 /// or a JWK document.
 fn read_public_key(path: &Path) -> Result<PublicKey> {
-    let bytes = read_bounded(path)?;
+    let bytes = read_trusted_public(path)?;
     if bytes.starts_with(b"-----BEGIN") {
         let spki = SubjectPublicKeyInfoDer::from_pem_slice(&bytes).map_err(|error| {
             anyhow::anyhow!("{}: not a PEM PUBLIC KEY: {error}", path.display())
@@ -311,17 +311,16 @@ fn identity_for(args: &IdentityArgs, clock: &Arc<dyn Clock>) -> Result<Arc<Ident
         private_key: args.private_key.clone(),
         trust_bundle: args.trust_bundle.clone(),
     };
+    let source = IdentitySource::from_files_pinned(paths, clock.clone())
+        .context("pinned workload identity")?;
     if let Some(id) = &args.expected_identity {
         let expected = SpiffeId::parse(id).context("--expected-identity")?;
-        let source = IdentitySource::from_files_pinned(paths, clock.clone())
-            .context("pinned workload identity")?;
         ensure!(
             source.current().spiffe_id() == &expected,
             "workload identity does not match --expected-identity"
         );
-        return Ok(source);
     }
-    IdentitySource::from_files(paths, clock.clone()).context("workload identity")
+    Ok(source)
 }
 
 fn spiffe_set(ids: &[String], flag: &str) -> Result<BTreeSet<SpiffeId>> {
@@ -597,20 +596,42 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         clock.clone(),
     );
     let mut stop = stop_rx.clone();
-    let report = tokio::select! {
+    let mut desk_api = desk_api;
+    let outcome = tokio::select! {
         report = serve_origin(listener, origin_tls, limits, app, async move {
             tokio::select! {
                 () = terminate() => {}
                 _ = stop.wait_for(|stopped| *stopped) => {}
             }
-        }) => report,
-        () = reloads => bail!("the reload task ended"),
+        }) => Ok(report),
+        () = reloads => Err(anyhow::anyhow!("the reload task ended")),
+        result = async {
+            match desk_api.as_mut() {
+                Some(handle) => handle.await,
+                None => std::future::pending().await,
+            }
+        } => {
+            desk_api = None;
+            match result {
+                Ok(Ok(())) => Err(anyhow::anyhow!("the desk API task ended unexpectedly")),
+                Ok(Err(error)) => Err(error).context("desk API failed"),
+                Err(join_error) => Err(join_error).context("desk API task panicked"),
+            }
+        }
     };
     stop_tx.send(true).ok();
-    if let Some(desk_api) = desk_api {
-        drop(desk_api.await);
-    }
+    let desk_result = if let Some(desk_api) = desk_api {
+        match desk_api.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error).context("desk API failed"),
+            Err(join_error) => Err(join_error).context("desk API task panicked"),
+        }
+    } else {
+        Ok(())
+    };
     identity_reloader.abort();
+    let report = outcome?;
+    desk_result?;
     eprintln!(
         "tatarus-approval-verifier: stopped; {} accepted, {} refused, {} cut off",
         report.connections_accepted, report.connections_refused, report.connections_cut_off
@@ -842,6 +863,18 @@ fn current_euid() -> Result<u32> {
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>> {
+    read_regular_bounded(path, false)
+}
+
+/// Reads a trusted public verification artifact (e.g. `--idp-bridge-key`):
+/// opened via `O_NOFOLLOW | O_NONBLOCK` with `fstat` checks requiring a
+/// regular file owned by the current euid or root and non-writable by group or
+/// others (`mode & 0o022 == 0`).
+fn read_trusted_public(path: &Path) -> Result<Vec<u8>> {
+    read_regular_bounded(path, true)
+}
+
+fn read_regular_bounded(path: &Path, require_trusted: bool) -> Result<Vec<u8>> {
     use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
 
     ensure!(
@@ -862,6 +895,20 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>> {
         "{} is not a regular file",
         path.display()
     );
+    if require_trusted {
+        ensure!(
+            metadata.mode() & 0o022 == 0,
+            "{} is writable by group or others; make it non-writable (mode 0644 or stricter)",
+            path.display()
+        );
+        let euid = current_euid()?;
+        ensure!(
+            metadata.uid() == euid || metadata.uid() == 0,
+            "{} is owned by uid {}, expected uid {euid} or root",
+            path.display(),
+            metadata.uid()
+        );
+    }
     let size = metadata.len();
     ensure!(
         size <= MAX_FILE_BYTES,
@@ -1109,5 +1156,42 @@ mod tests {
 
         let with_slash = PathBuf::from(format!("{}/", doc_path.display()));
         assert!(read_bounded(&with_slash).is_err());
+    }
+
+    #[test]
+    fn read_trusted_public_accepts_non_writable_file_and_rejects_writable_or_symlink_inputs() {
+        let dir = TempDir::new().unwrap();
+        let key_path = dir.path().join("idp-bridge.pub");
+        fs::write(&key_path, b"-----BEGIN PUBLIC KEY-----\ntest\n").unwrap();
+
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            read_trusted_public(&key_path).unwrap(),
+            b"-----BEGIN PUBLIC KEY-----\ntest\n"
+        );
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_trusted_public(&key_path).is_ok());
+
+        let link_path = dir.path().join("idp-bridge-link.pub");
+        symlink(&key_path, &link_path).unwrap();
+        assert!(read_trusted_public(&link_path).is_err());
+
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(read_trusted_public(&key_path).is_err());
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o646)).unwrap();
+        assert!(read_trusted_public(&key_path).is_err());
+
+        let sub_dir = dir.path().join("subdir");
+        fs::create_dir(&sub_dir).unwrap();
+        fs::set_permissions(&sub_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(read_trusted_public(&sub_dir).is_err());
+
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let with_slash = PathBuf::from(format!("{}/", key_path.display()));
+        assert!(read_trusted_public(&with_slash).is_err());
+
+        if std::os::unix::fs::chown(&key_path, Some(61_234), None).is_ok() {
+            assert!(read_trusted_public(&key_path).is_err());
+        }
     }
 }

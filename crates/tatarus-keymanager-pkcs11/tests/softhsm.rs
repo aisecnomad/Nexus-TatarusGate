@@ -437,3 +437,45 @@ fn a_second_open_with_wrong_pin_is_refused_on_logged_in_token() {
         drop(manager);
     });
 }
+
+#[test]
+fn concurrent_opens_with_same_pin_succeed_and_wrong_pin_fails() {
+    with_token(|token| {
+        Pkcs11KeyManager::provision(&token.config).unwrap();
+        let dir = token.config.pin_file.parent().unwrap();
+        let bad_pin = dir.join("wrong-pin-concurrent");
+        fs::write(&bad_pin, "999999\n").unwrap();
+        fs::set_permissions(&bad_pin, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let good_cfg = token.config.clone();
+        let mut wrong_cfg = token.config.clone();
+        wrong_cfg.pin_file = bad_pin;
+
+        std::thread::scope(|scope| {
+            let mut good_handles = Vec::new();
+            for _ in 0..3 {
+                let b = std::sync::Arc::clone(&barrier);
+                let cfg = good_cfg.clone();
+                good_handles.push(scope.spawn(move || {
+                    b.wait();
+                    Pkcs11KeyManager::open(&cfg)
+                }));
+            }
+            let b_bad = std::sync::Arc::clone(&barrier);
+            let bad_handle = scope.spawn(move || {
+                b_bad.wait();
+                Pkcs11KeyManager::open(&wrong_cfg)
+            });
+            for h in good_handles {
+                let mgr = h.join().unwrap().unwrap();
+                drop(mgr);
+            }
+            let bad_res = bad_handle.join().unwrap();
+            assert!(
+                matches!(bad_res, Err(Pkcs11Error::Token)),
+                "concurrent wrong PIN must fail: {bad_res:?}"
+            );
+        });
+    });
+}

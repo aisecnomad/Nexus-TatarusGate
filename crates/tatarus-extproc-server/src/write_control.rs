@@ -45,10 +45,12 @@ use tatarus_approval_verifier::wire::{
     PreviewBindingWire, StateWire, SubjectWire, TicketIntake, TicketStatus,
 };
 use tatarus_canon::to_serde_json;
-use tatarus_core::limits::{delegation::TOKEN_MAX_TTL, freshness::MAX_CLOCK_SKEW};
+use tatarus_core::limits::{
+    approval::PENDING_PER_TREE, delegation::TOKEN_MAX_TTL, freshness::MAX_CLOCK_SKEW,
+};
 use tatarus_core::{
     BackendName, Jti, Namespace, PodUid, ResourceUri, RouteId, RuleId, Sha256Digest,
-    SignedTaskGrant, SpiffeId, TicketId, UnixMillis,
+    SignedTaskGrant, SpiffeId, TicketId, Txn, UnixMillis,
 };
 use tatarus_crypto::jws::{b64url_encode, split_compact, verify_compact_pinned};
 use tatarus_crypto::random::random_array;
@@ -81,6 +83,8 @@ const MAX_COMMIT_BODY_BYTES: usize = MAX_PROOF_BYTES + 1024;
 const MAX_DESK_RESPONSE_BYTES: usize = 256 * 1024;
 /// Maximum concurrent pending ceremonies held in memory per processor pod.
 const MAX_PENDING_CEREMONIES: usize = 256;
+/// Maximum concurrent pending ceremonies held for a single calling SPIFFE identity.
+const MAX_PENDING_PER_CALLER: usize = 32;
 /// Maximum concurrent synchronous ceremony assessments (OpenFGA / OPA / Cedar)
 /// running on dedicated blocking worker threads.
 const MAX_CONCURRENT_ASSESSMENTS: usize = 16;
@@ -251,6 +255,8 @@ enum CeremonySlot {
     /// Invisible to `/commit` (`unknown_ticket`) and automatically removed by
     /// [`PendingReservation`] on error, cancellation, or Registry reload.
     Reserving {
+        caller: SpiffeId,
+        txn: Txn,
         registry_digest: Sha256Digest,
         expires_at: UnixMillis,
     },
@@ -259,6 +265,8 @@ enum CeremonySlot {
     /// Currently staging onto `Authority`. Prevents concurrent double-staging
     /// while preserving [`CeremonySlot::Pending`] if staging refuses transiently.
     Committing {
+        caller: SpiffeId,
+        txn: Txn,
         registry_digest: Sha256Digest,
         expires_at: UnixMillis,
     },
@@ -270,16 +278,57 @@ impl CeremonySlot {
             Self::Reserving {
                 registry_digest,
                 expires_at,
+                ..
             }
             | Self::Committing {
                 registry_digest,
                 expires_at,
+                ..
             } => *expires_at > now && registry_digest == live_registry,
             Self::Pending(entry) => {
                 entry.subject.expires_at > now && entry.registry_digest == *live_registry
             }
         }
     }
+
+    fn caller(&self) -> &SpiffeId {
+        match self {
+            Self::Reserving { caller, .. } | Self::Committing { caller, .. } => caller,
+            Self::Pending(entry) => &entry.caller,
+        }
+    }
+
+    fn txn(&self) -> &Txn {
+        match self {
+            Self::Reserving { txn, .. } | Self::Committing { txn, .. } => txn,
+            Self::Pending(entry) => &entry.subject.txn,
+        }
+    }
+}
+
+fn check_pending_capacity(
+    pending: &BTreeMap<TicketId, CeremonySlot>,
+    ticket_id: &TicketId,
+    caller: &SpiffeId,
+    txn: &Txn,
+) -> Result<(), (StatusCode, &'static str)> {
+    if pending.len() >= MAX_PENDING_CEREMONIES || pending.contains_key(ticket_id) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ceremony_capacity_exhausted",
+        ));
+    }
+    let caller_pending = pending
+        .values()
+        .filter(|slot| slot.caller() == caller)
+        .count();
+    let tree_pending = pending.values().filter(|slot| slot.txn() == txn).count();
+    if caller_pending >= MAX_PENDING_PER_CALLER
+        || u32::try_from(tree_pending).unwrap_or(u32::MAX) >= PENDING_PER_TREE
+    {
+        return Err((StatusCode::TOO_MANY_REQUESTS, "ceremony_capacity_exhausted"));
+    }
+    Ok(())
 }
 
 /// RAII capacity guard for an in-flight `desk_register_ticket` call.
@@ -691,15 +740,16 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.retain(|_, slot| slot.is_live(now, live_registry));
-            if guard.len() >= MAX_PENDING_CEREMONIES || guard.contains_key(&ticket_id) {
-                return Err(error_reply(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "ceremony_capacity_exhausted",
-                ));
+            if let Err((status, code)) =
+                check_pending_capacity(&guard, &ticket_id, &assessed.actor, &subject.txn)
+            {
+                return Err(error_reply(status, code));
             }
             guard.insert(
                 ticket_id.clone(),
                 CeremonySlot::Reserving {
+                    caller: assessed.actor.clone(),
+                    txn: subject.txn.clone(),
                     registry_digest: *live_registry,
                     expires_at,
                 },
@@ -912,6 +962,19 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             }
         }
 
+        // Re-check policy version after the async Approval Desk roundtrip so
+        // policy updates landing while waiting on `tokend:8444` fail closed.
+        let Some(live_policy_after) = self
+            .deployment
+            .policy_version_for(&snapshot.actor_namespace, &snapshot.backend_namespace)
+        else {
+            return error_reply(StatusCode::SERVICE_UNAVAILABLE, "dependency_unavailable");
+        };
+        if live_policy_after.to_prefixed() != snapshot.subject.policy_version {
+            self.drop_pending(&ticket_id);
+            return error_reply(StatusCode::CONFLICT, "stale_policy");
+        }
+
         // Select the commit-time proof if provided, otherwise fall back to the
         // proof supplied at ceremony open. Validate cryptographic signature,
         // leaf-certificate thumbprint, target, canonical body hash, and
@@ -942,6 +1005,8 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
                     guard.insert(
                         ticket_id.clone(),
                         CeremonySlot::Committing {
+                            caller: entry.caller.clone(),
+                            txn: entry.subject.txn.clone(),
                             registry_digest: entry.registry_digest,
                             expires_at: entry.subject.expires_at,
                         },
@@ -1501,5 +1566,74 @@ mod tests {
             .is_err()
         );
         assert!(parse_prefixed_sha256("sha256:abcd").is_err());
+    }
+
+    #[test]
+    fn pending_capacity_limits_count_reserving_pending_and_committing_slots() {
+        let registry_digest = sha256(b"registry");
+        let expires_at = UnixMillis(10_000);
+        let caller_a = SpiffeId::parse("spiffe://test.local/ns/a/sa/agent").unwrap();
+        let caller_b = SpiffeId::parse("spiffe://test.local/ns/b/sa/agent").unwrap();
+        let txn_a = Txn::from_random([0xaa; 16]);
+        let txn_other = |idx: u8| Txn::from_random([idx; 16]);
+        let mut bytes = [0_u8; 16];
+        let mut map = BTreeMap::new();
+
+        // Fill PENDING_PER_TREE (3) slots on `txn_a` using Reserving + Committing slots.
+        for idx in 0..usize::try_from(PENDING_PER_TREE).unwrap() {
+            bytes[0] = u8::try_from(idx + 1).unwrap();
+            let tid = TicketId::from_random(bytes);
+            let slot = if idx % 2 == 0 {
+                CeremonySlot::Reserving {
+                    caller: caller_a.clone(),
+                    txn: txn_a.clone(),
+                    registry_digest,
+                    expires_at,
+                }
+            } else {
+                CeremonySlot::Committing {
+                    caller: caller_a.clone(),
+                    txn: txn_a.clone(),
+                    registry_digest,
+                    expires_at,
+                }
+            };
+            assert!(check_pending_capacity(&map, &tid, &caller_a, &txn_a).is_ok());
+            map.insert(tid, slot);
+        }
+
+        // Next ceremony on `txn_a` is refused (even from another caller), whereas another tree works.
+        bytes[0] = 99;
+        let blocked_tid = TicketId::from_random(bytes);
+        assert_eq!(
+            check_pending_capacity(&map, &blocked_tid, &caller_b, &txn_a),
+            Err((StatusCode::TOO_MANY_REQUESTS, "ceremony_capacity_exhausted"))
+        );
+        let fresh_txn = txn_other(0xbb);
+        assert!(check_pending_capacity(&map, &blocked_tid, &caller_b, &fresh_txn).is_ok());
+
+        // Fill caller_a up to MAX_PENDING_PER_CALLER across distinct trees.
+        for idx in usize::try_from(PENDING_PER_TREE).unwrap()..MAX_PENDING_PER_CALLER {
+            bytes[0] = u8::try_from(idx + 10).unwrap();
+            let tid = TicketId::from_random(bytes);
+            let txn = txn_other(u8::try_from(idx + 1).unwrap());
+            assert!(check_pending_capacity(&map, &tid, &caller_a, &txn).is_ok());
+            map.insert(
+                tid,
+                CeremonySlot::Reserving {
+                    caller: caller_a.clone(),
+                    txn,
+                    registry_digest,
+                    expires_at,
+                },
+            );
+        }
+        bytes[0] = 200;
+        let caller_cap_tid = TicketId::from_random(bytes);
+        assert_eq!(
+            check_pending_capacity(&map, &caller_cap_tid, &caller_a, &txn_other(0xcc)),
+            Err((StatusCode::TOO_MANY_REQUESTS, "ceremony_capacity_exhausted"))
+        );
+        assert!(check_pending_capacity(&map, &caller_cap_tid, &caller_b, &txn_other(0xcc)).is_ok());
     }
 }

@@ -1,0 +1,40 @@
+name: Dated inputs expiry check
+
+on:
+  workflow_dispatch:
+    inputs:
+      warn_days:
+        description: "Report warnings for inputs expiring within this many days"
+        required: false
+        default: "30"
+        type: string
+      fail_days:
+        description: "Fail for inputs expiring within this many days"
+        required: false
+        default: "0"
+        type: string
+  schedule:
+    - cron: '23 5 * * 1'
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  dated-inputs:
+    name: Check dated inputs ahead of expiry
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check dated security and release inputs
+        env:
+          WARN_DAYS: ${{ inputs.warn_days || '30' }}
+          FAIL_DAYS: ${{ inputs.fail_days || '0' }}
+        run: python3 -I tools/ci/check_dated_inputs.py --warn-days "$WARN_DAYS" --fail-days "$FAIL_DAYS"
