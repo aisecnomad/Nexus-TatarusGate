@@ -1,8 +1,9 @@
 //! Open a token and implement [`KeyManager`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
 use cryptoki::mechanism::{Mechanism, MechanismType};
@@ -10,9 +11,10 @@ use cryptoki::object::{Attribute, KeyType, ObjectClass, ObjectHandle};
 use cryptoki::session::{Session, SessionState, UserType};
 use cryptoki::types::{AuthPin, Ulong};
 use tatarus_core::{KeyCustody, SpiffeId};
+use tatarus_crypto::random::random_array;
 use tatarus_crypto::{
     AccessPolicy, DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
-    frame_fields, normalize_s_low_p256, sha256,
+    constant_time_eq, frame_fields, normalize_s_low_p256, sha256,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -394,10 +396,11 @@ pub(crate) fn open_session(
             if matched.is_some() {
                 return Err(Pkcs11Error::TokenAmbiguous);
             }
-            matched = Some(slot);
+            matched = Some((slot, info.serial_number().trim().to_owned()));
         }
     }
-    let slot = matched.ok_or(Pkcs11Error::TokenMissing)?;
+    let matched = matched.ok_or(Pkcs11Error::TokenMissing)?;
+    let (slot, serial) = matched;
     let hardware = pkcs11
         .get_slot_info(slot)
         .map_err(|_| Pkcs11Error::Token)?
@@ -443,10 +446,13 @@ pub(crate) fn open_session(
         UserType::User,
         Some(&AuthPin::new(pin_text.to_owned().into_boxed_str())),
     ) {
-        Ok(()) => {}
-        // Login state is per application. A second manager in this process
-        // finds the user already logged in, and that is the state it needs.
-        Err(cryptoki::error::Error::Pkcs11(cryptoki::error::RvError::UserAlreadyLoggedIn, _)) => {}
+        Ok(()) => record_session_pin(&module, slot, &serial, pin.as_slice())?,
+        // Login state is per application. A second manager in this process may
+        // reuse the logged-in token only when its configured PIN matches the
+        // one that authenticated this token slot.
+        Err(cryptoki::error::Error::Pkcs11(cryptoki::error::RvError::UserAlreadyLoggedIn, _)) => {
+            verify_session_pin(&module, slot, &serial, pin.as_slice())?;
+        }
         Err(_) => return Err(Pkcs11Error::Token),
     }
     let logged_in = session.get_session_info().map_err(|_| Pkcs11Error::Token)?;
@@ -459,6 +465,63 @@ pub(crate) fn open_session(
         return Err(Pkcs11Error::Token);
     }
     Ok((pkcs11, session, custody))
+}
+
+struct PinLedger {
+    key: [u8; 32],
+    pins: BTreeMap<(PathBuf, u64, String), [u8; 32]>,
+}
+
+fn pin_ledger() -> Result<&'static Mutex<PinLedger>, Pkcs11Error> {
+    static LEDGER: OnceLock<Mutex<PinLedger>> = OnceLock::new();
+    if let Some(ledger) = LEDGER.get() {
+        return Ok(ledger);
+    }
+    let key = random_array::<32>().map_err(|_| Pkcs11Error::Token)?;
+    Ok(LEDGER.get_or_init(|| {
+        Mutex::new(PinLedger {
+            key,
+            pins: BTreeMap::new(),
+        })
+    }))
+}
+
+fn slot_pin_mac(key: &[u8; 32], slot: cryptoki::slot::Slot, serial: &str, pin: &[u8]) -> [u8; 32] {
+    let slot_bytes = slot.id().to_le_bytes();
+    let framed = Zeroizing::new(frame_fields(&[key, &slot_bytes, serial.as_bytes(), pin]));
+    *sha256(&framed).as_bytes()
+}
+
+fn record_session_pin(
+    module: &Path,
+    slot: cryptoki::slot::Slot,
+    serial: &str,
+    pin: &[u8],
+) -> Result<(), Pkcs11Error> {
+    let mut ledger = pin_ledger()?.lock().map_err(|_| Pkcs11Error::Token)?;
+    let mac = slot_pin_mac(&ledger.key, slot, serial, pin);
+    ledger
+        .pins
+        .insert((module.to_path_buf(), slot.id(), serial.to_owned()), mac);
+    Ok(())
+}
+
+fn verify_session_pin(
+    module: &Path,
+    slot: cryptoki::slot::Slot,
+    serial: &str,
+    pin: &[u8],
+) -> Result<(), Pkcs11Error> {
+    let ledger = pin_ledger()?.lock().map_err(|_| Pkcs11Error::Token)?;
+    let mac = slot_pin_mac(&ledger.key, slot, serial, pin);
+    let expected = ledger
+        .pins
+        .get(&(module.to_path_buf(), slot.id(), serial.to_owned()))
+        .ok_or(Pkcs11Error::Token)?;
+    if !constant_time_eq(expected, &mac) {
+        return Err(Pkcs11Error::Token);
+    }
+    Ok(())
 }
 
 fn check_module(path: &Path) -> Result<PathBuf, Pkcs11Error> {

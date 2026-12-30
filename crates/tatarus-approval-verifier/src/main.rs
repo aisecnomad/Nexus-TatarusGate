@@ -865,10 +865,15 @@ fn current_euid() -> Result<u32> {
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
 
+    ensure!(
+        !path.as_os_str().as_bytes().ends_with(b"/"),
+        "{} has a trailing path separator",
+        path.display()
+    );
     let mut opts = fs::OpenOptions::new();
-    opts.read(true).custom_flags(o_nonblock());
+    opts.read(true).custom_flags(o_nofollow() | o_nonblock());
     let file = opts
         .open(path)
         .with_context(|| format!("open {}", path.display()))?;
@@ -1209,5 +1214,21 @@ mod tests {
         fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
         let with_slash = PathBuf::from(format!("{}/", key_path.display()));
         assert!(read_trusted_public(&with_slash).is_err());
+    }
+
+    #[test]
+    fn read_bounded_accepts_regular_file_and_rejects_symlinks_and_trailing_slashes() {
+        let dir = TempDir::new().unwrap();
+        let doc_path = dir.path().join("roots.json");
+        fs::write(&doc_path, b"{\"ok\":true}").unwrap();
+
+        assert_eq!(read_bounded(&doc_path).unwrap(), b"{\"ok\":true}");
+
+        let link_path = dir.path().join("roots-link.json");
+        symlink(&doc_path, &link_path).unwrap();
+        assert!(read_bounded(&link_path).is_err());
+
+        let with_slash = PathBuf::from(format!("{}/", doc_path.display()));
+        assert!(read_bounded(&with_slash).is_err());
     }
 }

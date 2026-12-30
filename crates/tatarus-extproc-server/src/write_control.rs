@@ -258,12 +258,23 @@ enum CeremonySlot {
     },
     /// Registered on `tokend:8444` and awaiting `/commit`.
     Pending(Box<PendingCeremony>),
+    /// Currently staging onto `Authority`. Prevents concurrent double-staging
+    /// while preserving [`CeremonySlot::Pending`] if staging refuses transiently.
+    Committing {
+        registry_digest: Sha256Digest,
+        expires_at: UnixMillis,
+    },
 }
 
 impl CeremonySlot {
     fn is_live(&self, now: UnixMillis, live_registry: &Sha256Digest) -> bool {
         match self {
             Self::Reserving {
+                registry_digest,
+                expires_at,
+                ..
+            }
+            | Self::Committing {
                 registry_digest,
                 expires_at,
                 ..
@@ -967,17 +978,29 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             return error_reply(StatusCode::BAD_REQUEST, code);
         }
 
-        // Atomically consume the pending ceremony so concurrent commits cannot
-        // double-stage.
+        // Atomically transition the pending ceremony to `Committing` so
+        // concurrent commits cannot double-stage while transient staging
+        // refusals preserve the approved ceremony for retry.
         let consumed = {
             let mut guard = self
                 .pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match guard.remove(&ticket_id) {
-                Some(CeremonySlot::Pending(entry)) => Some(*entry),
-                Some(reserving @ CeremonySlot::Reserving { .. }) => {
-                    guard.insert(ticket_id.clone(), reserving);
+                Some(CeremonySlot::Pending(entry)) => {
+                    guard.insert(
+                        ticket_id.clone(),
+                        CeremonySlot::Committing {
+                            registry_digest: entry.registry_digest,
+                            expires_at: entry.subject.expires_at,
+                        },
+                    );
+                    Some(*entry)
+                }
+                Some(
+                    other @ (CeremonySlot::Reserving { .. } | CeremonySlot::Committing { .. }),
+                ) => {
+                    guard.insert(ticket_id.clone(), other);
                     None
                 }
                 None => None,
@@ -994,33 +1017,36 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
         };
         let expires_at = consumed.subject.expires_at;
         let h_prefixed = consumed.expected_h.to_prefixed();
-        if self
-            .deployment
-            .stage_remote_approved_write(
-                consumed.registry_digest,
-                consumed.subject.clone(),
-                rules,
-                consumed.expected_h,
-                consumed.preview_digest,
-                &consumed.body,
-                effective_proof,
-            )
-            .is_err()
+        let staged = self.deployment.stage_remote_approved_write(
+            consumed.registry_digest,
+            consumed.subject.clone(),
+            rules,
+            consumed.expected_h,
+            consumed.preview_digest,
+            &consumed.body,
+            effective_proof,
+        );
+        let restore_live = staged.is_err()
+            && self
+                .deployment
+                .with_live_registry(|live_registry, now| {
+                    consumed.registry_digest == *live_registry && consumed.subject.expires_at > now
+                })
+                .unwrap_or(false);
         {
-            // Restore the pending ceremony if the failure was transient
-            // (e.g., staging capacity/duplicate) and the Registry and ticket
-            // expiry still hold, so a completed human approval is not lost.
-            let _ = self.deployment.with_live_registry(|live_registry, now| {
-                if consumed.registry_digest == *live_registry && consumed.subject.expires_at > now {
-                    let mut guard = self
-                        .pending
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard
-                        .entry(ticket_id.clone())
-                        .or_insert_with(|| CeremonySlot::Pending(Box::new(consumed)));
+            let mut guard = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(guard.get(&ticket_id), Some(CeremonySlot::Committing { .. })) {
+                if restore_live {
+                    guard.insert(ticket_id.clone(), CeremonySlot::Pending(Box::new(consumed)));
+                } else {
+                    guard.remove(&ticket_id);
                 }
-            });
+            }
+        }
+        if staged.is_err() {
             return error_reply(StatusCode::CONFLICT, "staging_refused");
         }
 

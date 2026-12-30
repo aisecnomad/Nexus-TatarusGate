@@ -163,7 +163,7 @@ or WAL reader. */ -}}
 {{- $avNs := get $avIng.namespaceLabels "kubernetes.io/metadata.name" -}}
 {{- if or (not (kindIs "string" $avNs)) (empty $avNs) }}{{ fail "approvalVerifier.ingress.namespaceLabels must name the caller namespace with kubernetes.io/metadata.name unless evaluationAdapters=true" }}{{ end -}}
 {{- $avReserved := list .Release.Namespace (get .Values.client.namespaceLabels "kubernetes.io/metadata.name") (get .Values.tokenEntry.namespaceLabels "kubernetes.io/metadata.name") (get ($walReader.namespaceLabels | default dict) "kubernetes.io/metadata.name") (get $tdIntakeNs "kubernetes.io/metadata.name") (get $tdCeremonyNs "kubernetes.io/metadata.name") -}}
-{{- if has $avNs $avReserved }}{{ fail "approvalVerifier.ingress must select a distinct namespace from the release, client, tokenEntry, walReader and approvalDesk callers" }}{{ end -}}
+{{- if has $avNs $avReserved }}{{ fail "approvalVerifier.ingress.namespaceLabels must select a distinct namespace from the release, client, tokenEntry, walReader and approvalDesk callers" }}{{ end -}}
 {{- end -}}
 {{- end -}}
 {{- $rec := .Values.reconciler | default dict -}}

@@ -31,9 +31,14 @@ dependencies:
           - "Cargo.lock"
           - "Cargo.toml"
           - "deny.toml"
+          - "fuzz/Cargo.*"
           - "reference/requirements.txt"
           - "tools/ci/requirements*.txt"
+          - "deploy/**/requirements*.txt"
+          - "examples/**/requirements*.txt"
+          - "sdk/**/requirements*.txt"
           - "conformance/package*.json"
+          - "sdk/javascript/package*.json"
 
 documentation:
   - changed-files:
@@ -65,6 +70,8 @@ revocation:
   - changed-files:
       - any-glob-to-any-file:
           - "crates/tatarus-revocation/**"
+          - "crates/tatarus-revocation-api/**"
+          - "crates/tatarus-revocation-global/**"
           - "crates/tatarus-revocation-state/**"
           - "crates/tatarusctl/**"
 
@@ -111,3 +118,33 @@ bug:
 enhancement:
   - head-branch:
       - "^(feat/|codex/feat-|claude/feat-|cursor/feat-|antigravity/feat-)"
+
+rust:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.rs"
+          - "Cargo.toml"
+          - "Cargo.lock"
+          - "**/Cargo.toml"
+          - "**/Cargo.lock"
+          - "rust-toolchain.toml"
+
+python:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.py"
+          - "**/requirements*.txt"
+
+go:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.go"
+          - "**/go.mod"
+          - "**/go.sum"
+
+docker:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/Dockerfile*"
+          - "**/*.dockerfile"
+          - "packaging/container/**"

@@ -877,6 +877,67 @@ impl Ticket {
         Ok(ch.issued_at)
     }
 
+    /// Pre-checks non-mutating invariants for an assertion before committing
+    /// durable authenticator counters or in-memory `signCount` values: ticket
+    /// must be `Pending` and unexpired at `now`, the holding rule must exist,
+    /// and an approval must not duplicate an existing approver on the rule or
+    /// across group rules when distinct approvers are required.
+    ///
+    /// # Errors
+    /// Returns [`ApprovalError`] matching [`Self::record_assertion`] on those
+    /// preconditions without mutating challenge usage or wrong-code counters.
+    pub fn precheck_assertion(
+        &self,
+        rule: &RuleId,
+        person: &PersonId,
+        is_approval: bool,
+        now: UnixMillis,
+    ) -> Result<(), ApprovalError> {
+        match &self.state {
+            TicketState::Expired => return Err(ApprovalError::Expired),
+            TicketState::Denied { .. } => return Err(ApprovalError::Denied),
+            TicketState::Redeemed { .. } => return Err(ApprovalError::AlreadyRedeemed),
+            TicketState::Void(reason) => return Err(ApprovalError::Void(*reason)),
+            TicketState::Approved => return Err(ApprovalError::NotPending),
+            TicketState::Pending => {}
+        }
+        if now >= self.subject.expires_at {
+            return Err(ApprovalError::Expired);
+        }
+        let Some(hold) = self.holds.get(rule) else {
+            return Err(ApprovalError::UnknownHoldingRule);
+        };
+        if is_approval {
+            let folded = canonical_person_id(person);
+            if self.approvals_by_rule.get(&hold.rule).is_some_and(|m| {
+                m.keys()
+                    .any(|existing| canonical_person_id(existing) == folded)
+            }) {
+                return Err(ApprovalError::DuplicateApproverForRule);
+            }
+            let competes_across_rules = match hold.approvers {
+                Approvers::Group { .. } => true,
+                Approvers::SelfUser => false,
+            };
+            if self.distinct_person_across_rules
+                && competes_across_rules
+                && self.approvals_by_rule.values().any(|m| {
+                    m.keys()
+                        .any(|existing| canonical_person_id(existing) == folded)
+                })
+            {
+                return Err(ApprovalError::DuplicateApproverAcrossRules);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns whether `id` has been consumed.
+    #[must_use]
+    pub fn is_challenge_used(&self, id: ChallengeId) -> bool {
+        self.challenges.get(&id).is_some_and(|ch| ch.used)
+    }
+
     /// Approvers who may receive this rule's independent notice at `now`.
     /// Apply the same exclusions as the decision, including linked trees.
     ///
