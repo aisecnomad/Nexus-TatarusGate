@@ -192,6 +192,11 @@ For `postgres`, first apply [`replay.sql`](../../../crates/tatarus-exchange-proo
 
 ### Scheduled reconciliation
 
+For hardware checkpoint signing, stage only the dedicated PIN file in
+`reconciler.checkpointKeySecret`. Configure `checkpoint_pkcs11.pin_file` under
+`/run/tatarus/checkpoint-key/` and install the reviewed module and device
+access separately. See [auditor configuration](../../../docs/how-to/reconcile-replicas.md#run-the-packaged-auditor).
+
 `reconciler.enabled: true` runs `tatarusctl reconcile-wal --auto-chain` as a CronJob. Before you enable it, mount separate witness, checkpoint and output claims. Create a `private` subdirectory on each, owned by UID 10017 with mode `0700`. For a supervised first run, mount those subpaths at `/var/lib/tatarus/witness`, `/var/lib/tatarus/checkpoints` and `/var/lib/tatarus/output`. Set `witness_dir` to `/var/lib/tatarus/witness` in the reviewed configuration and supply the separate read-only receipt stream, signing key and identity. Run once as UID 10017.
 
 ```sh

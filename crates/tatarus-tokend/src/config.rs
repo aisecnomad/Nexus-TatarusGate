@@ -669,6 +669,8 @@ impl Config {
         now: tatarus_core::UnixMillis,
         embedded_pilot: bool,
     ) -> Result<(TrustRoots, SignedEntryCatalog)> {
+        // Embedders can deserialize Config directly instead of calling load.
+        self.validate()?;
         // Refuse an embedded-only profile before opening keys or recording versions.
         ensure!(
             !self.test_environment_evaluation_custody || embedded_pilot,
@@ -1013,11 +1015,19 @@ impl Config {
         };
         let verified = self.verify_for_start(registry.as_deref())?;
         let identity = self.identity.load().await?;
-        let own = identity.current().spiffe_id().clone();
+        let workload = identity.current();
+        let own = workload.spiffe_id().clone();
         ensure!(
             verified.node.subject() == &own,
             "the node key is certified for another workload than this service's identity"
         );
+        if let Some(pod) = verified.node.writer().pod_uid() {
+            ensure!(
+                workload.pod_uid() == Some(pod),
+                "the node key is certified for another Pod"
+            );
+        }
+        drop(workload);
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let keys = Arc::clone(&verified.keys);
         let (desk_registry, prepared_desk) = match verified.approval_desk {

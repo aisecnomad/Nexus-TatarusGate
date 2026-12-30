@@ -19,6 +19,9 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::pin::read_pin_file;
 use crate::point::public_key_from_ec_point;
 
+mod checkpoint;
+pub use checkpoint::Pkcs11CheckpointKey;
+
 /// P-256 named-curve OID, DER encoded.
 const P256_EC_PARAMS: [u8; 10] = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
 
@@ -76,8 +79,8 @@ pub enum Pkcs11Error {
     /// Two objects share a TatarusGate label.
     #[error("the token has two objects with the same TatarusGate label")]
     DuplicateKey,
-    /// WAL node signing requires a hardware slot and hardware EdDSA signing.
-    #[error("the token does not provide hardware EdDSA signing")]
+    /// The dedicated signer requires a hardware slot and signing mechanism.
+    #[error("the token does not provide the required hardware signing mechanism")]
     HardwareRequired,
     /// The selected key pair does not match the enrolled Ed25519 public key.
     #[error("the WAL node key does not match the enrolled Ed25519 key")]
@@ -285,22 +288,12 @@ impl KeyManager for Pkcs11KeyManager {
             return Err(KeyManagerError::AccessDenied);
         }
         let session = self.session.lock().map_err(|_| KeyManagerError::Failed)?;
-        let digest = sha256(message);
-        let mut signature = session
-            .sign(
-                &Mechanism::Ecdsa,
-                self.roots.private(class),
-                digest.as_bytes(),
-            )
-            .map_err(|_| KeyManagerError::Unavailable)?;
-        let array = <&mut [u8; 64]>::try_from(signature.as_mut_slice())
-            .map_err(|_| KeyManagerError::Failed)?;
-        normalize_s_low_p256(array);
-        self.public_keys
-            .get(class)
-            .verify_low_s(message, &signature)
-            .map_err(|_| KeyManagerError::Failed)?;
-        Ok(signature)
+        sign_root(
+            &session,
+            self.roots.private(class),
+            self.public_keys.get(class),
+            message,
+        )
     }
 
     fn derive(
@@ -338,6 +331,18 @@ pub(crate) enum SessionMode {
     Manager,
     Provision,
     WalSigner,
+    Checkpoint,
+}
+
+pub(crate) fn validate_label(label: &str, limit: usize) -> Result<(), Pkcs11Error> {
+    if label.is_empty()
+        || label.len() > limit
+        || label.trim() != label
+        || label.chars().any(char::is_control)
+    {
+        return Err(Pkcs11Error::InvalidLabel);
+    }
+    Ok(())
 }
 
 pub(crate) fn open_session(
@@ -346,6 +351,19 @@ pub(crate) fn open_session(
     pin_file: &Path,
     mode: SessionMode,
 ) -> Result<(Pkcs11, Session, KeyCustody), Pkcs11Error> {
+    let required_mechanism = match mode {
+        SessionMode::Manager | SessionMode::Provision => None,
+        SessionMode::WalSigner => Some(MechanismType::EDDSA),
+        SessionMode::Checkpoint => Some(MechanismType::ECDSA),
+    };
+    if required_mechanism.is_some() {
+        validate_label(token_label, 32)?;
+        // cryptoki decodes CK_TOKEN_INFO's label with from_utf8_lossy.
+        // Never select a token through a replacement for invalid bytes.
+        if token_label.contains(char::REPLACEMENT_CHARACTER) {
+            return Err(Pkcs11Error::InvalidLabel);
+        }
+    }
     let pin = read_pin_file(pin_file)?;
     let module = check_module(module)?;
     let pkcs11 = Pkcs11::new(&module).map_err(|_| Pkcs11Error::Token)?;
@@ -366,8 +384,8 @@ pub(crate) fn open_session(
             .get_token_info(slot)
             .map_err(|_| Pkcs11Error::Token)?;
         // cryptoki already removes CK_TOKEN_INFO's trailing padding bytes.
-        // Keep the manager's historical trimming, but require an exact WAL label.
-        let label = if mode == SessionMode::WalSigner {
+        // Keep the manager's historical trimming. Dedicated keys use exact labels.
+        let label = if required_mechanism.is_some() {
             info.label()
         } else {
             info.label().trim()
@@ -389,14 +407,14 @@ pub(crate) fn open_session(
     } else {
         KeyCustody::Evaluation
     };
-    // Check both the selected slot and the operation before sending a WAL
+    // Check both the selected slot and the operation before sending a
     // PIN. A hardware slot can advertise a software mechanism.
-    if mode == SessionMode::WalSigner {
+    if let Some(mechanism) = required_mechanism {
         if !hardware {
             return Err(Pkcs11Error::HardwareRequired);
         }
         let info = pkcs11
-            .get_mechanism_info(slot, MechanismType::EDDSA)
+            .get_mechanism_info(slot, mechanism)
             .map_err(|_| Pkcs11Error::Token)?;
         if !info.hardware() || !info.sign() {
             return Err(Pkcs11Error::HardwareRequired);
@@ -582,17 +600,28 @@ fn bind_root_public_key(
         "tatarusgate/v1/pkcs11/key-binding-self-test:{}",
         class.as_str()
     );
-    let digest = sha256(probe.as_bytes());
-    let mut signature = session
-        .sign(&Mechanism::Ecdsa, private_handle, digest.as_bytes())
-        .map_err(|_| Pkcs11Error::Token)?;
-    let array =
-        <&mut [u8; 64]>::try_from(signature.as_mut_slice()).map_err(|_| Pkcs11Error::Token)?;
-    normalize_s_low_p256(array);
-    public
-        .verify_low_s(probe.as_bytes(), &signature)
+    sign_root(session, private_handle, &public, probe.as_bytes())
         .map_err(|_| Pkcs11Error::Token)?;
     Ok(public)
+}
+
+fn sign_root(
+    session: &Session,
+    private_handle: ObjectHandle,
+    public: &PublicKey,
+    message: &[u8],
+) -> Result<Vec<u8>, KeyManagerError> {
+    let digest = sha256(message);
+    let mut signature = session
+        .sign(&Mechanism::Ecdsa, private_handle, digest.as_bytes())
+        .map_err(|_| KeyManagerError::Unavailable)?;
+    let array =
+        <&mut [u8; 64]>::try_from(signature.as_mut_slice()).map_err(|_| KeyManagerError::Failed)?;
+    normalize_s_low_p256(array);
+    public
+        .verify_low_s(message, &signature)
+        .map_err(|_| KeyManagerError::Failed)?;
+    Ok(signature)
 }
 
 /// Validates custody, curve, persistence, and signing capability of a root EC

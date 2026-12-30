@@ -266,6 +266,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(custody: KeyCustody, now: UnixMillis) -> Self {
+        Self::with_node_pod(custody, now, None)
+    }
+
+    fn with_node_pod(custody: KeyCustody, now: UnixMillis, node_pod: Option<PodUid>) -> Self {
         let dir = TempDir::new().unwrap();
         let before = UnixMillis(now.0.saturating_sub(3_600_000));
         let after = now.plus(HOUR.saturating_mul(24 * 100));
@@ -362,7 +366,11 @@ impl Fixture {
                 NodeCertificateRequest {
                     key: key.public_key(),
                     subject: subject.clone(),
-                    pod_uid: None,
+                    pod_uid: if subject == &service {
+                        node_pod.clone()
+                    } else {
+                        None
+                    },
                     issued_at: before,
                     not_before: before,
                     not_after: now.plus(HOUR),
@@ -1266,6 +1274,34 @@ async fn hosted_approval_desk_config_validation_and_preflight_refusals() {
     assert!(fixture.load_config(&base).unwrap().check().is_err());
     drop(live);
     assert!(fixture.load_config(&base).unwrap().verify().is_err());
+}
+
+#[tokio::test]
+async fn startup_matches_a_pod_bound_wal_node_to_the_live_identity() {
+    for pod in ["pod-tokend-previous", "pod-tokend-0"] {
+        let fixture = Fixture::with_node_pod(
+            KeyCustody::Evaluation,
+            SystemClock.now(),
+            Some(PodUid::parse(pod).unwrap()),
+        );
+        fixture.write("entry.pub", &[7; 32]);
+        fixture.write("freshness.pub", &[8; 32]);
+        let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = sink.local_addr().unwrap().port();
+        let config = fixture.config_json(
+            port,
+            port,
+            port,
+            &fixture.path("entry.pub"),
+            &fixture.path("freshness.pub"),
+        );
+        let result = fixture.load_config(&config).unwrap().start().await;
+        if pod == "pod-tokend-previous" {
+            assert!(refused(result).contains("certified for another Pod"));
+        } else {
+            drop(result.unwrap());
+        }
+    }
 }
 
 #[tokio::test]
