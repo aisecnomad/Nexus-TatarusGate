@@ -73,6 +73,7 @@ pub use renewal::RenewalRequest;
 pub use revocation::{RevocationSelector, RevocationSet};
 pub use root::RootMintRequest;
 pub use sessions::{ENDED_SESSION_RETENTION, EdgeSession, SessionSweep};
+pub(crate) use store::contradiction_kept_until;
 pub use store::{
     IntentRegistration, MAX_INTENT_CALL_WINDOW, MAX_INTENTS_ON_RECORD, OutcomeRegistration,
     StoreSize, TxnRecord,
@@ -430,6 +431,9 @@ struct TransactionalStore {
     /// The intents by the time they go off the record, so that those are found without
     /// reading every intent.
     intents_forgotten_at: BTreeSet<(UnixMillis, OperationId)>,
+    /// Operations refused because two signed intents were read for them, kept after the
+    /// original intent has gone off the record so a later record cannot become mintable.
+    contradicted_ops: BTreeMap<OperationId, UnixMillis>,
     totals: BTreeMap<TotalKey, (Vec<Reservation>, Version)>,
     /// The operations that reserved, each with the totals it reserved under, so that an
     /// outcome finds its reservations without reading every total. An operation stays here

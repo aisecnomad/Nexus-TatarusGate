@@ -185,6 +185,65 @@ fn conflicting_records_for_one_operation_are_refused_and_reported() {
 }
 
 #[test]
+fn a_conflict_after_the_first_intent_expires_does_not_become_mintable() {
+    let mut t = World::new();
+    let first = t.intent(1, at(60), 1);
+    t.apply(0, vec![first.clone()], at(61));
+    t.apply(1, vec![first], at(61));
+    assert!(t.holds(1));
+    // The first intent stays on record until one call window past its deadline.
+    let after = at(60)
+        .plus(MINUTE)
+        .plus(tatarus_token_service::MAX_INTENT_CALL_WINDOW)
+        .plus(Duration::from_secs(1));
+    let rival = t.wal.wire(
+        &engine(),
+        &Statement::Intent(intent(&engine(), 1, after)),
+        2,
+    );
+    let report = t
+        .feed
+        .apply_page(
+            2,
+            page(vec![rival]),
+            &mut t.svc,
+            after.plus(Duration::from_secs(1)),
+        )
+        .unwrap();
+    assert_eq!(report.conflicts, vec![op(1)]);
+    assert!(
+        !t.svc
+            .holds_intent(&op(1), t.wal.attest(intent(&engine(), 1, after)).digest()),
+        "the later record must not become mintable"
+    );
+    assert_eq!(t.svc.store_size().intents, 0);
+}
+
+#[test]
+fn a_conflict_is_refused_when_the_intent_store_is_already_full() {
+    let mut t = World::new();
+    assert_eq!(t.svc.set_intent_capacity(1), 1);
+    let first = t.intent(1, at(60), 1);
+    t.apply(0, vec![first.clone()], at(61));
+    t.apply(1, vec![first], at(61));
+    assert!(t.holds(1));
+    let rival = t.wal.wire(
+        &engine(),
+        &Statement::Intent(intent(&engine(), 1, at(60).plus(MINUTE))),
+        2,
+    );
+    let report = t
+        .feed
+        .apply_page(2, page(vec![rival]), &mut t.svc, at(62))
+        .unwrap();
+    assert_eq!(report.conflicts, vec![op(1)]);
+    assert!(
+        !t.holds(1),
+        "a full store must not leave the first intent mintable"
+    );
+}
+
+#[test]
 fn a_restarted_reader_registers_again_from_the_replicas_that_still_hold_the_intent() {
     let mut t = World::new();
     let record = t.intent(1, at(60), 1);

@@ -30,7 +30,8 @@ use tatarus_wal::{WalAccess, WalProfile};
 
 use crate::intent_feed::{FeedError, FeedReport, InspectedKind, IntentFeed};
 use crate::service::{
-    IntentRegistration, MAX_INTENTS_ON_RECORD, MintError, OutcomeRegistration, TokenService,
+    IntentRegistration, MAX_INTENT_CALL_WINDOW, MAX_INTENTS_ON_RECORD, MintError,
+    OutcomeRegistration, TokenService, contradiction_kept_until,
 };
 
 /// Reads every configured replica and registers a statement only after a quorum holds it.
@@ -41,12 +42,16 @@ pub struct QuorumIntentFeed {
     quorum: usize,
     pending_intents: BTreeMap<Sha256Digest, PendingIntent>,
     intent_holders: BTreeMap<Sha256Digest, BTreeSet<usize>>,
+    intent_keep_until: BTreeMap<Sha256Digest, UnixMillis>,
+    intent_remember_until: BTreeMap<Sha256Digest, UnixMillis>,
+    digest_operation: BTreeMap<Sha256Digest, OperationId>,
     operation_intents: BTreeMap<OperationId, BTreeSet<Sha256Digest>>,
     pending_outcomes: BTreeMap<Sha256Digest, PendingOutcome>,
     outcome_holders: BTreeMap<Sha256Digest, BTreeSet<usize>>,
+    outcome_keep_until: BTreeMap<Sha256Digest, UnixMillis>,
     registered_intents: BTreeSet<Sha256Digest>,
     applied_outcomes: BTreeSet<Sha256Digest>,
-    contradicted: BTreeSet<OperationId>,
+    contradicted: BTreeMap<OperationId, UnixMillis>,
 }
 
 #[derive(Debug, Clone)]
@@ -109,12 +114,16 @@ impl QuorumIntentFeed {
             quorum,
             pending_intents: BTreeMap::new(),
             intent_holders: BTreeMap::new(),
+            intent_keep_until: BTreeMap::new(),
+            intent_remember_until: BTreeMap::new(),
+            digest_operation: BTreeMap::new(),
             operation_intents: BTreeMap::new(),
             pending_outcomes: BTreeMap::new(),
             outcome_holders: BTreeMap::new(),
+            outcome_keep_until: BTreeMap::new(),
             registered_intents: BTreeSet::new(),
             applied_outcomes: BTreeSet::new(),
-            contradicted: BTreeSet::new(),
+            contradicted: BTreeMap::new(),
         })
     }
 
@@ -234,31 +243,35 @@ impl QuorumIntentFeed {
     ) -> bool {
         let digest = intent.digest();
         let operation = intent.statement().operation_id.clone();
-        if !self.pending_intents.contains_key(&digest)
-            && !self.registered_intents.contains(&digest)
-            && self.pending_intents.len() >= MAX_INTENTS_ON_RECORD
-        {
+        let known =
+            self.pending_intents.contains_key(&digest) || self.registered_intents.contains(&digest);
+        if !known && self.bookkeeping_full() {
             report.page.stopped = Some(operation);
             return false;
         }
-        self.pending_intents
-            .entry(digest)
-            .or_insert_with(|| PendingIntent {
-                intent: intent.clone(),
-            });
+        let keep_until = intent
+            .statement()
+            .call_deadline
+            .plus(MAX_INTENT_CALL_WINDOW);
+        if !self.registered_intents.contains(&digest) {
+            self.pending_intents
+                .entry(digest)
+                .or_insert_with(|| PendingIntent {
+                    intent: intent.clone(),
+                });
+        }
         self.intent_holders.entry(digest).or_default().insert(index);
+        self.intent_keep_until.entry(digest).or_insert(keep_until);
+        self.intent_remember_until
+            .entry(digest)
+            .or_insert_with(|| contradiction_kept_until(keep_until));
+        self.digest_operation
+            .entry(digest)
+            .or_insert_with(|| operation.clone());
         let digests = self.operation_intents.entry(operation.clone()).or_default();
         digests.insert(digest);
-        if digests.len() > 1 {
-            self.contradict(&operation, service, now, report);
-            return true;
-        }
-        if self.contradicted.contains(&operation) {
-            report
-                .page
-                .intents_refused
-                .push((operation.clone(), MintError::ConflictingIntent(operation)));
-            return true;
+        if digests.len() > 1 || self.contradicted.contains_key(&operation) {
+            return self.contradict(&operation, service, now, report);
         }
         let holders = self
             .intent_holders
@@ -277,18 +290,28 @@ impl QuorumIntentFeed {
         service: &mut TokenService,
         now: UnixMillis,
         report: &mut QuorumFeedReport,
-    ) {
-        self.contradicted.insert(operation.clone());
-        if !report.conflicts.iter().any(|seen| seen == operation) {
-            report.conflicts.push(operation.clone());
-        }
-        let digests: Vec<Sha256Digest> = self
-            .operation_intents
-            .get(operation)
-            .map(|set| set.iter().copied().collect())
-            .unwrap_or_default();
-        for digest in digests {
-            let _ = self.register_intent(digest, service, now, report);
+    ) -> bool {
+        match service.contradict_intent(operation, now) {
+            Ok(()) => {
+                self.contradicted
+                    .insert(operation.clone(), contradiction_kept_until(now));
+                if !report.conflicts.iter().any(|seen| seen == operation) {
+                    report.conflicts.push(operation.clone());
+                }
+                report.page.intents_refused.push((
+                    operation.clone(),
+                    MintError::ConflictingIntent(operation.clone()),
+                ));
+                true
+            }
+            Err(MintError::TooManyIntents(stopped)) => {
+                report.page.stopped = Some(stopped);
+                false
+            }
+            Err(error) => {
+                report.page.intents_refused.push((operation.clone(), error));
+                true
+            }
         }
     }
 
@@ -345,6 +368,12 @@ impl QuorumIntentFeed {
             report.page.outcomes_ignored = report.page.outcomes_ignored.saturating_add(1);
             return;
         }
+        if !self.pending_outcomes.contains_key(&digest)
+            && self.pending_outcomes.len() >= MAX_INTENTS_ON_RECORD
+        {
+            report.page.outcomes_ignored = report.page.outcomes_ignored.saturating_add(1);
+            return;
+        }
         self.pending_outcomes
             .entry(digest)
             .or_insert_with(|| PendingOutcome {
@@ -354,6 +383,9 @@ impl QuorumIntentFeed {
             .entry(digest)
             .or_default()
             .insert(index);
+        self.outcome_keep_until
+            .entry(digest)
+            .or_insert_with(|| contradiction_kept_until(outcome.statement().time));
         let holders = self
             .outcome_holders
             .get(&digest)
@@ -375,26 +407,71 @@ impl QuorumIntentFeed {
         }
         self.applied_outcomes.insert(digest);
         self.outcome_holders.remove(&digest);
+        self.pending_outcomes.remove(&digest);
+    }
+
+    fn bookkeeping_full(&self) -> bool {
+        self.pending_intents
+            .len()
+            .saturating_add(self.registered_intents.len())
+            >= MAX_INTENTS_ON_RECORD
     }
 
     fn forget_expired(&mut self, now: UnixMillis) {
         let expired: Vec<Sha256Digest> = self
-            .pending_intents
+            .intent_keep_until
             .iter()
-            .filter(|(_, pending)| pending.intent.statement().call_deadline <= now)
+            .filter(|(_, until)| **until <= now)
             .map(|(digest, _)| *digest)
             .collect();
         for digest in expired {
-            if let Some(pending) = self.pending_intents.remove(&digest) {
-                let operation = pending.intent.statement().operation_id.clone();
-                if let Some(digests) = self.operation_intents.get_mut(&operation) {
-                    digests.remove(&digest);
-                    if digests.is_empty() {
-                        self.operation_intents.remove(&operation);
-                    }
-                }
-            }
+            self.pending_intents.remove(&digest);
+            self.registered_intents.remove(&digest);
             self.intent_holders.remove(&digest);
+            self.intent_keep_until.remove(&digest);
+        }
+        let forgotten: Vec<Sha256Digest> = self
+            .intent_remember_until
+            .iter()
+            .filter(|(_, until)| **until <= now)
+            .map(|(digest, _)| *digest)
+            .collect();
+        for digest in forgotten {
+            if let Some(operation) = self.digest_operation.remove(&digest) {
+                self.drop_operation_digest(&operation, digest, now);
+            }
+            self.intent_remember_until.remove(&digest);
+        }
+        self.contradicted.retain(|_, until| *until > now);
+        let expired_outcomes: Vec<Sha256Digest> = self
+            .outcome_keep_until
+            .iter()
+            .filter(|(_, until)| **until <= now)
+            .map(|(digest, _)| *digest)
+            .collect();
+        for digest in expired_outcomes {
+            self.pending_outcomes.remove(&digest);
+            self.outcome_holders.remove(&digest);
+            self.outcome_keep_until.remove(&digest);
+            self.applied_outcomes.remove(&digest);
+        }
+    }
+
+    fn drop_operation_digest(
+        &mut self,
+        operation: &OperationId,
+        digest: Sha256Digest,
+        now: UnixMillis,
+    ) {
+        if let Some(digests) = self.operation_intents.get_mut(operation) {
+            digests.remove(&digest);
+            let contradicted = self
+                .contradicted
+                .get(operation)
+                .is_some_and(|until| *until > now);
+            if digests.is_empty() && !contradicted {
+                self.operation_intents.remove(operation);
+            }
         }
     }
 }

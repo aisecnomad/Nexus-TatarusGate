@@ -80,7 +80,7 @@ pub struct TxnRecord {
 /// A record an enforcement point could have written by `now` carries a time no later than
 /// `now` plus [`MAX_STATEMENT_SKEW`] and a call deadline at most [`MAX_INTENT_CALL_WINDOW`]
 /// after that, and would itself stay on record one call window past its deadline.
-pub(super) fn contradiction_kept_until(now: UnixMillis) -> UnixMillis {
+pub(crate) fn contradiction_kept_until(now: UnixMillis) -> UnixMillis {
     now.plus(MAX_STATEMENT_SKEW)
         .plus(MAX_INTENT_CALL_WINDOW)
         .plus(MAX_INTENT_CALL_WINDOW)
@@ -163,15 +163,7 @@ impl TransactionalStore {
         now: UnixMillis,
         capacity: usize,
     ) -> Result<IntentRegistration, IntentRefused> {
-        while self
-            .intents_forgotten_at
-            .first()
-            .is_some_and(|(forgotten_at, _)| *forgotten_at <= now)
-        {
-            if let Some((_, operation)) = self.intents_forgotten_at.pop_first() {
-                self.intents.remove(&operation);
-            }
-        }
+        self.forget_due_intents(now);
         let OfferedIntent {
             intent,
             decision,
@@ -180,6 +172,26 @@ impl TransactionalStore {
             record,
             written_at,
         } = offered;
+        if self
+            .contradicted_ops
+            .get(&intent.operation)
+            .is_some_and(|until| *until > now)
+        {
+            let keep_until = contradiction_kept_until(now);
+            if let Some(held) = self.intents.get_mut(&intent.operation) {
+                held.contradicted = true;
+                if keep_until > held.forgotten_at {
+                    self.intents_forgotten_at
+                        .remove(&(held.forgotten_at, intent.operation.clone()));
+                    self.intents_forgotten_at
+                        .insert((keep_until, intent.operation.clone()));
+                    held.forgotten_at = keep_until;
+                }
+            }
+            self.contradicted_ops
+                .insert(intent.operation.clone(), keep_until);
+            return Err(IntentRefused::Conflicting);
+        }
         let expired = intent.call_deadline <= now;
         if let Some(held) = self.intents.get_mut(&intent.operation) {
             if held.record != record {
@@ -192,6 +204,8 @@ impl TransactionalStore {
                         .insert((keep_until, intent.operation.clone()));
                     held.forgotten_at = keep_until;
                 }
+                self.contradicted_ops
+                    .insert(intent.operation.clone(), keep_until);
             }
             return if held.contradicted {
                 Err(IntentRefused::Conflicting)
@@ -240,9 +254,53 @@ impl TransactionalStore {
     /// second record was read for the operation. "When two different ones are written for
     /// `operation`, the reader gives neither" ([`MintPorts::read_intent`]).
     pub(super) fn intent_for(&self, operation: &OperationId) -> Option<&HeldIntent> {
+        if self.contradicted_ops.contains_key(operation) {
+            return None;
+        }
         self.intents
             .get(operation)
             .filter(|held| !held.contradicted)
+    }
+
+    /// Marks `operation` contradicted without requiring room for another intent. A mint for
+    /// it is refused even if the original record has already gone off the record.
+    pub(super) fn contradict_intent(
+        &mut self,
+        operation: &OperationId,
+        now: UnixMillis,
+        capacity: usize,
+    ) -> Result<(), IntentRefused> {
+        self.forget_due_intents(now);
+        let keep_until = contradiction_kept_until(now);
+        if let Some(held) = self.intents.get_mut(operation) {
+            held.contradicted = true;
+            if keep_until > held.forgotten_at {
+                self.intents_forgotten_at
+                    .remove(&(held.forgotten_at, operation.clone()));
+                self.intents_forgotten_at
+                    .insert((keep_until, operation.clone()));
+                held.forgotten_at = keep_until;
+            }
+        }
+        if !self.contradicted_ops.contains_key(operation) && self.contradicted_ops.len() >= capacity
+        {
+            return Err(IntentRefused::Full);
+        }
+        self.contradicted_ops.insert(operation.clone(), keep_until);
+        Ok(())
+    }
+
+    fn forget_due_intents(&mut self, now: UnixMillis) {
+        while self
+            .intents_forgotten_at
+            .first()
+            .is_some_and(|(forgotten_at, _)| *forgotten_at <= now)
+        {
+            if let Some((_, operation)) = self.intents_forgotten_at.pop_first() {
+                self.intents.remove(&operation);
+            }
+        }
+        self.contradicted_ops.retain(|_, until| *until > now);
     }
 
     /// Drops every tree that has ended by `now`, with the lineage records of its tokens, and
@@ -653,6 +711,27 @@ impl TokenService {
                 IntentRefused::Conflicting => MintError::ConflictingIntent(operation()),
                 IntentRefused::OutsideCallWindow => MintError::IntentOutsideCallWindow(operation()),
                 IntentRefused::Full => MintError::TooManyIntents(operation()),
+            })
+    }
+
+    /// Marks `operation` contradicted. A later mint for it is refused even if the original
+    /// intent has aged out, and even if the store has no room for the conflicting record.
+    ///
+    /// # Errors
+    /// [`MintError::TooManyIntents`] when as many contradicted operations are on record as
+    /// the service keeps. The feed must stop and offer the conflict again.
+    pub fn contradict_intent(
+        &mut self,
+        operation: &OperationId,
+        now: UnixMillis,
+    ) -> Result<(), MintError> {
+        self.store
+            .contradict_intent(operation, now, self.intent_capacity)
+            .map_err(|refused| match refused {
+                IntentRefused::Full => MintError::TooManyIntents(operation.clone()),
+                IntentRefused::Conflicting | IntentRefused::OutsideCallWindow => {
+                    MintError::ConflictingIntent(operation.clone())
+                }
             })
     }
 

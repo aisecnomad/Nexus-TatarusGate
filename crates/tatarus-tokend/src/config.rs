@@ -1205,6 +1205,10 @@ impl FeedFiles {
     fn membership(&self, wal: &WalFiles) -> Result<()> {
         let peers = self.peers()?;
         if wal.replicas.len() == 1 {
+            ensure!(
+                peers.len() == 1,
+                "intent_feed must read the configured Receipt WAL replica"
+            );
             let feed = peers.first().copied();
             let configured = wal.replicas.first();
             ensure!(
@@ -1257,10 +1261,12 @@ impl FeedFiles {
         for grant in &self.grants {
             grants = grants.allow_writer(grant.workload.clone(), grant.kinds.iter().copied());
         }
-        let peers = self.peers()?;
-        let replicas = peers
+        // Destinations and the identities the quorum reader counts come from the same
+        // validated Receipt WAL membership.
+        let replicas = wal
+            .replicas
             .iter()
-            .map(|peer| peer.replica())
+            .map(PeerFiles::replica)
             .collect::<Result<Vec<_>>>()?;
         let identities = replicas
             .iter()

@@ -1353,6 +1353,16 @@ fn a_quorum_intent_feed_must_name_every_configured_replica() {
     let mut both = config.clone();
     both["intent_feed"]["replica"] = wal_peer(0);
     assert!(load_error(&both).contains("replica and replicas"));
+
+    let mut standalone = deployment.config();
+    standalone["intent_feed"] = json!({
+        "replicas": [standalone["receipt_wal"]["replicas"][0].clone(), wal_peer(1)],
+        "grants": config["intent_feed"]["grants"],
+    });
+    assert!(
+        load_error(&standalone).contains("configured Receipt WAL replica"),
+        "a standalone feed cannot name extra replicas"
+    );
 }
 
 #[test]
