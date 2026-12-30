@@ -72,7 +72,9 @@ def fixture_command(fixture, service, client, mode):
 def client_source():
     smoke = (HERE / "read_smoke.py").read_text(encoding="utf-8").split('if __name__ == "__main__":', 1)[0]
     client = (HERE / "rc238_client.py").read_text(encoding="utf-8")
-    client = client.replace("import read_smoke\n", "")
+    start = client.index("import importlib.util")
+    end = client.index("AGENT = read_smoke")
+    client = client[:start] + client[end:]
     client = client.replace("read_smoke.", "")
     client = client.replace("AGENT = read_smoke  # peer checks reuse the smoke client's TLS helper.\n", "")
     return (smoke + "\n" + client).encode()
@@ -144,14 +146,15 @@ print('yes' if ok else 'no')
     return result.returncode == 0 and result.stdout.strip() == b"yes"
 
 
-def policy_digest(tatarusctl, fixture):
-    roots = fixture / "inputs/configs/processor/trust-roots.json"
-    bundle = fixture / "inputs/configs/processor/policy-bundle.json"
+def policy_digest(kube, fixture):
+    """Verify the policy bundle the running processor mounts."""
     digest = (fixture / "trust-root-sha256.txt").read_text(encoding="utf-8").strip()
     result = checked(
-        [str(tatarusctl), "policy", "verify", "--trust-roots", str(roots),
-         "--trust-roots-digest", digest, "--bundle", str(bundle),
-         "--as-of-ms", str(time.time_ns() // 1_000_000)],
+        [*kube, "exec", commission.stateful_pod_name("processor"), "-c", "processor", "--",
+         "/usr/local/bin/tatarusctl", "policy", "verify",
+         "--trust-roots", "/run/tatarus/config/trust-roots.json",
+         "--trust-roots-digest", digest,
+         "--bundle", "/run/tatarus/config/policy-bundle.json"],
         stdout=subprocess.PIPE,
     )
     summary = json.loads(result.stdout)
@@ -243,28 +246,12 @@ def capture(claim, candidate, observations):
     }
 
 
-def stage(proofs, claim, document, *, rehearsal):
+def stage(proofs, claim, document):
+    """Write the capture only. A pass index is for independent review."""
     raw = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode()
     path = proofs / f"{claim}.capture"
     path.write_bytes(raw)
-    digest = hashlib.sha256(raw).hexdigest()
-    run = os.environ.get("GITHUB_RUN_ID", "local-rehearsal")
-    write_json(proofs / claim, {
-        "schema": "tatarus.release-evidence.v1",
-        "claim": claim,
-        "result": {
-            "candidate": document["candidate"],
-            "level": "deployed",
-            "conditions": (
-                "kindnet development rehearsal; not evidence and not recorded in acceptance.json"
-                if rehearsal
-                else "three-node kind cluster with Calico under the test-environment profile"
-            ),
-            "outcome": "pass",
-            "evidence": f"https://github.com/aisecnomad/Nexus-TatarusGate/actions/runs/{run}",
-        },
-        "capture_sha256": digest,
-    })
+    return hashlib.sha256(raw).hexdigest()
 
 
 def judge(proofs, candidate, deployment, inventory, claim=None):
@@ -296,7 +283,7 @@ def collect(kube, fixture, images, proofs, candidate, deployment, inventory, tat
 def observe(kube, fixture, images, commit, tatarusctl):
     uids = json.loads((fixture / "pod-uids.json").read_text(encoding="utf-8"))
     uid = uids[commission.CHECKER]
-    floor = policy_digest(tatarusctl, fixture)
+    floor = policy_digest(kube, fixture)
     expected = qualify_1a.floor_sha256_for_commit(commit)
     if floor != expected:
         raise RuntimeError("installed floor differs from the candidate commit")
@@ -306,20 +293,10 @@ def observe(kube, fixture, images, commit, tatarusctl):
         raise RuntimeError("permitted read was refused: " + json.dumps(permitted, sort_keys=True))
     fixture_command(fixture, images["services"], images["client"], "publish-floor")
     publication = json.loads((fixture / "floor-publication.json").read_text(encoding="utf-8"))
-
-    fixture_command(fixture, images["services"], images["client"], "restage-permissive")
-    install_restage(kube, fixture, "permissive")
-    if policy_digest(tatarusctl, fixture) != floor:
-        raise RuntimeError("restage changed the installed floor")
-    denied = client_script(
-        kube, fixture, uid, "--observe", "call", "--tool", "get_record", "--argument", "record_id"
-    )
-
-    fixture_command(fixture, images["services"], images["client"], "restage-evaluation")
-    install_restage(kube, fixture, "evaluation")
-    if policy_digest(tatarusctl, fixture) != floor:
-        raise RuntimeError("evaluation restage changed the installed floor")
-    errored = client_script(kube, fixture, uid, "--observe", "call", "--tool", "get_record")
+    # A live Registry restage would change the deployment after it was commissioned.
+    # Floor denial and evaluation error stay uncollected until each has its own installation.
+    denied = {"accepted": False, "collected": False}
+    errored = {"accepted": False, "collected": False}
 
     chain = client_script(kube, fixture, uid, "--observe", "chain")
     mints = export_mints(kube, fixture, tatarusctl)
@@ -356,17 +333,8 @@ def observe(kube, fixture, images, commit, tatarusctl):
         "granted_scopes": granted["scope"],
         "permitted_scopes": ["records:read"],
     }
-    if denied.get("reason") != "policy_denied" or errored.get("reason") != "policy_error":
-        raise RuntimeError(
-            "floor denial or evaluation error was not the gateway's refusal: "
-            + json.dumps({"floor_denial": denied, "evaluation_error": errored}, sort_keys=True)
-        )
     observations = {
-        "RC-2": claim_collect.rc2(floor, {
-            "permitted": [{"accepted": permitted["accepted"] is True and permitted.get("reason") is None}],
-            "floor_denial": [{"accepted": denied["accepted"] is True}],
-            "evaluation_error": [{"accepted": errored["accepted"] is True}],
-        }),
+        "RC-2": None,
         "RC-3": claim_collect.rc3(
             {names[parent["aud"]]: parent["scope"], names[granted["aud"]]: ["records:read"]},
             [hop],
@@ -393,7 +361,10 @@ def observe(kube, fixture, images, commit, tatarusctl):
 
 def finish(observed, proofs, candidate, deployment, inventory, *, rehearsal):
     for claim in CLAIMS:
-        stage(proofs, claim, capture(claim, candidate, observed["observations"][claim]), rehearsal=rehearsal)
+        observations = observed["observations"][claim]
+        if observations is None:
+            continue
+        stage(proofs, claim, capture(claim, candidate, observations))
     publication = observed["publication"]
     report = {
         "scope": "rehearsal" if rehearsal else "measured",
@@ -404,6 +375,7 @@ def finish(observed, proofs, candidate, deployment, inventory, *, rehearsal):
             "permitted": observed["permitted"],
             "floor_denial": observed["denied"],
             "evaluation_error": observed["errored"],
+            "capture": "not staged; denial and evaluation error need separate installations",
         },
         "rc3": {
             "hop": observed["hop"],
@@ -491,15 +463,11 @@ def install(kubeconfig, context, chart, settings, fixture, images, calico_lock, 
         "--namespace", commission.NAMESPACE, "-f", settings,
         "--wait=hookOnly", "--timeout=2m",
     )
-    if isolation:
-        receipt = commission.commission(kube, fixture, images, calico_lock)
-        if not receipt.get("success"):
-            raise RuntimeError("commissioned read failed")
-    else:
-        # Development only. kindnet does not enforce the Calico checks, so this
-        # path commissions the chart and confirms one read without calling the
-        # result evidence.
-        commission.commission(kube, fixture, images, calico_lock, isolation=False)
+    if not isolation:
+        raise RuntimeError("development kindnet collection is not a commissioning path")
+    receipt = commission.commission(kube, fixture, images, calico_lock)
+    if not receipt.get("success"):
+        raise RuntimeError("commissioned read failed")
     return kube
 
 
@@ -584,12 +552,7 @@ def main():
             encoding="utf-8",
         )
         if args.development_kindnet:
-            name, kubeconfig, calico_lock = development_cluster(private)
-            commission.import_images(name, archive, images)
-            kube = install(
-                kubeconfig, "kind-" + name, chart, settings, fixture, images, calico_lock,
-                isolation=False,
-            )
+            raise SystemExit("kindnet cannot commission this collection; Calico isolation stays required")
         else:
             with commission.new_cluster(private) as (name, kubeconfig, calico_lock):
                 commission.import_images(name, archive, images)

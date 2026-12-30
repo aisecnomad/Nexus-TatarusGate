@@ -13,7 +13,12 @@ import ssl
 import sys
 import time
 
-import read_smoke
+import importlib.util
+
+_SMOKE = Path(__file__).resolve().with_name("read_smoke.py")
+_SPEC = importlib.util.spec_from_file_location("read_smoke", _SMOKE)
+read_smoke = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(read_smoke)
 
 
 AGENT = read_smoke  # peer checks reuse the smoke client's TLS helper.
@@ -159,7 +164,9 @@ def observe_chain(args, edge, agent):
     renew_status, renewed = renew(args, agent, child, "records-connector")
     later = False
     if renew_status == 200 and renewed is not None:
-        later = claims_of(renewed)["exp"] > granted["exp"]
+        # Renewal may replace the child expiry with min(now + 60s, tree end).
+        # A later child expiry is not an expansion past the parent.
+        later = claims_of(renewed)["exp"] > parent["exp"]
     refusals["later_expiry"] = {"attempts": 1, "accepted": 1 if later else 0}
     for name, (code, issued) in attempts.items():
         refusals[name] = {"attempts": 1, "accepted": 1 if code == 200 and issued else 0}

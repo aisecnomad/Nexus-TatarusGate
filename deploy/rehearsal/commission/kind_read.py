@@ -1524,7 +1524,7 @@ def import_images(name, archive, images):
                 raise RuntimeError("image missing on node: " + image)
 
 
-def commission(kube, fixture, images, calico_lock, *, isolation=True):
+def commission(kube, fixture, images, calico_lock):
     logical_uids, gateway_pod_name = observed_identities(kube)
     check_auditor_spec(snapshot(kube)[AUDITOR], logical_uids[AUDITOR], images)
     (fixture / "pod-uids.json").write_text(json.dumps(logical_uids), encoding="utf-8")
@@ -1595,11 +1595,7 @@ def commission(kube, fixture, images, calico_lock, *, isolation=True):
     await_auditor(kube)
     current_pods = snapshot(kube)
     verified = verified_pods(current_pods, logical_uids, gateway_pod_name, images, "waiting")
-    isolation = (
-        verify_network_isolation(kube, current_pods, gateway_pod_name, images["client"])
-        if isolation
-        else {"scope": "rehearsal", "calico": False}
-    )
+    isolation = verify_network_isolation(kube, current_pods, gateway_pod_name, images["client"])
     report = {
         "release_authorized": False,
         "observed_utc": datetime.now(timezone.utc).isoformat(),
