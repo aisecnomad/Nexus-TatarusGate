@@ -14,7 +14,7 @@ use tatarus_core::Clock;
 use tatarus_revocation_api::{DistributionClient, ReadError};
 use tatarus_revocation_state::revocation::{StreamEvent, unix_ms};
 use tatarus_token_service::IntentFeed;
-use tatarus_wal::{MtlsTransport, ReplicaSpec, StatementKind};
+use tatarus_wal::{MtlsTransport, ReplicaSpec};
 use tokio::time::sleep;
 
 use crate::revocation::ReplicaView;
@@ -112,7 +112,6 @@ pub struct IntentPump {
     replica: ReplicaSpec,
     feed: IntentFeed,
     observed_head: u64,
-    intents_only: bool,
     endpoint: Arc<TokenEndpoint>,
     clock: Arc<dyn Clock>,
     poll: Duration,
@@ -141,17 +140,11 @@ impl IntentPump {
             transport,
             replica,
             observed_head: feed.cursor(),
-            intents_only: false,
             feed,
             endpoint,
             clock,
             poll,
         }
-    }
-
-    pub(crate) fn with_intents_only(mut self, enabled: bool) -> Self {
-        self.intents_only = enabled;
-        self
     }
 
     /// Pulls pages until the task is dropped. A page that moved the cursor is followed at once
@@ -173,8 +166,14 @@ impl IntentPump {
 
     /// Reads and applies one page. `true` when the cursor moved.
     async fn pull_once(&mut self) -> Result<bool> {
+        ensure!(
+            self.feed
+                .quorum_member()
+                .is_none_or(|peer| peer == &self.replica),
+            "authenticated WAL destination differs from the quorum member"
+        );
         let (after, limit) = self.feed.next_read();
-        let mut page = self
+        let page = self
             .transport
             .read_page(&self.replica, after, limit, deadline(READ_TIMEOUT))
             .await
@@ -193,18 +192,6 @@ impl IntentPump {
             ),
             "invalid receipt WAL page"
         );
-        if self.intents_only {
-            // After validating the entire page, skip ordinary non-intents
-            // so they don't look like grant failures. Leave unknown types
-            // (including test-profile records) to the profile-aware verifier.
-            // The restricted grant set independently forbids any outcome.
-            page.records.retain(|record| {
-                matches!(
-                    StatementKind::from_payload_type(&record.envelope.payload_type),
-                    Some(StatementKind::DispatchIntent) | None
-                )
-            });
-        }
         let report = self
             .endpoint
             .apply_intent_page(&mut self.feed, page, self.clock.now())

@@ -288,7 +288,7 @@ fn export(root: &Path, release: &str, namespace: &str) {
                         "replay":"single_replica_memory", "request_timeout_ms":2000,
                         "receipt_wal":{"replicas":peers,"quorum":2,"node_key":"/etc/tatarusgate/tokend/node.key","node_chain":"/etc/tatarusgate/tokend/node-chain.json","deadline_ms":1000},
                         "revocation":{"host":format!("{release}-revocation"),"port":7100,"authority":revocation,"cluster":CLUSTER,"entry_key":"/etc/tatarusgate/tokend/revocation-entry.pub","freshness_key":"/etc/tatarusgate/tokend/revocation-freshness.pub"},
-                        "intent_feed":{"replica":peers[0],"grants":[{"workload":engine(),"kinds":["task_grant","dispatch_intent","dispatch_outcome"]},{"workload":token_service_id(),"kinds":["mint_record","approval_use"]}],"poll_ms":100}
+                        "intent_feed":{"replica":peers[0],"all_replicas":true,"grants":[{"workload":engine(),"kinds":["task_grant","dispatch_intent","dispatch_outcome"]},{"workload":token_service_id(),"kinds":["mint_record","approval_use"]}],"poll_ms":100}
                     }),
                 );
             }

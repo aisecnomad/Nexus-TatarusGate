@@ -73,7 +73,11 @@ The commissioning fixture enables it. Verify the grants and mTLS identity on
 each replica. With the single-reader default, losing the selected replica
 prevents new exchanges ([TD20](../kernel/known-limits.md#tatarus-tokend)).
 Use fresh operations during each outage and measure each replica separately.
-A healthy feed alone cannot establish that the route kept its write quorum.
+The Token Service counts distinct matching copies of each signed intent
+and outcome. Repeated observations from one member count once. An existing
+record may have too few reachable copies after a second failure or before
+repair. Check both the writer acknowledgements and the authenticated reader
+observations. A historical observation cannot establish current availability.
 
 A deployment that sets `securityAdaptersConfig` needs four more. One in evaluation
 mode must leave them out. The [cluster record](qualify-release-1a.md#the-cluster-record)

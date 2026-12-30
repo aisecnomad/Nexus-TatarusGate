@@ -98,8 +98,10 @@ restoring an old counter value would lose replay protection.
    A restart forgets these nonces. Signed cumulative limits require
    [PostgreSQL replay storage](how-to/token-proof-replay.md).
 4. Match `intent_feed.replica` to one entry in `receipt_wal.replicas`
-   by host, port and SPIFFE identity. Match the feed's grants to the
-   replica's signed access document. The processor node identity writes
+   by host, port and SPIFFE identity. For multiple readers set
+   `intent_feed.all_replicas` to true and match the feed's grants to the
+   signed access document of every member. Match the write quorum when
+   checking the observed copies of each intent and outcome. The processor node identity writes
    `dispatch_intent`. Enroll the separate Envoy client identity as a
    forwarding gateway in the signed entry catalog.
 

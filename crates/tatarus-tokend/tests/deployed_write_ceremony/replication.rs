@@ -111,21 +111,34 @@ fn duplicate_and_conflicting_intents_at_different_positions_share_one_decision()
         next_after: position,
         last_position: position,
     };
-    let mut first = IntentFeed::new((*f.roots).clone(), reader_access(&f));
-    let mut second = first.clone().starting_after(7);
-    let mut third = first.clone();
-    assert_eq!(
-        first
-            .apply_page(page(1, &signed), &mut service, f.now)
-            .unwrap()
-            .intents_stored,
-        1
-    );
+    let member = |port| ReplicaSpec {
+        address: Address::new("127.0.0.1", port).unwrap(),
+        identity: spiffe("tatarus-system", &format!("wal-{port}")),
+    };
+    let peers = [member(7001), member(7002), member(7003)];
+    let quorum = tatarus_wal::client::QuorumSet::new(peers.to_vec(), 2).unwrap();
+    let feed = |peer: &ReplicaSpec| {
+        IntentFeed::for_quorum_member((*f.roots).clone(), reader_access(&f), &quorum, peer)
+    };
+    let mut other = member(7004);
+    assert!(feed(&other).is_none());
+    other.identity = peers[0].identity.clone();
+    assert!(feed(&other).is_none());
+    let [mut first, mut second, mut third] = peers.each_ref().map(|peer| feed(peer).unwrap());
+    second = second.starting_after(7);
+    for position in 1..=2 {
+        let report = first
+            .apply_page(page(position, &signed), &mut service, f.now)
+            .unwrap();
+        assert_eq!(report.pending_quorum, 1);
+        assert_eq!(report.intents_stored, 0);
+        assert!(!service.holds_intent(&intent.operation_id, signed.digest()));
+    }
     assert_eq!(
         second
             .apply_page(page(8, &signed), &mut service, f.now)
             .unwrap()
-            .intents_already_held,
+            .intents_stored,
         1
     );
     assert!(
@@ -133,7 +146,7 @@ fn duplicate_and_conflicting_intents_at_different_positions_share_one_decision()
             .apply_page(page(7, &signed), &mut service, f.now)
             .is_err()
     );
-    assert_eq!((first.cursor(), second.cursor(), third.cursor()), (1, 8, 0));
+    assert_eq!((first.cursor(), second.cursor(), third.cursor()), (2, 8, 0));
     assert!(service.holds_intent(&intent.operation_id, signed.digest()));
     let conflicting = sign(
         &f,
@@ -148,7 +161,7 @@ fn duplicate_and_conflicting_intents_at_different_positions_share_one_decision()
     assert_eq!(refused.intents_refused.len(), 1);
     // A subsequent copy of the original cannot clear the contradiction.
     first
-        .apply_page(page(2, &signed), &mut service, f.now)
+        .apply_page(page(3, &signed), &mut service, f.now)
         .unwrap();
     assert!(!service.holds_intent(&intent.operation_id, signed.digest()));
     assert!(!service.holds_intent(&intent.operation_id, conflicting.digest()));
@@ -228,9 +241,6 @@ async fn with_failed_member(failed: usize) {
     .require_access_document(1, sha256(b"wal-access-v1"));
     let mut intent = read_intent(&f, &root.txn);
     let record = sign(&f, &intent);
-    let receipt = writer.append(&record).await.unwrap();
-    assert_eq!(receipt.acks().len(), 2);
-    assert_eq!(receipt.digest(), record.digest());
     let (gateway, _) =
         f.identity_source(&f.gateway, Some(&PodUid::parse("pod-gw-1").unwrap()), clock);
     let client = Client::new(gateway);
@@ -266,6 +276,39 @@ async fn with_failed_member(failed: usize) {
         )
         .await
     };
+    if failed == 0 {
+        // A partial write on one live member must not authorize an exchange,
+        // even when two members are available to acknowledge a mint.
+        let partial = WalClient::with_deadline(
+            Replication::single(members[1].clone()),
+            transport.clone(),
+            Duration::from_secs(1),
+        )
+        .require_access_document(1, sha256(b"wal-access-v1"));
+        partial.append(&record).await.unwrap();
+        let (status, body) =
+            tokio::time::timeout(Duration::from_secs(3), exchange(record.digest()))
+                .await
+                .unwrap();
+        assert!(!status.is_success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["reason"],
+            "overloaded"
+        );
+        for (index, expected) in [(1, 2), (2, 1)] {
+            let page = transport
+                .read_page(&members[index], 0, 10, read_deadline())
+                .await
+                .unwrap();
+            assert_eq!(
+                page.last_position, expected,
+                "minority record must not mint"
+            );
+        }
+    }
+    let receipt = writer.append(&record).await.unwrap();
+    assert_eq!(receipt.acks().len(), 2);
+    assert_eq!(receipt.digest(), record.digest());
     if failed == 1 {
         // This is a real WAL peer with a valid certificate from the same CA,
         // but the identity does not belong to this slot.

@@ -1227,19 +1227,10 @@ impl FeedFiles {
         })
     }
 
-    fn grants_for(&self, peer: &PeerFiles) -> WalAccess {
-        // A verified intent still has to match the gateway's operation and
-        // digest. An outcome can release a reservation by operation alone.
-        // Never extend that authority to a newly observed, possibly orphaned
-        // copy. If the selected log is down the reservation stays held.
+    fn grants(&self) -> WalAccess {
         let mut grants = WalAccess::new();
         for grant in &self.grants {
-            if peer == &self.replica {
-                grants = grants.allow_writer(grant.workload.clone(), grant.kinds.iter().copied());
-            } else if grant.kinds.contains(&StatementKind::DispatchIntent) {
-                grants =
-                    grants.allow_writer(grant.workload.clone(), [StatementKind::DispatchIntent]);
-            }
+            grants = grants.allow_writer(grant.workload.clone(), grant.kinds.iter().copied());
         }
         grants
     }
@@ -1254,23 +1245,35 @@ impl FeedFiles {
         profile: WalProfile,
     ) -> Result<Vec<IntentPump>> {
         let poll = Duration::from_millis(self.poll_ms.unwrap_or(DEFAULT_FEED_POLL_MS));
-        // A cursor is local to one log. Only the endpoint's operation and
-        // digest registry is shared. Seeing a copy is not a quorum receipt.
+        // The mTLS peer, the read quorum and the write membership all
+        // come from the same validated configuration.
+        let replication = wal.replication()?;
         self.targets(wal)?
             .iter()
-            .map(|peer| {
-                let feed =
-                    tatarus_token_service::IntentFeed::new(roots.clone(), self.grants_for(peer))
-                        .with_profile(profile);
+            .map(|target| {
+                let peer = target.replica()?;
+                let feed = match &replication {
+                    Replication::Quorum(members) if self.all_replicas => {
+                        tatarus_token_service::IntentFeed::for_quorum_member(
+                            roots.clone(),
+                            self.grants(),
+                            members,
+                            &peer,
+                        )
+                        .context("intent reader missing from WAL membership")?
+                    }
+                    Replication::Single(_) | Replication::Quorum(_) => {
+                        tatarus_token_service::IntentFeed::new(roots.clone(), self.grants())
+                    }
+                };
                 Ok(IntentPump::new(
                     transport.clone(),
-                    peer.replica()?,
-                    feed,
+                    peer,
+                    feed.with_profile(profile),
                     endpoint.clone(),
                     clock.clone(),
                     poll,
-                )
-                .with_intents_only(peer != &self.replica))
+                ))
             })
             .collect()
     }
@@ -1369,7 +1372,7 @@ mod tests {
     }
 
     #[test]
-    fn additional_readers_cannot_release_reservations_or_add_intent_writers() {
+    fn quorum_readers_preserve_the_grants_for_each_kind_of_statement() {
         let wal = wal(3, Some(2));
         let feed: FeedFiles = serde_json::from_value(json!({
             "replica": {"host": "127.0.0.1", "port": 7001,
@@ -1385,16 +1388,12 @@ mod tests {
         .unwrap();
         let processor = &feed.grants[0].workload;
         let other = &feed.grants[1].workload;
-        for (index, peer) in feed.targets(&wal).unwrap().iter().enumerate() {
-            let grants = feed.grants_for(peer);
-            assert!(grants.may_write_kind(processor, StatementKind::DispatchIntent));
-            assert!(!grants.may_write_kind(other, StatementKind::DispatchIntent));
-            for writer in [processor, other] {
-                assert_eq!(
-                    grants.may_write_kind(writer, StatementKind::DispatchOutcome),
-                    index == 1
-                );
-            }
+        assert_eq!(feed.targets(&wal).unwrap().len(), 3);
+        let grants = feed.grants();
+        assert!(grants.may_write_kind(processor, StatementKind::DispatchIntent));
+        assert!(!grants.may_write_kind(other, StatementKind::DispatchIntent));
+        for writer in [processor, other] {
+            assert!(grants.may_write_kind(writer, StatementKind::DispatchOutcome));
         }
     }
 

@@ -3,16 +3,19 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tatarus_core::{BackendName, Jti, OperationId, Sha256Digest, Subject, Txn, UnixMillis};
+use tatarus_core::{
+    BackendName, Jti, OperationId, Sha256Digest, SpiffeId, Subject, Txn, UnixMillis,
+};
 use tatarus_registry::StateIsolation;
 use tatarus_token::{Intent, Lineage, Standing, TreeRecord, Version};
+use tatarus_wal::client::MAX_REPLICAS;
 use tatarus_wal::reconcile::Attested;
 use tatarus_wal::server::MAX_STATEMENT_SKEW;
 use tatarus_wal::statement::{DispatchIntent, DispatchOutcome};
 
 use super::{
-    HeldIntent, IntentDecision, IssuedTokenMeta, MintError, MintedToken, OfferedIntent,
-    PodBindingChange, PodBindingRecord, PodBindingState, Takeback, TokenService,
+    HeldIntent, IntentDecision, IntentWitnesses, IssuedTokenMeta, MintError, MintedToken,
+    OfferedIntent, PodBindingChange, PodBindingRecord, PodBindingState, Takeback, TokenService,
     TransactionalStore, Withdrawn,
 };
 
@@ -84,6 +87,27 @@ pub(super) fn contradiction_kept_until(now: UnixMillis) -> UnixMillis {
     now.plus(MAX_STATEMENT_SKEW)
         .plus(MAX_INTENT_CALL_WINDOW)
         .plus(MAX_INTENT_CALL_WINDOW)
+}
+
+impl IntentWitnesses {
+    fn confirmed(&self) -> bool {
+        self.pending.is_none()
+    }
+
+    fn observe(&mut self, replica: &SpiffeId) -> Option<IntentRegistration> {
+        let Some(holders) = &mut self.pending else {
+            return Some(IntentRegistration::AlreadyHeld);
+        };
+        if holders.contains(replica) {
+            return None;
+        }
+        if holders.len().saturating_add(1) == self.quorum {
+            self.pending = None;
+            return Some(IntentRegistration::Stored);
+        }
+        holders.push(replica.clone());
+        None
+    }
 }
 
 impl TransactionalStore {
@@ -163,6 +187,22 @@ impl TransactionalStore {
         now: UnixMillis,
         capacity: usize,
     ) -> Result<IntentRegistration, IntentRefused> {
+        self.hold_observation(offered, now, capacity, None)?
+            .ok_or(IntentRefused::Conflicting)
+    }
+
+    /// A provisional intent occupies the same slot as a confirmed one. Never
+    /// expose a single observation while updating votes, even on conflicts.
+    pub(super) fn hold_observation(
+        &mut self,
+        offered: OfferedIntent,
+        now: UnixMillis,
+        capacity: usize,
+        witness: Option<(&SpiffeId, usize)>,
+    ) -> Result<Option<IntentRegistration>, IntentRefused> {
+        if witness.is_some_and(|(_, quorum)| !(2..=MAX_REPLICAS).contains(&quorum)) {
+            return Err(IntentRefused::InvalidQuorum);
+        }
         while self
             .intents_forgotten_at
             .first()
@@ -182,7 +222,11 @@ impl TransactionalStore {
         } = offered;
         let expired = intent.call_deadline <= now;
         if let Some(held) = self.intents.get_mut(&intent.operation) {
-            if held.record != record {
+            // Changing the threshold or switching to a direct reader cannot
+            // complete an earlier quorum or keep a prior decision usable.
+            if held.record != record
+                || held.witnesses.as_ref().map(|w| w.quorum) != witness.map(|(_, quorum)| quorum)
+            {
                 held.contradicted = true;
                 let keep_until = contradiction_kept_until(now);
                 if keep_until > held.forgotten_at {
@@ -196,9 +240,11 @@ impl TransactionalStore {
             return if held.contradicted {
                 Err(IntentRefused::Conflicting)
             } else if expired {
-                Ok(IntentRegistration::Expired)
+                Ok(Some(IntentRegistration::Expired))
+            } else if let (Some(votes), Some((replica, _))) = (&mut held.witnesses, witness) {
+                Ok(votes.observe(replica))
             } else {
-                Ok(IntentRegistration::AlreadyHeld)
+                Ok(Some(IntentRegistration::AlreadyHeld))
             };
         }
         let no_such_window = intent.call_deadline <= written_at
@@ -209,7 +255,7 @@ impl TransactionalStore {
         }
         let forgotten_at = intent.call_deadline.plus(MAX_INTENT_CALL_WINDOW);
         if forgotten_at <= now {
-            return Ok(IntentRegistration::Expired);
+            return Ok(Some(IntentRegistration::Expired));
         }
         if self.intents.len() >= capacity {
             return Err(IntentRefused::Full);
@@ -224,25 +270,35 @@ impl TransactionalStore {
                 backend,
                 tool,
                 record,
+                witnesses: witness.map(|(replica, quorum)| IntentWitnesses {
+                    quorum,
+                    pending: Some(vec![replica.clone()]),
+                }),
                 contradicted: false,
                 minted: false,
                 forgotten_at,
             },
         );
         Ok(if expired {
-            IntentRegistration::Expired
+            Some(IntentRegistration::Expired)
+        } else if witness.is_some() {
+            None
         } else {
-            IntentRegistration::Stored
+            Some(IntentRegistration::Stored)
         })
     }
 
-    /// The intent a mint for `operation` is checked against: the one on record, unless a
+    /// The intent a mint for `operation` is checked against: the confirmed record, unless a
     /// second record was read for the operation. "When two different ones are written for
     /// `operation`, the reader gives neither" ([`MintPorts::read_intent`]).
     pub(super) fn intent_for(&self, operation: &OperationId) -> Option<&HeldIntent> {
-        self.intents
-            .get(operation)
-            .filter(|held| !held.contradicted)
+        self.intents.get(operation).filter(|held| {
+            !held.contradicted
+                && held
+                    .witnesses
+                    .as_ref()
+                    .is_none_or(IntentWitnesses::confirmed)
+        })
     }
 
     /// Drops every tree that has ended by `now`, with the lineage records of its tokens, and
@@ -315,12 +371,54 @@ pub enum IntentRegistration {
 /// Why [`TransactionalStore::hold_intent`] did not take an intent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum IntentRefused {
-    /// Two records were read for the operation: this one and another.
+    /// The operation has conflicting records or incompatible reader settings.
     Conflicting,
+    /// The required number of witnesses is outside the WAL's quorum bounds.
+    InvalidQuorum,
     /// The record's call window is one no enforcement point writes.
     OutsideCallWindow,
     /// As many intents are on record as the service keeps.
     Full,
+}
+
+impl IntentRefused {
+    fn for_operation(self, operation: &OperationId) -> MintError {
+        match self {
+            Self::Conflicting => MintError::ConflictingIntent(operation.clone()),
+            Self::OutsideCallWindow => MintError::IntentOutsideCallWindow(operation.clone()),
+            Self::Full => MintError::TooManyIntents(operation.clone()),
+            Self::InvalidQuorum => MintError::InvalidParameter("intent quorum"),
+        }
+    }
+}
+
+impl From<&Attested<DispatchIntent>> for OfferedIntent {
+    fn from(intent: &Attested<DispatchIntent>) -> Self {
+        let statement = intent.statement();
+        Self {
+            decision: IntentDecision {
+                tool_pin: statement.tool_pin,
+                idempotency_key_digest: statement.idempotency_key_digest,
+                registry_version: statement.registry_version,
+                policy_bundle_versions: statement.policy_bundle_versions.as_map().clone(),
+            },
+            intent: Intent {
+                operation: statement.operation_id.clone(),
+                txn: statement.txn.clone(),
+                sub: statement.sub.clone(),
+                actor: statement.actor.clone(),
+                target: statement.target.clone(),
+                request: statement.request_digest,
+                high_impact: statement.high_impact,
+                call_deadline: statement.call_deadline,
+                approval: statement.approval_h,
+            },
+            backend: statement.backend.clone(),
+            tool: statement.tool.clone(),
+            record: intent.digest(),
+            written_at: statement.time,
+        }
+    }
 }
 
 /// What became of a dispatch outcome offered to [`TokenService::register_durable_outcome`].
@@ -351,7 +449,8 @@ pub struct StoreSize {
     pub trees: usize,
     /// Lineage records, one for each token of those trees.
     pub lineages: usize,
-    /// Dispatch intents on record: those of calls whose deadline has not passed, those kept
+    /// Dispatch intents on record, including provisional observations: those of calls
+    /// whose deadline has not passed, those kept
     /// for one call window after it so that a second intent for their operation is refused,
     /// and those of operations that two records were read for, which are kept longer. At
     /// most [`MAX_INTENTS_ON_RECORD`].
@@ -397,9 +496,10 @@ impl TokenService {
             return;
         };
         let id = &charge.operation_id;
-        let Some(keys) = self.store.reserved_ops.get(id) else {
+        let Some(reserved) = self.store.reserved_ops.get_mut(id) else {
             return;
         };
+        let keys = &reserved.keys;
         // Both reservations must still be provisional. An attested outcome
         // received during the database wait takes precedence over cleanup.
         if keys.len() != 2
@@ -418,6 +518,7 @@ impl TokenService {
                 *version = Version(version.0.saturating_add(1));
             }
         }
+        reserved.finish();
     }
 
     /// Takes back a mint whose record could not be made durable, so that a token that was never
@@ -622,38 +723,29 @@ impl TokenService {
         intent: &Attested<DispatchIntent>,
         now: UnixMillis,
     ) -> Result<IntentRegistration, MintError> {
-        let statement = intent.statement();
-        let operation = || statement.operation_id.clone();
-        let offered = OfferedIntent {
-            decision: IntentDecision {
-                tool_pin: statement.tool_pin,
-                idempotency_key_digest: statement.idempotency_key_digest,
-                registry_version: statement.registry_version,
-                policy_bundle_versions: statement.policy_bundle_versions.as_map().clone(),
-            },
-            intent: Intent {
-                operation: operation(),
-                txn: statement.txn.clone(),
-                sub: statement.sub.clone(),
-                actor: statement.actor.clone(),
-                target: statement.target.clone(),
-                request: statement.request_digest,
-                high_impact: statement.high_impact,
-                call_deadline: statement.call_deadline,
-                approval: statement.approval_h,
-            },
-            backend: statement.backend.clone(),
-            tool: statement.tool.clone(),
-            record: intent.digest(),
-            written_at: statement.time,
-        };
         self.store
-            .hold_intent(offered, now, self.intent_capacity)
-            .map_err(|refused| match refused {
-                IntentRefused::Conflicting => MintError::ConflictingIntent(operation()),
-                IntentRefused::OutsideCallWindow => MintError::IntentOutsideCallWindow(operation()),
-                IntentRefused::Full => MintError::TooManyIntents(operation()),
-            })
+            .hold_intent(intent.into(), now, self.intent_capacity)
+            .map_err(|error| error.for_operation(&intent.statement().operation_id))
+    }
+
+    /// Count one authenticated replica of the configured WAL. The caller pairs
+    /// this identity with its own verified page and the fixed write quorum.
+    /// Pending observations occupy normal intent capacity but grant no mint.
+    pub(crate) fn register_replica_intent(
+        &mut self,
+        intent: &Attested<DispatchIntent>,
+        now: UnixMillis,
+        replica: &SpiffeId,
+        quorum: usize,
+    ) -> Result<Option<IntentRegistration>, MintError> {
+        self.store
+            .hold_observation(
+                intent.into(),
+                now,
+                self.intent_capacity,
+                Some((replica, quorum)),
+            )
+            .map_err(|error| error.for_operation(&intent.statement().operation_id))
     }
 
     /// Whether the verified feed has delivered this exact WAL record without
@@ -680,23 +772,33 @@ impl TokenService {
     /// released one reported committed) changes nothing: the reservations stand as they
     /// were, and count where either record says the call spent. An outcome for an operation
     /// that reserved nothing changes nothing either. Repeating an outcome is idempotent.
+    /// A mint made from a quorum of replicas also requires that quorum to settle.
+    /// This single-reader method cannot move such a reservation.
     ///
     /// [`register_durable_intent`]: TokenService::register_durable_intent
     pub fn register_durable_outcome(
         &mut self,
         outcome: &Attested<DispatchOutcome>,
     ) -> OutcomeRegistration {
-        let statement = outcome.statement();
+        self.store
+            .observe_outcome(outcome.statement(), None)
+            .unwrap_or(OutcomeRegistration::Contradicted)
+    }
+}
+
+impl TransactionalStore {
+    pub(super) fn apply_outcome(&mut self, statement: &DispatchOutcome) -> OutcomeRegistration {
         let operation = &statement.operation_id;
-        let Some(keys) = self.store.reserved_ops.get(operation) else {
+        let Some(reserved) = self.reserved_ops.get_mut(operation) else {
             return OutcomeRegistration::NoReservation;
         };
         // Every reservation an operation made stands the same way: they are made together,
         // in one commit, and moved together here. The first found says where they stand; a
         // released one was dropped, so none found means the call spent nothing.
-        let standing = keys
+        let standing = reserved
+            .keys
             .iter()
-            .filter_map(|key| self.store.totals.get(key))
+            .filter_map(|key| self.totals.get(key))
             .flat_map(|(reservations, _)| reservations.iter())
             .find(|reservation| reservation.operation == *operation)
             .map(|reservation| reservation.standing)
@@ -704,8 +806,11 @@ impl TokenService {
         let Some(next) = standing.after(statement.outcome) else {
             return OutcomeRegistration::Contradicted;
         };
-        for key in keys {
-            if let Some((reservations, _)) = self.store.totals.get_mut(key) {
+        if matches!(next, Standing::Committed | Standing::Released) {
+            reserved.finish();
+        }
+        for key in &reserved.keys {
+            if let Some((reservations, _)) = self.totals.get_mut(key) {
                 if next.counts() {
                     for reservation in reservations
                         .iter_mut()
