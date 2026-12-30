@@ -534,22 +534,21 @@ mod cli_tests {
             "9443",
         ])
         .unwrap();
-        match args.command {
-            Command::CheckSocket {
-                paths,
-                tcp_loopback_port,
-            } => {
-                assert_eq!(
-                    paths,
-                    [
-                        PathBuf::from("/run/opa.sock"),
-                        PathBuf::from("/run/ledger.sock")
-                    ]
-                );
-                assert_eq!(tcp_loopback_port, Some(9443));
-            }
-            _ => panic!("expected check-socket"),
-        }
+        let Command::CheckSocket {
+            paths,
+            tcp_loopback_port,
+        } = args.command
+        else {
+            panic!("expected check-socket");
+        };
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from("/run/opa.sock"),
+                PathBuf::from("/run/ledger.sock")
+            ]
+        );
+        assert_eq!(tcp_loopback_port, Some(9443));
         assert!(Args::try_parse_from(["tatarusctl", "check-socket"]).is_err());
     }
 }
