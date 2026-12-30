@@ -211,7 +211,7 @@ Use separate receipt and revocation keys. Receipt callers supply opaque identifi
 - **Stale sockets**. Confirm the authority is stopped, then remove `subscribe.sock`, `pull.sock`, and `operator.sock` before restarting.
 - **Receipt verification failure**. Retain the original spool and expected head. The verifier checks signatures and continuity. Checking completeness requires an independently retained head.
 - **Resume a receipt writer**. Pass the last trusted head to `tatarusctl receipt-append --checkpoint FILE`. The writer checks the checkpoint and remaining chain under the write lock and refuses to create a missing spool. For an exact tip, use `receipt-verify --expected-head FILE`.
-- **Capacity**. Journal: 10,000 entries (V22/V23 reserves 2,000 for operator kills, caps IdP entries at 1,000/tenant). Spool: 100,000 receipts. Service bounds socket frames, I/O time, and concurrency.
+- **Capacity**. Journal: 65,536 entries (V22/V23 keeps the automated lifetime pool at 8,000, reserves the remaining 57,536 from automated writes for operator kills, and caps IdP entries at 1,000/tenant); records are not reclaimed. Spool: 100,000 receipts. Service bounds socket frames, I/O time, and concurrency.
 
 ## Upstream baseline
 

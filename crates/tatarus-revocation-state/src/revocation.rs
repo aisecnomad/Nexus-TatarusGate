@@ -30,9 +30,18 @@ const RECORD_DOMAIN: &str = "nexus-tatarusgate/revocation-entry/v1";
 const HEARTBEAT_DOMAIN: &str = "nexus-tatarusgate/revocation-heartbeat/v1";
 const ACK_DOMAIN: &str = "nexus-tatarusgate/revocation-ack/v1";
 /// Maximum total signed revocation records retained in one local journal.
-pub const MAX_ENTRIES: usize = 10_000;
-/// Default journal slots reserved exclusively for manual operator kills (V22).
-pub const DEFAULT_OPERATOR_RESERVE: usize = 2_000;
+///
+/// A fresh journal has room for the 43,200 distinct commits in a thirty-day,
+/// one-per-minute qualification series, the unchanged 8,000 automated pool,
+/// and 2,000 further operator kills. Drill kills use operator origin and can
+/// consume the operator reserve; a qualification run must verify its starting
+/// headroom and monitor concurrent writes.
+/// Records are never reclaimed.
+pub const MAX_ENTRIES: usize = 65_536;
+/// Default lifetime slots for automated writes, unchanged by the larger journal.
+pub const DEFAULT_AUTOMATED_POOL: usize = 8_000;
+/// Default journal slots reserved from automated writes for manual operator kills (V22).
+pub const DEFAULT_OPERATOR_RESERVE: usize = MAX_ENTRIES - DEFAULT_AUTOMATED_POOL;
 /// Default per-tenant cap on automated revocation entries (V22).
 pub const DEFAULT_PER_TENANT_AUTOMATED_CAP: usize = 1_000;
 /// Automated quota at or above this share of the pool, or of one tenant's cap, is alerted.
@@ -59,7 +68,7 @@ pub struct AuthorityCapacity {
 }
 
 impl AuthorityCapacity {
-    /// Production default capacity: 10,000 total, 2,000 operator-reserved, 1,000 per-tenant automated cap.
+    /// Production default capacity: 65,536 total, 8,000 automated, 1,000 per-tenant automated cap.
     pub const DEFAULT: Self = Self {
         max_entries: MAX_ENTRIES,
         operator_reserve: DEFAULT_OPERATOR_RESERVE,
@@ -566,6 +575,10 @@ pub struct Authority {
     freshness_key: SigningKey,
     capacity: AuthorityCapacity,
     entries: Vec<Record<Kill>>,
+    // Only automated records are needed for lifetime pool and tenant occupancy
+    // accounting. A long operator drill series must not make every automated
+    // admission scan all 65,536 journal entries.
+    automated_entries: Vec<(usize, Kill)>,
     revoked: HashMap<Selector, SelectorState>,
 }
 
@@ -727,6 +740,7 @@ impl Authority {
             );
         }
         let mut entries = Vec::new();
+        let mut automated_entries = Vec::new();
         let mut revoked: HashMap<Selector, SelectorState> = HashMap::new();
         let journal = Journal::open(
             path,
@@ -741,6 +755,9 @@ impl Authority {
                     .map(|state| state.effective);
                 let next = next_effective_kill(existing, &record.body.payload)?;
                 let record_index = entries.len();
+                if record.body.payload.origin == KillOrigin::Automated {
+                    automated_entries.push((record_index, record.body.payload.clone()));
+                }
                 revoked.insert(
                     record.body.payload.selector.clone(),
                     SelectorState {
@@ -764,6 +781,7 @@ impl Authority {
             freshness_key,
             capacity,
             entries,
+            automated_entries,
             revoked,
         })
     }
@@ -788,12 +806,10 @@ impl Authority {
     /// real journal rows. The reserve must survive a restart and logout churn.
     #[must_use]
     pub fn remaining_automated_pool_slots(&self) -> usize {
-        let written = self
-            .entries
-            .iter()
-            .filter(|entry| entry.body.payload.origin == KillOrigin::Automated)
-            .count();
-        let pool = self.capacity.automated_pool_limit().saturating_sub(written);
+        let pool = self
+            .capacity
+            .automated_pool_limit()
+            .saturating_sub(self.automated_entries.len());
         self.remaining_operator_slots().min(pool)
     }
 
@@ -834,13 +850,11 @@ impl Authority {
     /// and, for a session cutoff, one a live tree could still be under.
     fn automated_occupancy(&self, now_ms: u64) -> HashMap<String, usize> {
         let mut by_tenant: HashMap<String, usize> = HashMap::new();
-        for (index, record) in self.entries.iter().enumerate() {
-            if !self.occupies_automated_slot(index, &record.body.payload, now_ms) {
+        for (index, kill) in &self.automated_entries {
+            if !self.occupies_automated_slot(*index, kill, now_ms) {
                 continue;
             }
-            let count = by_tenant
-                .entry(record.body.payload.selector.tenant.clone())
-                .or_insert(0);
+            let count = by_tenant.entry(kill.selector.tenant.clone()).or_insert(0);
             *count = count.saturating_add(1);
         }
         by_tenant
@@ -954,6 +968,10 @@ impl Authority {
         };
         let (record, committed_at) = self.journal.append_with_timing(kill, measure)?;
         let record_index = self.entries.len();
+        if record.body.payload.origin == KillOrigin::Automated {
+            self.automated_entries
+                .push((record_index, record.body.payload.clone()));
+        }
         self.revoked.insert(
             record.body.payload.selector.clone(),
             SelectorState {

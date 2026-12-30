@@ -16,7 +16,7 @@ from read_smoke import TXN
 
 MINUTE_NS = 60_000_000_000
 MAX_DRIFT_NS = 1_000_000_000
-MAX_ENTRIES = 10_000  # tatarus_revocation_state::revocation::MAX_ENTRIES
+MAX_ENTRIES = 65_536  # tatarus_revocation_state::revocation::MAX_ENTRIES
 CLUSTER = "local-drill"
 REFUSED = "transaction revocation acknowledgement refused"
 TIMING_REFUSED = "revocation drill timing is missing or invalid"

@@ -9,6 +9,44 @@ backend arrival records. Keep a synchronized time source and document clock
 error, in-flight work, the route deadline and whether a backend operation can
 be cancelled. A local CLI denial measurement alone cannot establish RC-6.
 
+## Check journal headroom and subscriber versions
+
+The revocation journal now accepts at most 65,536 signed entries. Automated
+writes still have an 8,000-entry lifetime pool; raising the total bound did not
+expand that quota. The production series needs 43,200 distinct commits. Budget
+all 8,000 possible automated writes and at least 2,000 further operator kills:
+before the first drill, a conservative verified head is **at most 12,336**
+(`65,536 − 43,200 − 8,000 − 2,000`). Reduce that starting bound if the plan
+expects more non-drill operator writes. A test-environment series needs 60
+commits. A covered or repeated kill does not append and cannot fill a minute.
+
+Use `tatarusctl revocation-checkpoint` with the commissioned authority's Unix
+socket, cluster and pinned entry and freshness public keys to obtain a verified
+`sequence` and `hash`. Pass the independently retained prior head with
+`--checkpoint` when one exists. Preserve the output separately. For a newly
+initialized empty journal, the head is zero by construction; this command
+returns a head only after the first signed entry. Subtract the verified
+sequence from 65,536 and record the calculation in the reviewed collection
+plan. Repeat the check during the series and alert well before the remaining
+slots reach the number of minutes left plus the 8,000 automated and 2,000
+additional operator writes budgeted above. The
+collector itself does not check journal capacity.
+
+Drills issued through `tatarusctl kill` have **operator origin**. They consume
+the same finite slots as emergency kills, including the 57,536 slots protected
+from automated writes. The arithmetic above is a preflight budget, not a
+separate quota enforced by the authority. Do not replace a journal to make
+room: the replacement would omit old kills.
+
+Upgrade every authority, subscriber and operator CLI to the 65,536-entry build
+**before** the journal reaches sequence 10,001. The previous build's replicas reject a
+record beyond 10,000 and withhold freshness; a mixed-version fleet cannot
+complete the series. Verify that each upgraded subscriber has replayed the
+complete signed history and has a fresh heartbeat before advancing beyond
+the old limit. The new build accepts retained heads from the old range, but
+this is not a tested zero-downtime rolling upgrade. A restart still replays
+the whole journal, so measure startup time and memory on the chosen nodes.
+
 ## Start a series
 
 Use Python 3.12 with the [traceability dependencies](../../tools/ci/requirements-traceability.txt)
