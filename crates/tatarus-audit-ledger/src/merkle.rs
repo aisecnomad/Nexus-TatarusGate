@@ -173,6 +173,13 @@ impl MerkleTree {
         self.leaf_hashes.pop()
     }
 
+    /// Shrinks the tree back to `len` leaves when rolling back an uncommitted batch.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        if len < self.leaf_hashes.len() {
+            self.leaf_hashes.truncate(len);
+        }
+    }
+
     /// Current number of leaves in the tree.
     #[must_use]
     pub fn len(&self) -> u64 {

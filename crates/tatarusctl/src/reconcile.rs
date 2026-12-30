@@ -40,7 +40,9 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 pub(crate) const CONFIG_LIMIT: usize = 64 * 1024;
-const STREAM_LIMIT: usize = 16 * 1024 * 1024;
+const STREAM_LIMIT: usize = crate::receipt_ledger::MAX_EXPORT_BYTES;
+const STREAM_EVENTS_LIMIT: usize = crate::receipt_ledger::MAX_EXPORT_EVENTS;
+const STREAM_NODE_LIMIT: usize = 16_000_000;
 const REPORT_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(clap::Args)]
@@ -601,8 +603,14 @@ fn receipt_ledger(
     roots: &TrustRoots,
     now: tatarus_core::UnixMillis,
 ) -> Result<(AuditLedger, ReceiptCounts)> {
-    let events: Vec<ReceiptEvent> = json(path, STREAM_LIMIT)?;
-    ensure!(events.len() <= 10_000, "receipt stream exceeds event limit");
+    let events: Vec<ReceiptEvent> = parse_as(
+        &read(path, STREAM_LIMIT)?,
+        &Limits::new(STREAM_LIMIT, 32, STREAM_NODE_LIMIT),
+    )?;
+    ensure!(
+        events.len() <= STREAM_EVENTS_LIMIT,
+        "receipt stream exceeds event limit"
+    );
     let mut ledger = AuditLedger::new(identity);
     let mut counts = ReceiptCounts::default();
     for event in events {

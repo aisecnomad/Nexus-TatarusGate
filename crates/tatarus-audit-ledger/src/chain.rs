@@ -1274,6 +1274,14 @@ fn verified_entry_of(receipt: &VerifiedStoredReceipt) -> Result<VerifiedEntry, L
     ))
 }
 
+/// Compact O(1) rollback bookmark for a single replica stream in [`AuditLedger`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamCheckpoint {
+    receipts_len: usize,
+    checkpoints_len: usize,
+    stream_state: NodeStreamState,
+}
+
 #[derive(Debug, Clone)]
 struct NodeLedgerState {
     enrolled_at: UnixMillis,
@@ -2226,6 +2234,104 @@ impl AuditLedger {
     pub fn close_stream_flushed(&mut self, node_id: &SpiffeId) -> Result<(), LedgerError> {
         let instance = self.resolve_single_instance(node_id)?;
         self.close_stream_flushed_instance(&instance)
+    }
+
+    /// Captures an O(1) rollback bookmark for `instance` without cloning receipts,
+    /// checkpoints, or Merkle leaves.
+    #[must_use]
+    pub fn stream_checkpoint(&self, instance: &NodeInstanceId) -> Option<StreamCheckpoint> {
+        let state = self.nodes.get(instance)?;
+        Some(StreamCheckpoint {
+            receipts_len: state.receipts.len(),
+            checkpoints_len: state.checkpoints.len(),
+            stream_state: state.stream_state,
+        })
+    }
+
+    /// Rolls `instance` back to a prior [`StreamCheckpoint`] after an uncommitted batch
+    /// fails validation or durable persistence.
+    pub fn restore_stream_checkpoint(
+        &mut self,
+        instance: &NodeInstanceId,
+        checkpoint: StreamCheckpoint,
+    ) {
+        let Some(state) = self.nodes.get_mut(instance) else {
+            return;
+        };
+        if checkpoint.receipts_len <= state.receipts.len() {
+            state.receipts.truncate(checkpoint.receipts_len);
+            state.merkle.truncate(checkpoint.receipts_len);
+        }
+        if checkpoint.checkpoints_len <= state.checkpoints.len() {
+            state.checkpoints.truncate(checkpoint.checkpoints_len);
+        }
+        state.stream_state = checkpoint.stream_state;
+    }
+
+    /// Clones only enrolment metadata (`chains_by_kid`, active keys, and stream state)
+    /// so key-rotation validation never copies historical receipts, checkpoints, or Merkle trees.
+    #[must_use]
+    pub fn clone_enrolment_state(&self) -> Self {
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|(instance, state)| {
+                (
+                    instance.clone(),
+                    NodeLedgerState {
+                        enrolled_at: state.enrolled_at,
+                        active_key_id: state.active_key_id.clone(),
+                        active_issued_at: state.active_issued_at,
+                        chains_by_kid: state.chains_by_kid.clone(),
+                        stream_state: state.stream_state,
+                        receipts: Vec::new(),
+                        merkle: MerkleTree::new(),
+                        checkpoints: Vec::new(),
+                        quarantined_checkpoints: Vec::new(),
+                        gaps: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        Self {
+            ledger_identity: self.ledger_identity.clone(),
+            limits: self.limits,
+            nodes,
+        }
+    }
+
+    /// Reopens a cleanly flushed stream (`FlushedClosed -> Connected`) so a restarted
+    /// replica keeping its active audit key can resume shipping contiguous records.
+    /// Returns `Ok(true)` if the stream transitioned from `FlushedClosed`, `Ok(false)` if it
+    /// was already `Connected`, and refuses disconnected streams or open gaps.
+    ///
+    /// # Errors
+    /// Returns [`LedgerError::UnenrolledNode`] if `instance` is unknown, or
+    /// [`LedgerError::OpenGapBlocksLiveAppend`] if the stream has an open gap or
+    /// disconnected without flushing.
+    pub fn resume_flushed_stream_instance(
+        &mut self,
+        instance: &NodeInstanceId,
+    ) -> Result<bool, LedgerError> {
+        let state = self
+            .nodes
+            .get_mut(instance)
+            .ok_or_else(|| LedgerError::UnenrolledNode(instance.node_id.clone()))?;
+        if state
+            .gaps
+            .iter()
+            .any(|g| matches!(g.status, GapStatus::Open))
+            || state.stream_state == NodeStreamState::DisconnectedWithGap
+        {
+            return Err(LedgerError::OpenGapBlocksLiveAppend(
+                instance.node_id.clone(),
+            ));
+        }
+        if state.stream_state == NodeStreamState::FlushedClosed {
+            state.stream_state = NodeStreamState::Connected;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Marks `instance`'s stream as ended without a flush, recording an open [`ChainGap`] after its
