@@ -17,7 +17,8 @@ use tatarus_core::{Clock, OperationId, Sha256Digest, SystemClock, UnixMillis};
 
 mod arrivals;
 mod snapshot;
-use arrivals::ArrivalBook;
+use arrivals::{ArrivalBook, PendingArrival};
+const MAX_PENDING_ARRIVALS: usize = 64;
 pub use arrivals::{
     ARRIVAL_LOG_FILE, ArrivalAttribution, ArrivalKind, ArrivalRecord, ChainedArrival,
     DEFAULT_MAX_ARRIVAL_BYTES, MAX_ARRIVAL_BYTES_CEILING, verify_arrival_log,
@@ -226,6 +227,8 @@ struct State {
     records: BTreeMap<RecordId, Record>,
     journal: Vec<JournalEntry>,
     next_note: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_arrivals: Vec<PendingArrival>,
 }
 
 impl MemoryBackend {
@@ -302,6 +305,12 @@ impl MemoryBackend {
             owner,
             max_arrival_bytes,
         )?);
+        {
+            let mut state = backend.lock();
+            backend.flush_pending_arrivals(&mut state).map_err(|_| {
+                std::io::Error::other("failed to recover pending arrival attribution")
+            })?;
+        }
         Ok(backend)
     }
 
@@ -340,15 +349,56 @@ impl MemoryBackend {
 
     /// Resolve an operation from the journal that changed with the record.
     /// An absent entry does not rule out a write still in flight.
+    ///
+    /// If the operation's committed annotation arrival has not yet been
+    /// persisted to the arrival ledger, this attempts idempotent recovery and
+    /// returns `None` until durability succeeds.
     #[must_use]
     pub fn commit(&self, operation: &OperationId) -> Option<JournalEntry> {
-        let state = self.lock();
+        let mut state = self.lock();
         self.check_store().ok()?;
-        state
+        let entry = state
             .journal
             .iter()
             .find(|entry| entry.evidence.operation == *operation)
-            .cloned()
+            .cloned()?;
+        if state
+            .pending_arrivals
+            .iter()
+            .any(|pending| pending.attribution.operation == *operation)
+            && self.flush_pending_arrivals(&mut state).is_err()
+        {
+            return None;
+        }
+        Some(entry)
+    }
+
+    /// Append any committed-but-unflushed annotation arrivals idempotently
+    /// (always holding `state` before `arrivals` to preserve lock ordering),
+    /// then clear them from the snapshot.
+    fn flush_pending_arrivals(&self, state: &mut State) -> Result<(), BackendError> {
+        if state.pending_arrivals.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut arrivals = self.lock_arrivals();
+            for pending in &state.pending_arrivals {
+                if !arrivals.has_annotation(&pending.attribution.operation)? {
+                    arrivals.record(
+                        pending.arrived_at_unix_secs,
+                        pending.arrived_at_subsec_ns,
+                        pending.arrived_at_ms,
+                        ArrivalKind::Annotation,
+                        pending.record.clone(),
+                        pending.attribution.clone(),
+                    )?;
+                }
+            }
+        }
+        self.change(state, None, |candidate| {
+            candidate.pending_arrivals.clear();
+            Ok(())
+        })
     }
 
     /// The operator's undo: removes a note the path wrote and marks it
@@ -492,11 +542,24 @@ impl MemoryBackend {
         // commit already changed the preview. Retractions keep all three
         // identifiers spent.
         let evidence = context.evidence();
-        if let Some(earlier) = state.journal.iter().find(|entry| {
-            entry.evidence.operation == evidence.operation
-                || entry.evidence.approval_h == evidence.approval_h
-                || (entry.record == *id && entry.note.key == key)
-        }) {
+        if let Some(earlier) = state
+            .journal
+            .iter()
+            .find(|entry| {
+                entry.evidence.operation == evidence.operation
+                    || entry.evidence.approval_h == evidence.approval_h
+                    || (entry.record == *id && entry.note.key == key)
+            })
+            .cloned()
+        {
+            if state
+                .pending_arrivals
+                .iter()
+                .any(|pending| pending.attribution.operation == evidence.operation)
+            {
+                self.flush_pending_arrivals(&mut state)
+                    .map_err(|_| BackendError::OutcomeUnknown)?;
+            }
             return earlier.replay(id, &text, &key, evidence);
         }
         let record = state.records.get(id).ok_or(BackendError::NotFound)?;
@@ -521,13 +584,33 @@ impl MemoryBackend {
         if self.clock.now() >= evidence.expires_at {
             return Err(BackendError::Expired);
         }
-        if attribution.is_some() {
+        let pending_arrival = if let Some(attr) = attribution {
+            // Drain any previously committed arrivals before reserving capacity
+            // and committing the next mutation so arrival ordering stays intact.
+            self.flush_pending_arrivals(&mut state)?;
+            if state.pending_arrivals.len() >= MAX_PENDING_ARRIVALS {
+                return Err(BackendError::Full);
+            }
             // Check arrival log capacity before committing the record mutation
             // so a full arrival journal refuses pre-commit cleanly.
-            self.lock_arrivals().check_capacity()?;
-        }
+            self.lock_arrivals()
+                .check_capacity_for(state.pending_arrivals.len().saturating_add(1))?;
+            let (secs, subsec_ns, arrived_at_ms) = self.now_wall_time();
+            Some(PendingArrival {
+                arrived_at_unix_secs: secs,
+                arrived_at_subsec_ns: subsec_ns,
+                arrived_at_ms,
+                record: id.clone(),
+                attribution: attr.clone(),
+            })
+        } else {
+            None
+        };
+        let had_attribution = pending_arrival.is_some();
         // All fallible validation precedes the only state change, under
         // the same lock as the version and independent replay checks.
+        // Persist any attribution metadata atomically inside the snapshot so a
+        // crash or arrival-log failure after commit remains recoverable.
         let annotation = self.change(&mut state, Some(evidence.expires_at), |state| {
             state.next_note = next_note;
             state.journal.push(JournalEntry {
@@ -537,26 +620,20 @@ impl MemoryBackend {
                 retracted: false,
             });
             state.records.insert(id.clone(), updated);
+            if let Some(pending) = pending_arrival {
+                state.pending_arrivals.push(pending);
+            }
             Ok(Annotation {
                 record: id.clone(),
                 note: note_id,
                 replayed: false,
             })
         })?;
-        if let Some(attr) = attribution {
-            let (secs, subsec_ns, arrived_at_ms) = self.now_wall_time();
-            // The record mutation is already durable. If persisting the arrival
-            // fails now, report OutcomeUnknown (never Unavailable) so the
-            // connector keeps the credential spent and resolves against commits.
-            self.lock_arrivals()
-                .record(
-                    secs,
-                    subsec_ns,
-                    arrived_at_ms,
-                    ArrivalKind::Annotation,
-                    id.clone(),
-                    attr.clone(),
-                )
+        if had_attribution {
+            // The record mutation and pending arrival are already durable. If
+            // persisting to arrivals.v1.jsonl fails now, report OutcomeUnknown
+            // (never Unavailable) so retry, /commits, or restart recovers it.
+            self.flush_pending_arrivals(&mut state)
                 .map_err(|_| BackendError::OutcomeUnknown)?;
         }
         Ok(annotation)
@@ -1006,5 +1083,108 @@ mod tests {
         );
         assert_eq!(backend.read_now(&last.id), Ok(last));
         assert!(backend.journal().is_empty());
+    }
+
+    #[test]
+    fn committed_annotation_attribution_recovers_across_failure_and_restart_without_duplication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let owner = dir.path().metadata().unwrap().uid();
+        let clock = Arc::new(tatarus_core::ManualClock::new(UnixMillis(
+            1_700_000_000_000,
+        )));
+        let record = backend().read_now(&id("inv-1")).unwrap();
+        let mut context = proof(11, 12, record.preview_digest().unwrap());
+        context.0.expires_at = UnixMillis(1_700_000_060_000);
+        let op = context.0.operation.clone();
+        let attr = ArrivalAttribution {
+            operation: op.clone(),
+            txn: tatarus_core::Txn::from_random([0x42; 16]),
+            request_digest: tatarus_crypto::sha256(b"annotate-body"),
+            audience: tatarus_core::ResourceUri::parse("https://records.internal/mcp").unwrap(),
+            gateway: tatarus_core::SpiffeId::parse("spiffe://dev.example/ns/gw/sa/envoy").unwrap(),
+            gateway_pod: None,
+            gateway_thumbprint: tatarus_crypto::sha256(b"gw-cert"),
+        };
+
+        // 1. Commit an attributed annotation, then simulate a crash/write failure
+        //    leaving the snapshot with the pending arrival before arrivals.v1.jsonl.
+        let store =
+            MemoryBackend::open_durable(&path, owner, Some(vec![record.clone()]), clock.clone())
+                .unwrap();
+        let first = store
+            .annotate_attributed_now(&record.id, text("paid"), key("k-1"), &context, Some(&attr))
+            .unwrap();
+        assert_eq!(store.arrivals().len(), 1);
+        let recorded_entry = store.arrivals()[0].record.clone();
+        let pending = PendingArrival {
+            arrived_at_unix_secs: recorded_entry.arrived_at_unix_secs,
+            arrived_at_subsec_ns: recorded_entry.arrived_at_subsec_ns,
+            arrived_at_ms: recorded_entry.arrived_at_ms,
+            record: recorded_entry.record.clone(),
+            attribution: recorded_entry.attribution.clone(),
+        };
+
+        // Simulate arrival already written on disk while snapshot still holds pending.
+        {
+            let mut state = store.lock();
+            store
+                .change(&mut state, None, |candidate| {
+                    candidate.pending_arrivals.push(pending.clone());
+                    Ok(())
+                })
+                .unwrap();
+            store.lock_arrivals().poison_for_test();
+        }
+        // While the arrival ledger is poisoned, commit() and exact retry fail closed.
+        assert_eq!(store.commit(&op), None);
+        assert_eq!(
+            store.annotate_attributed_now(
+                &record.id,
+                text("paid"),
+                key("k-1"),
+                &context,
+                Some(&attr)
+            ),
+            Err(BackendError::OutcomeUnknown)
+        );
+        drop(store);
+
+        // Reopen clears pending_arrivals without duplicating the already-written arrival.
+        let reopened = MemoryBackend::open_durable(&path, owner, None, clock.clone()).unwrap();
+        assert!(reopened.commit(&op).is_some());
+        assert_eq!(reopened.arrivals().len(), 1);
+        assert!(reopened.lock().pending_arrivals.is_empty());
+        let retry = reopened
+            .annotate_attributed_now(&record.id, text("paid"), key("k-1"), &context, Some(&attr))
+            .unwrap();
+        assert!(retry.replayed);
+        assert_eq!(retry.note, first.note);
+        assert_eq!(reopened.arrivals().len(), 1);
+
+        // 2. Now simulate a crash where records.v1 persisted pending_arrivals and
+        //    arrivals.v1.jsonl was never created yet.
+        {
+            let mut state = reopened.lock();
+            reopened
+                .change(&mut state, None, |candidate| {
+                    candidate.pending_arrivals.push(pending);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        drop(reopened);
+        std::fs::remove_file(path.join(ARRIVAL_LOG_FILE)).unwrap();
+
+        let recovered = MemoryBackend::open_durable(&path, owner, None, clock).unwrap();
+        assert!(recovered.commit(&op).is_some());
+        assert!(recovered.lock().pending_arrivals.is_empty());
+        let recovered_arrivals = recovered.arrivals();
+        assert_eq!(recovered_arrivals.len(), 1);
+        assert_eq!(recovered_arrivals[0].record.attribution, attr);
+        assert_eq!(
+            recovered_arrivals[0].record.arrived_at_ms,
+            recorded_entry.arrived_at_ms
+        );
     }
 }
