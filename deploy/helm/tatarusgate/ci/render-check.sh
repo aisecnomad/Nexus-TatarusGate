@@ -4,6 +4,7 @@
 set -euo pipefail
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 chart="$root/deploy/helm/tatarusgate"
+armed_values="$chart/ci/armed-render-values.yaml"
 helm=${HELM:-helm}
 "$helm" lint --strict "$chart" -f "$chart/ci/render-values.yaml"
 rendered=$(mktemp)
@@ -50,8 +51,7 @@ fi
 
 # Verify securityAdaptersConfig mode renders --security-adapters cleanly.
 "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
-  --set evaluationAdapters=false \
-  --set securityAdaptersConfig=security-adapters.json > "$rendered"
+  -f "$armed_values" > "$rendered"
 grep -q '"/run/tatarus/config/security-adapters.json"' "$rendered"
 
 # Omitting both securityAdaptersConfig and evaluationAdapters must fail closed.
@@ -64,7 +64,7 @@ grep -q "securityAdaptersConfig" "$rendered"
 
 # Combining securityAdaptersConfig with evaluationAdapters=true must fail closed.
 if "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
-  --set securityAdaptersConfig=security-adapters.json >/dev/null 2>"$rendered"; then
+  -f "$armed_values" --set evaluationAdapters=true >/dev/null 2>"$rendered"; then
   echo "chart accepted both securityAdaptersConfig and evaluationAdapters=true" >&2
   exit 1
 fi
@@ -122,10 +122,14 @@ for override in \
   "client.namespaceLabels.kubernetes\\.io/metadata\\.name=default,client.podLabels.app=agent" \
   "tokenEntry.namespaceLabels.kubernetes\\.io/metadata\\.name=default,tokenEntry.podLabels.app=edge"; do
   if "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
-    --set evaluationAdapters=false \
-    --set securityAdaptersConfig=security-adapters.json \
+    -f "$armed_values" \
     --set-string "$override" >/dev/null 2>"$rendered"; then
     echo "unsafe production caller override was accepted: $override" >&2
+    exit 1
+  fi
+  if ! grep -Eq 'namespaceLabels must name|must select distinct namespaces|must not select the release namespace' "$rendered"; then
+    echo "production caller override failed for an unrelated reason: $override" >&2
+    cat "$rendered" >&2
     exit 1
   fi
 done
@@ -133,8 +137,7 @@ done
 # Production mode accepts distinct non-release caller namespaces named by
 # kubernetes.io/metadata.name, with or without further namespace labels.
 "$helm" template review "$chart" -f "$chart/ci/render-values.yaml" \
-  --set evaluationAdapters=false \
-  --set securityAdaptersConfig=security-adapters.json \
+  -f "$armed_values" \
   --set-string "client.namespaceLabels.kubernetes\\.io/metadata\\.name=agents,client.namespaceLabels.tier=agents,client.podLabels.app=agent,tokenEntry.namespaceLabels.kubernetes\\.io/metadata\\.name=edge,tokenEntry.podLabels.app=edge" > "$rendered"
 
 # Isolated evaluation mode permits single-namespace rehearsal callers (kind_read.py).

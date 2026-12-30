@@ -1,0 +1,20 @@
+# Offline rendering only. These references are intentionally unusable and are
+# excluded from the packaged chart by .helmignore.
+evaluationAdapters: false
+securityAdaptersConfig: security-adapters.json
+securityPeers:
+  opa:
+    image: registry.invalid/test/opa@sha256:4444444444444444444444444444444444444444444444444444444444444444
+    configMap: review-opa-config
+    command: [/usr/local/bin/opa]
+    args: [run, --server, /etc/tatarus/opa/policy.rego]
+    readinessCommand: [/usr/local/bin/opa-health]
+  receiptLedger:
+    image: registry.invalid/test/receipt-ledger@sha256:5555555555555555555555555555555555555555555555555555555555555555
+    configMap: review-ledger-config
+    keySecret: review-ledger-key
+    stateClaim: review-ledger-state
+    witnessClaim: review-ledger-witness
+    command: [/usr/local/bin/receipt-ledger]
+    args: [serve, --config, /etc/tatarus/ledger/config.json]
+    readinessCommand: [/usr/local/bin/ledger-health]
