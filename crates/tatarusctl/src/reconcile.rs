@@ -48,6 +48,7 @@ const REPORT_LIMIT: usize = 16 * 1024 * 1024;
 /// Omitting the opt-in preserves the original limits, including those of the JSON inputs.
 pub(crate) struct ScanBudget {
     pub(crate) wal_bytes: u64,
+    copies: u64,
     stream: Limits,
     events: usize,
 }
@@ -64,6 +65,7 @@ impl ScanBudget {
                 120_000,
                 Self {
                     wal_bytes: 10_000 * 64 * 1024,
+                    copies,
                     stream: Limits::new(16 * 1024 * 1024, 32, 1_000_000),
                     events: 10_000,
                 },
@@ -91,6 +93,7 @@ impl ScanBudget {
                     3_600_000,
                     Self {
                         wal_bytes: bytes,
+                        copies,
                         stream: Limits::new(stream_bytes, 32, node_limit),
                         events,
                     },
@@ -313,20 +316,14 @@ pub(crate) fn json<T: serde::de::DeserializeOwned>(path: &Path, maximum: usize) 
 /// Reserve room in the full-history scan budget for a planned batch of appends.
 /// The union reader checks the remaining allowance against every replica's head
 /// before fetching records.
-pub(crate) fn scan_copy_budget(
-    max_copies: u64,
-    require_free_copies: u64,
-    deadline_ms: u64,
-) -> Result<u64> {
-    ensure!(
-        (1..=10_000).contains(&max_copies) && (1..=120_000).contains(&deadline_ms),
-        "invalid scan budget or deadline"
-    );
-    max_copies
+pub(crate) fn scan_copy_budget(budget: &ScanBudget, require_free_copies: u64) -> Result<u64> {
+    budget
+        .copies
         .checked_sub(require_free_copies)
         .with_context(|| {
             format!(
-                "required free WAL copies ({require_free_copies}) exceed max_copies ({max_copies})"
+                "required free WAL copies ({require_free_copies}) exceed max_copies ({})",
+                budget.copies
             )
         })
 }
@@ -826,11 +823,7 @@ async fn run_within(args: Args, report_limit: usize) -> Result<()> {
             .is_none_or(|id| id == &config.identity.spiffe_id),
         "configured audit SPIFFE ID differs from --expected-identity"
     );
-    let scan_copies = scan_copy_budget(
-        config.max_copies,
-        config.require_free_copies,
-        config.deadline_ms,
-    )?;
+    let scan_copies = scan_copy_budget(&budget, config.require_free_copies)?;
     ensure!(args.output.is_absolute(), "output must be an absolute path");
     let witness_path = config.witness_dir.canonicalize()?;
     let checkpoint_store = args
@@ -1766,5 +1759,16 @@ mod tests {
             stop.send(()).unwrap();
             task.await.unwrap();
         }
+    }
+
+    #[test]
+    fn scan_copy_budget_preserves_extended_scan_limits() {
+        assert!(ScanBudget::new(10_002, 120_000, None).is_err());
+        assert!(ScanBudget::new(10_000, 600_000, None).is_err());
+        let extended = ScanBudget::new(10_002, 600_000, Some(32 * 1024 * 1024)).unwrap();
+        assert_eq!(scan_copy_budget(&extended, 2).unwrap(), 10_000);
+        assert!(scan_copy_budget(&extended, 10_003).is_err());
+        let standard = ScanBudget::new(10, 1_000, None).unwrap();
+        assert_eq!(scan_copy_budget(&standard, 3).unwrap(), 7);
     }
 }

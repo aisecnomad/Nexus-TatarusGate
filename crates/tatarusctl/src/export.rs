@@ -451,11 +451,7 @@ async fn run_within(args: Args, limit: usize) -> Result<()> {
     } else {
         EXPORT_LIMIT
     });
-    let scan_copies = scan_copy_budget(
-        config.max_copies,
-        config.require_free_copies,
-        config.deadline_ms,
-    )?;
+    let scan_copies = scan_copy_budget(&budget, config.require_free_copies)?;
     // Without a slash at the end, which would make the check below follow a link.
     let output: PathBuf = args.output.components().collect();
     ensure!(output.is_absolute(), "output must be an absolute path");

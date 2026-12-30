@@ -359,17 +359,6 @@ impl DurableLog {
         ))
     }
 
-    fn check_capacity(&self, max_bytes: u64) -> Result<(), BackendError> {
-        if self.poisoned {
-            return Err(BackendError::Unavailable);
-        }
-        let needed = u64::try_from(MAX_LINE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
-        if self.bytes.saturating_add(needed) > max_bytes {
-            return Err(BackendError::Full);
-        }
-        Ok(())
-    }
-
     fn append(&mut self, line: &[u8], max_bytes: u64) -> Result<(), BackendError> {
         if self.poisoned {
             return Err(BackendError::Unavailable);
@@ -421,6 +410,18 @@ impl DurableLog {
     }
 }
 
+/// Un-flushed annotation arrival metadata persisted atomically in `records.v1`
+/// so a crash or transient arrival-log failure never drops attribution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PendingArrival {
+    pub(super) arrived_at_unix_secs: u64,
+    pub(super) arrived_at_subsec_ns: u32,
+    pub(super) arrived_at_ms: UnixMillis,
+    pub(super) record: RecordId,
+    pub(super) attribution: ArrivalAttribution,
+}
+
 /// In-memory and optional durable arrival book owned by `MemoryBackend`.
 #[derive(Debug)]
 pub(super) struct ArrivalBook {
@@ -466,11 +467,38 @@ impl ArrivalBook {
         })
     }
 
-    pub(super) fn check_capacity(&self) -> Result<(), BackendError> {
+    pub(super) fn check_capacity_for(&self, slots: usize) -> Result<(), BackendError> {
         if let Some(durable) = &self.durable {
-            durable.check_capacity(self.max_bytes)?;
+            if durable.poisoned {
+                return Err(BackendError::Unavailable);
+            }
+            let per_entry = u64::try_from(MAX_LINE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+            let slot_count = u64::try_from(slots).map_err(|_| BackendError::Full)?;
+            let needed = slot_count
+                .checked_mul(per_entry)
+                .ok_or(BackendError::Full)?;
+            if durable.bytes.saturating_add(needed) > self.max_bytes {
+                return Err(BackendError::Full);
+            }
         }
         Ok(())
+    }
+
+    pub(super) fn has_annotation(&self, operation: &OperationId) -> Result<bool, BackendError> {
+        let matches = |entry: &ChainedArrival| {
+            entry.record.kind == ArrivalKind::Annotation
+                && entry.record.attribution.operation == *operation
+        };
+        if let Some(durable) = &self.durable {
+            if durable.poisoned {
+                return Err(BackendError::Unavailable);
+            }
+            let entries = verify_arrival_log(&durable.dir_path, durable.owner, self.max_bytes)
+                .map_err(|_| BackendError::Unavailable)?;
+            Ok(entries.iter().any(matches))
+        } else {
+            Ok(self.entries.iter().any(matches))
+        }
     }
 
     pub(super) fn record(
@@ -522,5 +550,12 @@ impl ArrivalBook {
                     .unwrap_or_default()
             },
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn poison_for_test(&mut self) {
+        if let Some(durable) = self.durable.as_mut() {
+            durable.poisoned = true;
+        }
     }
 }
