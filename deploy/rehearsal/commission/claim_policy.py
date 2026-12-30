@@ -128,7 +128,28 @@ class InstalledReview:
                                      evidence_url=self.url, conditions=conditions)
         self.reports.append(report)
 
-    def publish(self, path):
+    def recheck(self):
+        """Join the original two captures to the private inventory after the full drill."""
+        expected = ("RC-2", "RC-3")
+        if tuple(r["claim"] for r in self.reports) != expected:
+            raise ValueError("expected the policy and delegation checks in order")
+        result = claim_review.checker.collect(self.proofs, self.candidate, self.deployment, selected=expected,
+                                              qualification=claim_review.PROFILE)
+        if (result["reports_sha256"] != {r["claim"]: r["index_sha256"] for r in self.reports}
+                or result["release_authorized"] is not False
+                or any(result["cluster"]["record_sha256"] != r["cluster"]["record_sha256"]
+                       or result["results"][r["claim"]] != r["index"]["result"] for r in self.reports)):
+            raise ValueError("the deployment review changed during the drill")
+
+        for report in self.reports:
+            claim = report["claim"]
+            index, _ = claim_review.checker.document(self.proofs / claim, report["index_sha256"])
+            capture, _ = claim_review.checker.document(self.proofs / (claim + ".capture"), index["capture_sha256"])
+            if (index != report["index"] or index["capture_sha256"] != report["capture_sha256"]
+                    or capture["observations"] != report["observations"]):
+                raise ValueError("public observations differ from the verified deployment records")
+
+    def public_report(self):
         if [r["claim"] for r in self.reports] != ["RC-2", "RC-3"]:
             raise RuntimeError("ordered observations incomplete")
         if self.publication is None:
@@ -142,5 +163,9 @@ class InstalledReview:
         raw = claim_review.checker.deployment_manifest.encode(report)
         if len(raw) > 16384:
             raise RuntimeError("oversized review")
+        return raw
+
+    def publish(self, path):
+        raw = self.public_report()
         with path.open("xb") as out:
             out.write(raw)
