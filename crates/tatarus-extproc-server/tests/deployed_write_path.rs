@@ -3418,7 +3418,10 @@ async fn dispatch_refusal_body(
             &refs,
         ))
         .await;
-    assert_eq!(check.status, 0, "ext_authz check must succeed before ext_proc refusal");
+    assert_eq!(
+        check.status, 0,
+        "ext_authz check must succeed before ext_proc refusal"
+    );
     let response = check.message.expect("ext_authz response");
     assert!(
         matches!(response.http_response, Some(HttpResponse::OkResponse(_))),
@@ -3431,7 +3434,10 @@ async fn dispatch_refusal_body(
     stream.send(&request_body(body)).await;
     let reply = stream.next().await.expect("a body response");
     let Some(EnvoyResponse::ImmediateResponse(imm)) = reply.response else {
-        panic!("expected ImmediateResponse refusal from ext_proc, got {:?}", reply.response);
+        panic!(
+            "expected ImmediateResponse refusal from ext_proc, got {:?}",
+            reply.response
+        );
     };
     String::from_utf8_lossy(&imm.body).into_owned()
 }
@@ -3461,7 +3467,9 @@ async fn a_denied_dispatch_does_not_restore_the_staged_approval() {
     )
     .await;
     assert!(
-        first_body.contains("denied") || first_body.contains("policy") || first_body.contains("-32080"),
+        first_body.contains("denied")
+            || first_body.contains("policy")
+            || first_body.contains("-32080"),
         "expected policy denial on first dispatch, got: {first_body}"
     );
     cluster
