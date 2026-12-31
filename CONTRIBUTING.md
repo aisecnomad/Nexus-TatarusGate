@@ -93,6 +93,13 @@ Design decisions go in `docs/adr/` as Context → Decision → Consequences. Ope
 
 `Verified CI` covers Rust (build, test, clippy, fmt, doc), `cargo-deny`, MSRV (`1.97`), Go, contract fixtures, TypeScript conformance, Python reference, traceability, fork, sidecar, middleware, a required 10-second smoke run for each parse-surface fuzz target, workflow hygiene, and secret scan. The [fuzz guide](fuzz/README.md) covers the longer PR and weekly campaigns. `dependency-review.yml` and CodeQL run on every PR.
 
+Source, dependency and fixture changes also require the instrumented workspace
+coverage measurement through Verified CI. Its reviewed baseline remains 87.54%
+with 0.5 percentage-point tolerance. A trusted base-tree selector may skip only
+identical trees or four explicit root prose files; unknown inputs run coverage.
+See [required coverage](tools/ci/README.md#required-coverage) for the selection,
+runner budget and superseded-run behavior.
+
 `main` requires `Verified CI` (strict up-to-date) and CodeQL. See [`branch-protection.md`](docs/governance/branch-protection.md).
 
 Follow the [workflow pin policy](tools/ci/README.md#adding-or-changing-a-lane): remote actions use full commit SHAs, container actions use full image digests, and the reviewed SLSA reusable builders use release tags whose builder identities the release gate verifies. Run `python3 tools/ci/check_action_pins.py` after changing a workflow.

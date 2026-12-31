@@ -35,6 +35,22 @@
   },
   "required": ["images", "trustRootsSha256", "trustDomain", "identities", "issuer", "resource", "route", "revocationCluster", "refreshWorkingCertificates", "imagePullPolicy", "bootstrap", "storage", "wal", "walAccess", "client", "tokenEntry"],
   "properties": {
+    "revocationJournalBudget": {"type": "string", "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$"},
+    "securitySidecars": {
+      "type": "object", "additionalProperties": false,
+      "required": ["enabled", "opaImage", "opaConfigMap", "ledgerConfigMap", "ledgerSecret", "ledgerDataClaim", "ledgerHeadClaim", "ledgerResources"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "opaImage": {"type": "string"},
+        "opaConfigMap": {"type": "string"},
+        "ledgerConfigMap": {"type": "string"},
+        "ledgerSecret": {"type": "string"},
+        "ledgerDataClaim": {"type": "string"},
+        "ledgerHeadClaim": {"type": "string"},
+        "ledgerResources": {"type": "object", "required": ["requests", "limits"],
+          "properties": {"requests": {"type": "object"}, "limits": {"type": "object"}}}
+      }
+    },
     "images": {
       "type": "object", "additionalProperties": false, "required": ["services", "envoy", "opa"],
       "properties": {

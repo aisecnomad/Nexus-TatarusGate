@@ -76,6 +76,7 @@ use tatarus_wal::{
 };
 use tokio::time::Instant;
 
+use crate::audit_capacity::CapacityPlan;
 use crate::reconcile::{
     AuditOutput, ByteBudget, CONFIG_LIMIT, Identity, Peer, ScanBudget, json, private_directory,
     read,
@@ -119,6 +120,9 @@ struct Config {
     #[serde(default)]
     require_free_copies: u64,
     deadline_ms: u64,
+    /// Explicit finite plan for larger complete scans.
+    #[serde(default)]
+    capacity_plan: Option<CapacityPlan>,
     /// Reads under the test-environment custody profile. Evaluation roots only.
     #[serde(default)]
     test_environment_evaluation_custody: bool,
@@ -444,11 +448,12 @@ async fn run_within(args: Args, limit: usize) -> Result<()> {
     // Each refusal names the input it is about, and nothing that input holds.
     let config: Config =
         json(&args.config, CONFIG_LIMIT).context("cannot use the configuration")?;
-    let budget = ScanBudget::new(
+    let budget = ScanBudget::resolve(
         config.max_copies,
         config.require_free_copies,
         config.deadline_ms,
         config.large_scan_max_bytes,
+        config.capacity_plan,
     )?;
     // Without a slash at the end, which would make the check below follow a link.
     let output: PathBuf = args.output.components().collect();
@@ -549,12 +554,21 @@ async fn run_within(args: Args, limit: usize) -> Result<()> {
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(config.deadline_ms))
         .context("deadline overflow")?;
+    let reader = if let Some(capacity) = config.capacity_plan {
+        reader.with_retained_byte_budget(capacity.memory_bytes)
+    } else {
+        reader
+    };
     let union = reader.read(&transport, now, deadline).await?;
     let healthy = union
         .heads()
         .values()
         .all(|head| head.dropped_bytes_at_open == 0 && head.conflicts_refused == 0);
     let anchor = (config.trust_roots_sha256, roots.custody());
+    let limit = match config.capacity_plan {
+        Some(capacity) => limit.min(capacity.output_limit(union.retained_bytes())?),
+        None => limit,
+    };
     let encoded = encode(now, &config.deployment, anchor, profile, &union, limit)?;
     ensure!(encoded.len() <= limit, "the export exceeds its byte limit");
     // The listing is durable before the command says anything about it. A directory left
@@ -2521,6 +2535,21 @@ mod tests {
         assert!(format!("{error:#}").contains("record budget"), "{error:#}");
         config["max_copies"] = json!(6);
         rig.export(&config, "within-budget").await.unwrap();
+        config["max_copies"] = json!(10_001);
+        config["deadline_ms"] = json!(120_001);
+        config["capacity_plan"] = json!({"memory_bytes":536870912,"receipt_stream_bytes":16777216,
+            "receipt_events":10000,"output_bytes":16777216});
+        rig.export(&config, "planned-budget").await.unwrap();
+        assert_eq!(
+            rig.listing("planned-budget")["verified"],
+            rig.listing("within-budget")["verified"]
+        );
+        config["capacity_plan"]["memory_bytes"] = json!(tatarus_wal::SCAN_FIXED_BYTES);
+        let error = rig.refused(&config, "byte-budget-exhausted").await;
+        assert!(
+            format!("{error:#}").contains("retained-byte budget"),
+            "{error:#}"
+        );
         assert_eq!(
             rig.listing("within-budget")["verified"]
                 .as_array()
@@ -2530,6 +2559,8 @@ mod tests {
         );
 
         // Reserving one of seven copies admits the same complete listing.
+        config["capacity_plan"] = serde_json::Value::Null;
+        config["deadline_ms"] = json!(120_000);
         config["max_copies"] = json!(7);
         config["require_free_copies"] = json!(1);
         rig.export(&config, "with-headroom").await.unwrap();

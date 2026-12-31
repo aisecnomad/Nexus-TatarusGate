@@ -190,6 +190,7 @@ jobs:
           "$RUNNER_TEMP/distribution-python/bin/python" -B tools/helm/test_chart.py --helm "$RUNNER_TEMP/helm/helm"
           HELM="$RUNNER_TEMP/helm/helm" "$RUNNER_TEMP/distribution-python/bin/python" -B \
             tools/traceability/test_chart_runtime_args.py
+          "$RUNNER_TEMP/distribution-python/bin/python" -B tools/helm/test_security_sidecars.py --helm "$RUNNER_TEMP/helm/helm"
           mkdir "$RUNNER_TEMP/chart"
           "$RUNNER_TEMP/helm/helm" package deploy/helm/tatarusgate \
             --destination "$RUNNER_TEMP/chart" \

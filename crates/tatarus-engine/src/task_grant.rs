@@ -576,6 +576,10 @@ pub struct TaskGrantTracker {
 }
 
 impl TaskGrantTracker {
+    pub(crate) fn has_grants(&self) -> bool {
+        !self.grants.is_empty()
+    }
+
     /// Creates an empty tracker. By default, calls on trees with a registered
     /// grant are strictly enforced; call [`Self::set_require_grants`] to fail
     /// closed when no grant is registered at all.

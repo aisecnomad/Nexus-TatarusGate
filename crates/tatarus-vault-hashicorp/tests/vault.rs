@@ -637,8 +637,14 @@ fn the_token_is_replaced_before_it_runs_out() {
     vault.probe(PROBE).unwrap();
     assert_eq!(fake.logins(), 1);
 
+    // Only the first token has a three-second life. Give its replacement
+    // the normal life so this smoke test observes one background renewal,
+    // even if the test thread is delayed after the timer fires.
+    fake.token_life(300);
+
     // Two thirds of three seconds, with no read in between.
     let waited = Instant::now();
+    let handoff_by = waited.checked_add(PROBE).unwrap();
     wait_for_logins(&fake, 2);
     assert!(
         waited.elapsed() >= Duration::from_millis(1_800),
@@ -646,10 +652,28 @@ fn the_token_is_replaced_before_it_runs_out() {
         waited.elapsed()
     );
     assert_eq!(fake.reads(), 0);
-    std::thread::sleep(Duration::from_millis(50));
-    settled(&mut vault).unwrap();
-    let read = fake.secret_reads().remove(0);
-    assert!(read.token.as_deref() == Some("hvs.CAESIstandin0001"));
+
+    // Receipt of the login request does not mean its response is installed.
+    // A read may still use the old usable token while renewal is pending.
+    // Observe a successful handoff inside the same bounded smoke-test budget;
+    // each read still has the port's normal 250 ms deadline.
+    loop {
+        assert!(Instant::now() < handoff_by, "replacement was not installed");
+        match fetch(&mut vault) {
+            Ok(_) => {
+                let reads = fake.secret_reads();
+                if reads.last().unwrap().token.as_deref() == Some("hvs.CAESIstandin0001") {
+                    assert!(Instant::now() < handoff_by, "replacement arrived too late");
+                    break;
+                }
+            }
+            // A snapshot of the old token can also become unusable during
+            // discovery while the replacement finishes alongside this read.
+            Err(VaultError::Timeout | VaultError::Unavailable) => {}
+            Err(error) => panic!("replacement read failed: {error:?}"),
+        }
+    }
+    assert_eq!(fake.logins(), 2);
 }
 
 #[test]

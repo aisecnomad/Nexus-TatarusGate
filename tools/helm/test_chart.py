@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT / "deploy" / "distribution"))
 sys.path.insert(0, str(ROOT / "deploy" / "rehearsal" / "commission"))
 import cluster_record
 import deployment_manifest
+import renewal_evidence
 import engineering_distribution as distribution
 import kind_read
 from kind_read import verify_services
@@ -1094,6 +1095,43 @@ class CompositeChartTests(unittest.TestCase):
             target[path[-1]] = value
             with self.subTest(path=path, value=value), self.assertRaises(kind_read.ExportRefused):
                 audit(listing)
+
+    def test_the_floor_verifier_accepts_the_rendered_commissioned_processor_private_bind(self) -> None:
+        import claim_floor
+        import test_claim_floor as floor_fixture
+
+        settings = kind_read.values(floor_fixture.IMAGE, kind_read.ENVOY, floor_fixture.ROOTS, ACCESS_DIGEST)
+        documents = render(settings)
+        workload, = (item for item in by_kind(documents, "StatefulSet")
+                     if item["metadata"]["name"] == "r1a-processor")
+        template = workload["spec"]["template"]
+        pod = floor_fixture.pod(floor_fixture.NAME)
+        pod["metadata"]["labels"] = copy.deepcopy(template["metadata"]["labels"])
+        pod["spec"] = copy.deepcopy(template["spec"])
+
+        def verify():
+            return claim_floor.verify_installed_floor(
+                floor_fixture.KUBE, {floor_fixture.NAME: pod},
+                {floor_fixture.NAME: pod["metadata"]["uid"]}, {"services": floor_fixture.IMAGE},
+                floor_fixture.COMMIT, floor_fixture.ROOTS,
+            )
+
+        with (
+            mock.patch.object(claim_floor.review, "floor_sha256_for_commit", return_value=floor_fixture.FLOOR),
+            mock.patch.object(kind_read, "bounded_output",
+                              return_value=(0, json.dumps(floor_fixture.SUMMARY).encode())) as policy,
+        ):
+            self.assertEqual(verify(), {"floor_sha256": floor_fixture.FLOOR, "processors": 1,
+                                        "version": 1, "verified_distinct_signers": 2})
+            policy.assert_called_once()
+            policy.reset_mock()
+            state = next(mount for mount in pod["spec"]["containers"][0]["volumeMounts"]
+                         if mount["name"] == "state")
+            state["mountPath"] = "/var/lib/tatarus"
+            state.pop("subPath")
+            with self.assertRaisesRegex(RuntimeError, "^" + claim_floor.REFUSED + "$"):
+                verify()
+            policy.assert_not_called()
 
     def test_floor_denial_receipt_only_confirms_a_verified_root(self) -> None:
         def observe(listing, code=0):
@@ -2347,6 +2385,8 @@ class CompositeChartTests(unittest.TestCase):
             "opa_index": opa_index, "opa_image": values["images"]["opa"],
             "programs": {name: "d" * 64 for name in build_record.SERVICES},
             "containers": build_record.containers(values["images"]["services"], values["images"]["envoy"]),
+            "audit_adapter_containers": build_record.audit_adapter_containers(
+                values["images"]["services"], values["images"]["opa"]),
             "security_adapter_containers": build_record.adapter_containers(
                 values["images"]["services"], values["images"]["opa"]),
         }).encode()
@@ -2367,6 +2407,24 @@ class CompositeChartTests(unittest.TestCase):
         written = deployment_manifest.describe(inventory, values, nodes, "r1a", "tatarus-system")
         refusals, _ = cluster_record.check_deployment(
             nodes, {"kind": "List", "items": pods}, deployment_manifest.check(written, inventory))
+        if values.get("securitySidecars", {}).get("enabled"):
+            pods = copy.deepcopy(pods)
+            for pod in pods:
+                pod["metadata"]["uid"] = pod["metadata"]["name"]
+                # StatefulSet claim templates become per-Pod volumes on creation.
+                if pod["metadata"]["name"] == "r1a-processor-0":
+                    pod["spec"]["volumes"].append({
+                        "name": "state", "persistentVolumeClaim": {"claimName": "state-r1a-processor-0"}})
+            installed = deployment_manifest.check(written, inventory)
+            references = renewal_evidence.effective_references(values, installed.release)
+            sources = renewal_evidence.pod_sources(references)
+            renewal_evidence.installed_sources({"kind": "List", "items": pods}, installed, sources, values)
+            processor = next(pod["spec"] for pod in pods if pod["metadata"]["name"] == "r1a-processor-0")
+            for mount in processor["containers"][0]["volumeMounts"]:
+                if mount["name"] == "ledger-socket":
+                    mount["subPath"] = "other"
+            with self.assertRaisesRegex(ValueError, "does not mount the reviewed source"):
+                renewal_evidence.installed_sources({"kind": "List", "items": pods}, installed, sources, values)
         return written, refusals, documents
 
     def test_the_build_record_lists_every_container_of_the_chart(self) -> None:
@@ -2378,6 +2436,17 @@ class CompositeChartTests(unittest.TestCase):
                 self.assertEqual(refusals, [])
                 manifests.add(written)
         self.assertEqual(len(manifests), 4)
+
+    def test_armed_encrypted_ledger_matches_the_build_and_renewal_mounts(self):
+        opa = yaml.safe_load((CHART / "values.yaml").read_text())["images"]["opa"]
+        _, refusals, _ = self.deployed({
+            "securityAdaptersConfig": "security-adapters.json", "evaluationAdapters": False,
+            "revocationJournalBudget": "journal.json",
+            "securitySidecars": {"enabled": True, "opaImage": opa.partition("@")[0] + "@sha256:" + "f" * 64,
+                                 "opaConfigMap": "opa-config", "ledgerConfigMap": "ledger-config",
+                                 "ledgerSecret": "ledger-keys", "ledgerDataClaim": "ledger-data",
+                                 "ledgerHeadClaim": "ledger-head"}})
+        self.assertEqual(refusals, [])
 
     def test_armed_security_adapters_isolate_opa_and_receipt_ledger_sidecars(self) -> None:
         armed = {"securityAdaptersConfig": "security-adapters.json", "evaluationAdapters": False}
@@ -2464,6 +2533,9 @@ class CompositeChartTests(unittest.TestCase):
             "approvalVerifier.identitySecret": "verifier-identity-v2", "approvalVerifier.originSecret": "origin-v2",
             "reconciler.identitySecret": "reconciler-identity-v2", "reconciler.configMap": "reconciler-config-v2",
             "reconciler.checkpointKeySecret": "checkpoint-key-v2",
+            "securitySidecars.opaConfigMap": "opa-config-v2",
+            "securitySidecars.ledgerConfigMap": "ledger-config-v2",
+            "securitySidecars.ledgerSecret": "ledger-keys-v2",
         }
         before, _, documents = self.deployed({})
         for path, value in renewal.items():

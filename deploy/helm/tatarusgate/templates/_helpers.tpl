@@ -265,6 +265,75 @@ readOnlyRootFilesystem: true
 capabilities: {drop: ["ALL"]}
 {{- end -}}
 
+{{- define "tg.validateSecuritySidecars" -}}
+{{- $s := .Values.securitySidecars | default dict -}}
+{{- if ne (.Values.revocationJournalBudget | default "") "" -}}
+{{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$" .Values.revocationJournalBudget) }}{{ fail "revocationJournalBudget must be a non-hidden regular file name" }}{{ end -}}
+{{- end -}}
+{{- if $s.enabled -}}
+{{- if or .Values.evaluationAdapters (empty .Values.securityAdaptersConfig) }}{{ fail "securitySidecars requires armed securityAdaptersConfig and evaluationAdapters=false" }}{{ end -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$" ($s.opaImage | default "")) }}{{ fail "securitySidecars.opaImage requires a digest-pinned image" }}{{ end -}}
+{{- if hasSuffix (repeat 64 "0") $s.opaImage }}{{ fail "securitySidecars.opaImage cannot use the placeholder digest" }}{{ end -}}
+{{- range $key := list "opaConfigMap" "ledgerConfigMap" "ledgerSecret" "ledgerDataClaim" "ledgerHeadClaim" -}}
+{{- $name := get $s $key | default "" -}}
+{{- if or (empty $name) (not (regexMatch "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$" $name)) }}{{ fail (printf "securitySidecars.%s must name a staged Kubernetes input" $key) }}{{ end -}}
+{{- end -}}
+{{- if ne $s.opaImage .Values.images.opa }}{{ fail "securitySidecars.opaImage must match the scanned images.opa" }}{{ end -}}
+{{- if eq $s.ledgerDataClaim $s.ledgerHeadClaim }}{{ fail "audit ledger data and independently protected head require distinct claims" }}{{ end -}}
+{{- $p := .Release.Name -}}
+{{- if get .Values.existingClaims "receipt-ledger" }}{{ fail "securitySidecars cannot adopt an existing receipt-ledger claim" }}{{ end -}}
+{{- if has (printf "receipt-ledger-state-%s-processor-0" $p) (list $s.ledgerDataClaim $s.ledgerHeadClaim) }}{{ fail "securitySidecars cannot adopt a generated receipt-ledger claim" }}{{ end -}}
+{{- range $config := list (printf "%s-gateway-bootstrap" $p) ($.Values.opaPolicyConfigMap | default (printf "%s-opa-policy" $p)) ($.Values.backendSeedConfigMap | default (printf "%s-backend-seed" $p)) -}}
+{{- if has $config (list $s.opaConfigMap $s.ledgerConfigMap) }}{{ fail "sidecar configuration must not alias another role" }}{{ end -}}
+{{- end -}}
+{{- if eq $s.opaConfigMap $s.ledgerConfigMap }}{{ fail "OPA and ledger require separate configuration maps" }}{{ end -}}
+{{- range $role := list "processor" "connector" "tokend" "revocation" "wal-0" "wal-1" "wal-2" -}}
+{{- $generated := printf "state-%s-%s-0" $p $role -}}
+{{- if or (eq $s.ledgerDataClaim $generated) (eq $s.ledgerHeadClaim $generated) }}{{ fail "ledger claims must not reuse retained workload volumes" }}{{ end -}}
+{{- $claim := get $.Values.existingClaims $role | default (printf "state-%s-%s-0" $p $role) -}}
+{{- if or (eq $s.ledgerDataClaim $claim) (eq $s.ledgerHeadClaim $claim) }}{{ fail "ledger state and head claims must not alias another workload's state" }}{{ end -}}
+{{- $config := get $.Values.configMaps $role | default (printf "%s-%s-config" $p $role) -}}
+{{- if or (eq $s.opaConfigMap $config) (eq $s.ledgerConfigMap $config) }}{{ fail "security sidecar configuration must not alias another workload" }}{{ end -}}
+{{- $identity := get $.Values.identitySecrets $role | default (printf "%s-%s-identity" $p $role) -}}
+{{- if eq $s.ledgerSecret $identity }}{{ fail "ledger secrets must not alias another workload's identity" }}{{ end -}}
+{{- end -}}
+{{- $keystore := .Values.tokenKeyStoreSecret | default (printf "%s-tokend-keystore" $p) -}}
+{{- if eq $s.ledgerSecret $keystore }}{{ fail "ledger secrets must not alias the token key store" }}{{ end -}}
+{{- $gateway := get .Values.identitySecrets "gateway" | default (printf "%s-gateway-identity" $p) -}}
+{{- $envoy := .Values.envoyClientSecret | default (printf "%s-envoy-client-identity" $p) -}}
+{{- $backend := .Values.backendCredentialSecret | default (printf "%s-backend-credential" $p) -}}
+{{- range $secret := list $gateway $envoy $backend -}}
+{{- if eq $s.ledgerSecret $secret }}{{ fail "ledger secrets must not alias gateway, Envoy or backend credentials" }}{{ end -}}
+{{- end -}}
+{{- range $role, $secret := .Values.identitySecrets -}}
+{{- if eq $s.ledgerSecret $secret }}{{ fail "ledger secrets must not alias any workload identity" }}{{ end -}}
+{{- end -}}
+{{- $rec := .Values.reconciler | default dict -}}
+{{- if $rec.enabled -}}
+{{- range $key := list "witnessClaim" "checkpointStoreClaim" "outputClaim" "receiptStreamClaim" -}}
+{{- $claim := get $rec $key | default "" -}}
+{{- if or (eq $s.ledgerDataClaim $claim) (eq $s.ledgerHeadClaim $claim) }}{{ fail "ledger data and head claims must be distinct from every reconciler claim" }}{{ end -}}
+{{- end -}}
+{{- $identity := $rec.identitySecret | default (printf "%s-reconciler-identity" $p) -}}
+{{- $checkpoint := $rec.checkpointKeySecret | default (printf "%s-reconciler-checkpoint-key" $p) -}}
+{{- if or (eq $s.ledgerSecret $identity) (eq $s.ledgerSecret $checkpoint) }}{{ fail "ledger secrets must not alias reconciler identity or checkpoint custody" }}{{ end -}}
+{{- $config := $rec.configMap | default (printf "%s-reconciler-config" $p) -}}
+{{- if or (eq $s.opaConfigMap $config) (eq $s.ledgerConfigMap $config) }}{{ fail "security sidecar configuration must not alias the reconciler" }}{{ end -}}
+{{- end -}}
+{{- $av := .Values.approvalVerifier | default dict -}}
+{{- if $av.enabled -}}
+{{- $identity := $av.identitySecret | default (printf "%s-approval-verifier-identity" $p) -}}
+{{- $origin := $av.originSecret | default (printf "%s-approval-verifier-origin" $p) -}}
+{{- if or (eq $s.ledgerSecret $identity) (eq $s.ledgerSecret $origin) }}{{ fail "ledger secrets must not alias approval verifier identity or origin custody" }}{{ end -}}
+{{- end -}}
+{{- $desk := (.Values.tokend | default dict).approvalDesk | default dict -}}
+{{- if $desk.enabled -}}
+{{- $master := $desk.codeMasterSecret | default (printf "%s-tokend-approval-code-master" $p) -}}
+{{- if eq $s.ledgerSecret $master }}{{ fail "ledger secrets must not alias approval code-master custody" }}{{ end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "tg.roleArgs" -}}
 {{- $v := .root.Values -}}
 {{- $p := .root.Release.Name -}}
@@ -316,12 +385,15 @@ capabilities: {drop: ["ALL"]}
 {{- $args = append $args "--refresh-working-certificates" -}}
 {{- end -}}
 {{- if ne $v.securityAdaptersConfig "" -}}
-{{- $args = concat $args (list "--security-adapters" (printf "%s/%s" $c $v.securityAdaptersConfig)) -}}
+{{- $args = concat $args (list "--security-adapters" (printf "%s/%s" $c $v.securityAdaptersConfig) "--accounting-dir" "/var/lib/tatarus/private/accounting") -}}
 {{- else -}}
 {{- $args = concat $args (list "--evaluation-adapters") -}}
 {{- if $v.testEnvironmentPublicationCheck -}}
 {{- $args = append $args "--test-environment-publication-check" -}}
 {{- end -}}
+{{- end -}}
+{{- if ne ($v.revocationJournalBudget | default "") "" -}}
+{{- $args = concat $args (list "--revocation-journal-budget" (printf "%s/%s" $c $v.revocationJournalBudget)) -}}
 {{- end -}}
 {{- $gc := $v.grantCounter | default dict -}}
 {{- if eq ($gc.mode | default "") "dir" -}}
@@ -382,6 +454,9 @@ capabilities: {drop: ["ALL"]}
 {{ toJson $args }}
 {{- else if eq .component "revocation" -}}
 {{- $args := list "serve" "--dir" "/var/lib/tatarus/private/operator" "--journal" "/var/lib/tatarus/private/journal" "--cluster" $v.revocationCluster "--key" (printf "%s/entry.key" $i) "--freshness-key" (printf "%s/freshness.key" $i) "--network-config" (printf "%s/network.json" $c) -}}
+{{- if ne ($v.revocationJournalBudget | default "") "" -}}
+{{- $args = concat $args (list "--journal-budget" (printf "%s/%s" $c $v.revocationJournalBudget)) -}}
+{{- end -}}
 {{- if eq $v.revocationDrillTiming true -}}
 {{- $args = append $args "--drill-timing" -}}
 {{- end -}}

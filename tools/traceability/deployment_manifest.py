@@ -43,6 +43,7 @@ RENEWED = frozenset({
     "tokend.approvalDesk.codeMasterSecret",
     "approvalVerifier.identitySecret", "approvalVerifier.originSecret",
     "reconciler.identitySecret", "reconciler.configMap", "reconciler.checkpointKeySecret",
+    "securitySidecars.opaConfigMap", "securitySidecars.ledgerConfigMap", "securitySidecars.ledgerSecret",
 })
 RENEWED_PATHS = frozenset(tuple(key.split(".")) for key in RENEWED)
 RENEWED_PREFIXES = frozenset(path[:i] for path in RENEWED_PATHS for i in range(1, len(path)))
@@ -123,7 +124,7 @@ def read_images(inventory: bytes) -> tuple[str, str, dict, dict, dict]:
     # Both the manifest and the Pod inventory could omit the same workload. Check
     # against the build recipe, independently of anything the collector supplied.
     envoy = containers.get("gateway", {}).get("gateway")
-    require(services and envoy and opa_image and len({services, envoy, opa_image}) == 3
+    require(services and envoy and opa_image and opa_image != "sha256:" + "0" * 64 and len({services, envoy, opa_image}) == 3
             and containers == build_record.containers(services, envoy)
             and adapters == build_record.adapter_containers(services, opa_image),
             "the image inventory does not list the chart's exact containers and image roles")
@@ -261,6 +262,19 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
             and images["envoy"] == containers["gateway"]["gateway"]
             and images["opa"] in allowed_opa,
             "the values name other images than the image inventory")
+    sidecars = values.get("securitySidecars", {})
+    require(isinstance(sidecars, dict) and isinstance(sidecars.get("enabled", False), bool),
+            "security sidecars require a boolean switch")
+    encrypted = sidecars.get("enabled", False)
+    if encrypted:
+        require(bool(adapters) and cluster_record.image_digest(sidecars.get("opaImage")) == images["opa"],
+                "security sidecars require their inventoried OPA image and armed adapters")
+        listed = cluster_record.parse(inventory).get("audit_adapter_containers")
+        require(isinstance(listed, dict)
+                and {name: cluster_record.image_digest(image) for name, image in listed.items()}
+                == build_record.audit_adapter_containers(images["services"], images["opa"]),
+                "encrypted audit sidecar inventory differs from the build")
+        adapter_containers = build_record.audit_adapter_containers(images["services"], images["opa"])
     require(hex_value(roots, 64) and hex_value(pin, 64) and positive_integer(version)
             and "0" * 64 not in (roots, pin),
             "the values pin no trust roots or no WAL access document")
@@ -291,6 +305,8 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
     if adapters:
         containers = {workload: dict(roles) for workload, roles in containers.items()}
         containers["processor"].update(adapter_containers)
+        options["processor"].append(["--accounting-dir", "/var/lib/tatarus/private/accounting"])
+    if adapters and not encrypted:
         options["opa"] = [
             ["--server"],
             ["--addr=unix:///run/opa/private/opa.sock"],
@@ -316,6 +332,14 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
             ["--node-chain", "/run/tatarus/config/node-chain.json"],
             ["--ledger-identity", f"spiffe://{domain}/ns/audit/sa/receipt-ledger"],
         ]
+    budget = values.get("revocationJournalBudget", "")
+    require(isinstance(budget, str) and (not budget or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}", budget)),
+            "invalid revocation capacity plan filename")
+    if budget:
+        options["processor"].append(["--revocation-journal-budget", "/run/tatarus/config/" + budget])
+        options["revocation"] = [["--journal-budget", "/run/tatarus/config/" + budget]]
+    if encrypted:
+        options["ledger"] = [["serve"], ["--config", "/run/tatarus/config/ledger.json"]]
     if "processorWalPkcs11Config" in values:
         signer = values["processorWalPkcs11Config"]
         require(isinstance(signer, str) and (not signer or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}", signer)),

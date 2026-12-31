@@ -1,4 +1,5 @@
 {{- include "tg.validate" . }}
+{{- include "tg.validateSecuritySidecars" . }}
 {{- $root := . }}
 {{- $gwName := printf "%s-gateway" $root.Release.Name }}
 {{- $gwCtx := dict "root" $root "component" "gateway" }}
@@ -111,6 +112,8 @@ spec:
 {{- $roleName := $role.name }}
 {{- $wal := eq $roleName "wal" }}
 {{- $processor := eq $roleName "processor" }}
+{{- $sc := $root.Values.securitySidecars | default dict }}
+{{- $security := and $processor ($sc.enabled | default false) }}
 {{- $connector := eq $roleName "connector" }}
 {{- $suffix := $roleName }}
 {{- if $wal }}{{ $suffix = printf "wal-%d" (int $role.ordinal) }}{{ end }}
@@ -118,11 +121,12 @@ spec:
 {{- $ctx := dict "root" $root "component" $roleName "ordinal" $role.ordinal }}
 {{- $args := dict "root" $root "component" $roleName }}
 {{- $armed := and $processor (ne $root.Values.securityAdaptersConfig "") }}
+{{- $standardLedger := and $armed (not $security) }}
 {{- $gid := $role.uid }}
 {{- if $connector }}{{ $gid = 12000 }}{{ else if $armed }}{{ $gid = 12001 }}{{ end }}
 {{- $claim := get $root.Values.existingClaims $suffix }}
 {{- $ledgerClaim := "" }}
-{{- if $armed }}{{ $ledgerClaim = get $root.Values.existingClaims "receipt-ledger" | default "" }}{{ end }}
+{{- if $standardLedger }}{{ $ledgerClaim = get $root.Values.existingClaims "receipt-ledger" | default "" }}{{ end }}
 {{- $tokendDeskCfg := ($root.Values.tokend | default dict).approvalDesk | default dict }}
 {{- $tokendDesk := and (eq $roleName "tokend") ($tokendDeskCfg.enabled | default false) }}
 {{- $tokendDeskPort := int ($tokendDeskCfg.port | default 8444) }}
@@ -188,6 +192,9 @@ spec:
         # The process does not open the group-readable projection.
         fsGroup: {{ $gid }}
         fsGroupChangePolicy: OnRootMismatch
+        {{- if $security }}
+        supplementalGroups: [12001]
+        {{- end }}
         seccompProfile: {type: RuntimeDefault}
       {{- if $wal }}
       affinity:
@@ -222,6 +229,8 @@ spec:
             {{- if $armed }}
             - --mkdir
             - 0700:/var/lib/tatarus/private/spool
+            - --mkdir
+            - 0700:/var/lib/tatarus/private/accounting
             {{- end }}
             {{- $grantCounter := $root.Values.grantCounter | default dict }}
             {{- if eq ($grantCounter.mode | default "") "dir" }}
@@ -278,7 +287,50 @@ spec:
             - {name: approval-code-master-source, mountPath: /source/approval-code-master, readOnly: true}
             {{- end }}
             {{- end }}
-        {{- if $armed }}
+        {{- if $security }}
+        - name: stage-opa
+          image: {{ $root.Values.images.services | quote }}
+          imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+          securityContext:
+            runAsUser: 10018
+            runAsGroup: 12001
+            {{- include "tg.lockdown" $ctx | nindent 12 }}
+          resources: {{ $root.Values.resources | toJson }}
+          command: ["/usr/local/bin/tatarusctl"]
+          args: ["stage-runtime", "--copy-dir", "/source/config:/work/config", "--mkdir", "0750:/run/opa/private"]
+          volumeMounts:
+            - {name: opa-source, mountPath: /source/config, readOnly: true}
+            - {name: opa-private, mountPath: /work}
+            - {name: opa-socket, mountPath: /run/opa}
+        - name: stage-ledger
+          image: {{ $root.Values.images.services | quote }}
+          imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+          securityContext:
+            runAsUser: 10019
+            runAsGroup: 12001
+            {{- include "tg.lockdown" $ctx | nindent 12 }}
+          resources: {{ $root.Values.resources | toJson }}
+          command: ["/usr/local/bin/tatarusctl"]
+          args:
+            - stage-runtime
+            - --copy-dir
+            - /source/config:/work/config
+            - --copy-dir
+            - /source/secrets:/work/secrets
+            - --mkdir
+            - 0750:/run/ledger/private
+            - --mkdir
+            - 0700:/var/lib/ledger/data/private
+            - --mkdir
+            - 0700:/var/lib/ledger/head/private
+          volumeMounts:
+            - {name: ledger-source, mountPath: /source/config, readOnly: true}
+            - {name: ledger-secret, mountPath: /source/secrets, readOnly: true}
+            - {name: ledger-private, mountPath: /work}
+            - {name: ledger-socket, mountPath: /run/ledger}
+            - {name: ledger-data, mountPath: /var/lib/ledger/data}
+            - {name: ledger-head, mountPath: /var/lib/ledger/head}
+        {{- else if $standardLedger }}
         - name: stage-opa
           image: {{ $root.Values.images.services | quote }}
           imagePullPolicy: {{ $root.Values.imagePullPolicy }}
@@ -359,16 +411,53 @@ spec:
           resources: {{ $root.Values.resources | toJson }}
           volumeMounts:
             - {name: inputs, mountPath: /run/tatarus, readOnly: true}
-            {{- if $armed }}
+            {{- if $security }}
+            - {name: opa-socket, mountPath: /run/opa/private, subPath: private, readOnly: true}
+            - {name: ledger-socket, mountPath: /run/ledger/private, subPath: private, readOnly: true}
+            {{- else if $standardLedger }}
             - {name: opa-socket, mountPath: /run/opa, readOnly: true}
             - {name: receipt-ledger-socket, mountPath: /run/receipt-ledger, readOnly: true}
             {{- end }}
             {{- if $connector }}
             - {name: socket, mountPath: /run/backend, readOnly: true}
+            {{- else if $processor }}
+            - {name: state, mountPath: /var/lib/tatarus/private, subPath: private}
             {{- else }}
             - {name: state, mountPath: /var/lib/tatarus}
             {{- end }}
-        {{- if $armed }}
+        {{- if $security }}
+        - name: opa
+          image: {{ $sc.opaImage | quote }}
+          imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+          command: ["/opa"]
+          args: ["run", "--server", "--skip-version-check", "--addr=unix:///run/opa/private/opa.sock", "--unix-socket-perm=660", "--config-file=/run/tatarus/config/opa.yaml", "/run/tatarus/config/policy.rego"]
+          securityContext:
+            runAsUser: 10018
+            runAsGroup: 12001
+            {{- include "tg.lockdown" $ctx | nindent 12 }}
+          resources: {{ $root.Values.resources | toJson }}
+          volumeMounts:
+            - {name: opa-private, mountPath: /run/tatarus, readOnly: true}
+            - {name: opa-socket, mountPath: /run/opa/private, subPath: private}
+        - name: ledger
+          image: {{ $root.Values.images.services | quote }}
+          imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+          command: ["/usr/local/bin/tatarus-extproc-server"]
+          args: ["audit-ledger", "serve", "--config", "/run/tatarus/config/ledger.json"]
+          securityContext:
+            runAsUser: 10019
+            runAsGroup: 12001
+            {{- include "tg.lockdown" $ctx | nindent 12 }}
+          resources: {{ $sc.ledgerResources | toJson }}
+          readinessProbe:
+            exec: {command: ["/usr/local/bin/tatarusctl", "check-socket", "--path", "/run/ledger/private/ledger.sock"]}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: ledger-private, mountPath: /run/tatarus, readOnly: true}
+            - {name: ledger-socket, mountPath: /run/ledger/private, subPath: private}
+            - {name: ledger-data, mountPath: /var/lib/ledger/data/private, subPath: private}
+            - {name: ledger-head, mountPath: /var/lib/ledger/head/private, subPath: private}
+        {{- else if $standardLedger }}
         - name: opa
           image: {{ $root.Values.images.opa | quote }}
           imagePullPolicy: {{ $root.Values.imagePullPolicy }}
@@ -464,6 +553,26 @@ spec:
       volumes:
         - name: inputs
           emptyDir: {medium: Memory, sizeLimit: 32Mi}
+        {{- if $security }}
+        - name: opa-source
+          configMap: {name: {{ $sc.opaConfigMap | quote }}, defaultMode: 0400}
+        - name: ledger-source
+          configMap: {name: {{ $sc.ledgerConfigMap | quote }}, defaultMode: 0400}
+        - name: ledger-secret
+          secret: {secretName: {{ $sc.ledgerSecret | quote }}, defaultMode: 0400}
+        - name: opa-private
+          emptyDir: {medium: Memory, sizeLimit: 4Mi}
+        - name: ledger-private
+          emptyDir: {medium: Memory, sizeLimit: 8Mi}
+        - name: opa-socket
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: ledger-socket
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: ledger-data
+          persistentVolumeClaim: {claimName: {{ $sc.ledgerDataClaim | quote }}}
+        - name: ledger-head
+          persistentVolumeClaim: {claimName: {{ $sc.ledgerHeadClaim | quote }}}
+        {{- end }}
         - name: identity-source
           secret:
             secretName: {{ get $root.Values.identitySecrets $suffix | default (printf "%s-identity" $name) | quote }}
@@ -479,7 +588,7 @@ spec:
           configMap:
             name: {{ get $root.Values.configMaps $suffix | default (printf "%s-config" $name) | quote }}
             defaultMode: 0400
-        {{- if $armed }}
+        {{- if $standardLedger }}
         - name: opa-socket
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
         - name: opa-policy-source
@@ -530,7 +639,7 @@ spec:
         - name: state
           persistentVolumeClaim: {claimName: {{ $claim | quote }}}
         {{- end }}
-  {{- if or (not $claim) (and $armed (not $ledgerClaim)) }}
+  {{- if or (not $claim) (and $standardLedger (not $ledgerClaim)) }}
   volumeClaimTemplates:
     {{- if not $claim }}
     - metadata: {name: state}
@@ -542,7 +651,7 @@ spec:
         resources:
           requests: {storage: {{ $root.Values.storage.size | quote }}}
     {{- end }}
-    {{- if and $armed (not $ledgerClaim) }}
+    {{- if and $standardLedger (not $ledgerClaim) }}
     - metadata: {name: receipt-ledger-state}
       spec:
         accessModes: [ReadWriteOnce]

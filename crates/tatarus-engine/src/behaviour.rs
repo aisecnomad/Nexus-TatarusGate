@@ -59,7 +59,8 @@ pub enum BehaviourMonitorError {
 }
 
 /// One tracked tree: its counters and where it sits in the recency order.
-#[derive(Debug)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TrackedTree {
     counters: TreeCounters,
     last_seen: UnixMillis,
@@ -81,6 +82,59 @@ pub struct BehaviourMonitor {
     trees: BTreeMap<TreeKey, TrackedTree>,
     /// Access order: the smallest key is the least recently seen tree.
     recency: BTreeMap<u64, TreeKey>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BehaviourSnapshot {
+    profile: Profile,
+    use_registry_profile: bool,
+    max_trees: usize,
+    idle: Duration,
+    next_seq: u64,
+    trees: Vec<(TreeKey, TrackedTree)>,
+}
+
+impl BehaviourMonitor {
+    pub(crate) fn snapshot(&self) -> BehaviourSnapshot {
+        BehaviourSnapshot {
+            profile: self.profile.clone(),
+            use_registry_profile: self.use_registry_profile,
+            max_trees: self.max_trees,
+            idle: self.idle,
+            next_seq: self.next_seq,
+            trees: self
+                .trees
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn restore(
+        &mut self,
+        state: BehaviourSnapshot,
+    ) -> Result<(), crate::AccountingError> {
+        if self.profile != state.profile
+            || self.use_registry_profile != state.use_registry_profile
+            || self.max_trees != state.max_trees
+            || self.idle != state.idle
+        {
+            return Err(crate::AccountingError::Configuration);
+        }
+        if state.trees.len() > self.max_trees {
+            return Err(crate::AccountingError::Invalid);
+        }
+        self.trees = crate::accounting::unique_map(state.trees)?;
+        self.recency = crate::accounting::unique_map(
+            self.trees.iter().map(|(k, v)| (v.seq, k.clone())).collect(),
+        )?;
+        self.next_seq = state.next_seq;
+        if self.recency.keys().any(|seq| *seq >= self.next_seq) {
+            return Err(crate::AccountingError::Invalid);
+        }
+        Ok(())
+    }
 }
 
 impl BehaviourMonitor {
