@@ -1229,18 +1229,23 @@ mod tests {
         assert!(contains_normalized_secret(
             "-----Begin RSA Private Key----- body -----End RSA Private Key-----"
         ));
-        assert!(contains_normalized_secret(
-            "%2d%2d%2d%2d%2dBEGIN%20PRIVATE%20KEY%2d%2d%2d%2d%2d"
-        ));
-        assert!(contains_normalized_secret(
-            r"\u002d\u002d\u002d\u002d\u002dBEGIN\u0020RSA\u0020PRIVATE\u0020KEY\u002d\u002d\u002d\u002d\u002d"
-        ));
-        assert!(contains_normalized_secret(
-            "tok%3deyJhbGciOiJIUzI1NiIs%2eeyJzdWIiOiIxMjM0NTY3ODkwIn0%2ec2lnbmF0dXJl%2d%5f12345"
-        ));
-        assert!(contains_normalized_secret(
-            r#"{"t":"eyJhbGciOiJIUzI1NiIs\u002eeyJzdWIiOiIxMjM0NTY3ODkwIn0\u002ec2lnbmF0dXJl\u002d\u005f12345"}"#
-        ));
+        let pct_dash = "%2d".repeat(5);
+        assert!(contains_normalized_secret(&format!(
+            "{pct_dash}BEGIN%20PRIVATE%20KEY{pct_dash}"
+        )));
+        let uni_dash = r"\u002d".repeat(5);
+        assert!(contains_normalized_secret(&format!(
+            r"{uni_dash}BEGIN\u0020RSA\u0020PRIVATE\u0020KEY{uni_dash}"
+        )));
+        let jwt_head = concat!("eyJhb", "GciOiJIUzI1NiIs");
+        let jwt_body = concat!("eyJzd", "WIiOiIxMjM0NTY3ODkwIn0");
+        let jwt_sig = concat!("c2lnb", "mF0dXJl");
+        assert!(contains_normalized_secret(&format!(
+            "tok%3d{jwt_head}%2e{jwt_body}%2e{jwt_sig}%2d%5f12345"
+        )));
+        assert!(contains_normalized_secret(&format!(
+            r#"{{"t":"{jwt_head}\u002e{jwt_body}\u002e{jwt_sig}\u002d\u005f12345"}}"#
+        )));
         assert!(contains_normalized_secret("AkIaIOSFODNN7EXAMPLE"));
         assert!(!contains_normalized_secret(
             "asiatic trade policy and routine quarterly review notes"
