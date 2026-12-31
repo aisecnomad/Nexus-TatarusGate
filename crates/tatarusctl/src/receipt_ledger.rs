@@ -1599,8 +1599,8 @@ mod tests {
         SignedReceipt::sign(body, prev_hash, &fix.node_key).unwrap()
     }
 
-    #[test]
-    fn first_append_uses_the_locked_directory_even_if_its_path_changes() {
+    #[tokio::test]
+    async fn first_append_uses_the_locked_directory_even_if_its_path_changes() {
         let fix = fixture();
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
@@ -1629,8 +1629,8 @@ mod tests {
         assert!(open_state_dir(&state.join("."), owner).is_err());
     }
 
-    #[test]
-    fn export_refuses_symlink_parents_and_never_replaces_existing_files() {
+    #[tokio::test]
+    async fn export_refuses_symlink_parents_and_never_replaces_existing_files() {
         let fix = fixture();
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
