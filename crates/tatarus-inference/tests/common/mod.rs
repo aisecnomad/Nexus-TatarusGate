@@ -31,6 +31,11 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+/// Bound the real mTLS exchange without racing the scheduler in tests that
+/// expect a specific reply or transport fault. Keep a nonzero millisecond
+/// remainder so a truncated deadline on the wire still fails the test.
+pub const REPLY_DEADLINE: Duration = Duration::from_millis(2_150);
+
 pub const T0: UnixMillis = UnixMillis(1_800_000_000_000);
 pub const DOMAIN: &str = "prod.tatarus.internal";
 
