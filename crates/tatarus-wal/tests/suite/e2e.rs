@@ -278,6 +278,62 @@ impl Replica {
         self.running = Some(Running { stop, task });
     }
 
+    /// Serve a long, fixed-head history in ordinary bounded pages. The real
+    /// reader still performs mutual TLS and verifies each original signature.
+    async fn impersonate_history(&mut self, records: Vec<WireRecord>) {
+        assert!(self.running.is_none(), "the replica is stopped");
+        self.offline.shutdown().await;
+        let last_position = records.last().unwrap().position;
+        let health = canonical_bytes_of(&HealthReport {
+            replica: self.id.clone(),
+            last_position,
+            dropped_bytes_at_open: 0,
+            conflicts_refused: 0,
+            access_version: self.config.access_version,
+            access_digest: self.config.access_digest,
+        })
+        .unwrap();
+        let records = Arc::new(records);
+        let policy = ServerTlsPolicy {
+            allowed_trust_domains: std::iter::once(trust_domain()).collect(),
+            require_pod_uid: false,
+        };
+        let tls = tatarus_net::server_config(self.source.clone(), policy).unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(tatarus_net::serve(
+            self.clone_listener(),
+            tls,
+            self.config.limits,
+            move |request, _peer| {
+                let body = if request.uri().path() == HEALTH_PATH {
+                    health.clone()
+                } else {
+                    let after = request
+                        .uri()
+                        .query()
+                        .unwrap()
+                        .split('&')
+                        .find_map(|item| item.strip_prefix("after="))
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap();
+                    let end = after.saturating_add(64).min(records.len());
+                    canonical_bytes_of(&ReadResponse {
+                        records: records[after..end].to_vec(),
+                        next_after: u64::try_from(end).unwrap(),
+                        last_position,
+                    })
+                    .unwrap()
+                };
+                async move { tatarus_net::json_response(StatusCode::OK, body) }
+            },
+            async move {
+                stopped.await.ok();
+            },
+        ));
+        self.running = Some(Running { stop, task });
+    }
+
     fn spec(&self) -> ReplicaSpec {
         ReplicaSpec {
             address: Address::from(self.listener.local_addr().unwrap()),
@@ -1863,6 +1919,236 @@ async fn replica_union_requires_every_replica_and_retries_after_recovery() {
             .read(&reader, NOW, Instant::now())
             .await
             .is_err()
+    );
+}
+
+#[tokio::test]
+async fn an_explicit_byte_plan_reads_every_record_beyond_ten_thousand_copies() {
+    use tatarus_core::OperationId;
+    use tatarus_wal::{SCAN_FIXED_BYTES, UnionError, UnionReader};
+
+    const COUNT: u64 = 10_001;
+    const BUDGET: usize = 1024 * 1024 * 1024;
+    let mut cluster = Cluster::new(1).await;
+    let mut history = Vec::new();
+    let mut expected = BTreeSet::new();
+    // A real writer opens its enrolled signer once. Reusing that signer
+    // avoids repeatedly verifying the fixture's own certificate chain;
+    // the reader below still verifies every independently served copy.
+    let signer = cluster.pki.signer(&cluster.engine);
+    let signing_clock = clock();
+    for position in 1..=COUNT {
+        let mut statement = intent(&engine(), 1, NOW);
+        statement.operation_id =
+            OperationId::parse(&format!("op-00000000-0000-4000-8000-{position:012x}")).unwrap();
+        let record = signer
+            .sign(&Statement::Intent(statement), signing_clock.as_ref())
+            .unwrap();
+        expected.insert(record.digest());
+        history.push(WireRecord {
+            position,
+            envelope: record.envelope().clone(),
+            node_chain: record.chain().unwrap().as_ref().clone(),
+        });
+    }
+    let transport = cluster.transport(&auditor(), None);
+    let roots = cluster.pki.roots.clone();
+    let grants = default_access();
+    let replication = Replication::single(cluster.replicas[0].spec());
+    cluster.replicas[0].stop().await;
+    cluster.replicas[0].impersonate_history(history).await;
+    // A reported head above the old count ceiling still refuses under the
+    // old plan; opting in does not silently change existing configurations.
+    assert!(matches!(
+        UnionReader::new(replication.clone(), &roots, &grants, 10_000)
+            .read(&transport, NOW, soon())
+            .await,
+        Err(UnionError::Limit)
+    ));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let scan = UnionReader::new(replication, &roots, &grants, COUNT)
+        .with_retained_byte_budget(BUDGET)
+        .require_access_document(1, Sha256Digest::from_bytes([9; 32]))
+        .read(&transport, NOW, deadline)
+        .await
+        .unwrap();
+    let actual: BTreeSet<_> = scan
+        .records()
+        .intents
+        .iter()
+        .map(|record| record.digest())
+        .collect();
+    assert_eq!(
+        actual, expected,
+        "every signed operation remains in the full scan"
+    );
+    assert_eq!(scan.heads()[&replica_id(0)].last_position, COUNT);
+    assert!(scan.unverified().is_empty());
+    assert!(scan.retained_bytes() > SCAN_FIXED_BYTES);
+    assert!(scan.retained_bytes() <= BUDGET);
+    for digest in actual {
+        assert_eq!(
+            scan.holders(&digest),
+            Some(&BTreeSet::from([replica_id(0)]))
+        );
+    }
+}
+
+#[tokio::test]
+async fn retained_byte_plan_charges_large_copies_before_returning_a_union() {
+    use tatarus_wal::{SCAN_FIXED_BYTES, UnionError, UnionReader};
+
+    let mut cluster = Cluster::new(1).await;
+    let record = cluster.intent(1);
+    let wire = WireRecord {
+        position: 1,
+        envelope: record.envelope().clone(),
+        node_chain: padded_chain(&record, 40_000),
+    };
+    let roots = cluster.pki.roots.clone();
+    let grants = default_access();
+    let transport = cluster.transport(&auditor(), None);
+    let replication = Replication::single(cluster.replicas[0].spec());
+    cluster.replicas[0].stop().await;
+    cluster.replicas[0].impersonate(wire).await;
+    let reader = || UnionReader::new(replication.clone(), &roots, &grants, 1);
+    assert!(matches!(
+        reader()
+            .with_retained_byte_budget(SCAN_FIXED_BYTES)
+            .read(&transport, NOW, soon())
+            .await,
+        Err(UnionError::Limit)
+    ));
+    let first = reader()
+        .with_retained_byte_budget(64 * 1024 * 1024)
+        .read(&transport, NOW, soon())
+        .await
+        .unwrap();
+    assert_eq!(first.records().intents.len(), 1);
+    let exact = first.retained_bytes();
+    assert!(matches!(
+        reader()
+            .with_retained_byte_budget(exact.checked_sub(1).unwrap())
+            .read(&transport, NOW, soon())
+            .await,
+        Err(UnionError::Limit)
+    ));
+    let accepted = reader()
+        .with_retained_byte_budget(exact)
+        .read(&transport, NOW, soon())
+        .await
+        .unwrap();
+    assert_eq!(accepted.retained_bytes(), exact);
+    assert_eq!(accepted.records(), first.records());
+}
+
+#[tokio::test]
+async fn byte_plans_charge_the_actual_maximum_length_holder_identity() {
+    use tatarus_wal::{UnionError, UnionReader};
+
+    let mut cluster = Cluster::new(1).await;
+    let record = cluster.intent(1);
+    let wire = WireRecord {
+        position: 1,
+        envelope: record.envelope().clone(),
+        node_chain: record.chain().unwrap().as_ref().clone(),
+    };
+    let roots = cluster.pki.roots.clone();
+    let grants = default_access();
+    let transport = cluster.transport(&auditor(), None);
+    cluster.replicas[0].stop().await;
+    cluster.replicas[0].impersonate(wire.clone()).await;
+    let short = UnionReader::new(
+        Replication::single(cluster.replicas[0].spec()),
+        &roots,
+        &grants,
+        1,
+    )
+    .with_retained_byte_budget(64 * 1024 * 1024)
+    .read(&transport, NOW, soon())
+    .await
+    .unwrap();
+    let short_length = cluster.replicas[0].id.as_str().len();
+    let prefix = format!("spiffe://{}/", trust_domain());
+    let long_id = SpiffeId::parse(&format!(
+        "{prefix}{}",
+        "a".repeat(2048usize.checked_sub(prefix.len()).unwrap())
+    ))
+    .unwrap();
+    cluster.replicas[0].stop().await;
+    cluster.replicas[0].source = cluster.mesh.source(&long_id, None);
+    cluster.replicas[0].id = long_id.clone();
+    cluster.replicas[0].impersonate(wire).await;
+    let replication = Replication::single(cluster.replicas[0].spec());
+    assert!(matches!(
+        UnionReader::new(replication.clone(), &roots, &grants, 1)
+            .with_retained_byte_budget(short.retained_bytes())
+            .read(&transport, NOW, soon())
+            .await,
+        Err(UnionError::Limit)
+    ));
+    let exact = short
+        .retained_bytes()
+        .checked_add(long_id.as_str().len().checked_sub(short_length).unwrap())
+        .unwrap();
+    let long = UnionReader::new(replication, &roots, &grants, 1)
+        .with_retained_byte_budget(exact)
+        .read(&transport, NOW, soon())
+        .await
+        .unwrap();
+    assert_eq!(long.retained_bytes(), exact);
+    assert_eq!(
+        long.holders(&record.digest()),
+        Some(&BTreeSet::from([long_id]))
+    );
+}
+
+#[tokio::test]
+async fn a_byte_planned_scan_still_reverifies_the_entire_witnessed_prefix() {
+    use tatarus_crypto::{RootKeyClass, RootSigner, sha256};
+    use tatarus_wal::{ReplicaCheckpoint, UnionError, UnionReader};
+
+    let mut cluster = Cluster::new(1).await;
+    let first = cluster.intent(1);
+    let second = cluster.intent(2);
+    let wire = |position, record: &WalRecord| WireRecord {
+        position,
+        envelope: record.envelope().clone(),
+        node_chain: record.chain().unwrap().as_ref().clone(),
+    };
+    let roots = cluster.pki.roots.clone();
+    let grants = default_access();
+    let transport = cluster.transport(&auditor(), None);
+    let replication = Replication::single(cluster.replicas[0].spec());
+    cluster.replicas[0].stop().await;
+    cluster.replicas[0]
+        .impersonate_page(vec![wire(1, &first), wire(2, &second)], false)
+        .await;
+    let reader = || {
+        UnionReader::new(replication.clone(), &roots, &grants, 2)
+            .with_retained_byte_budget(64 * 1024 * 1024)
+    };
+    let initial = reader().read(&transport, NOW, soon()).await.unwrap();
+    let store = cluster.pki.checkpoint_store();
+    let policy = crate::common::access_policy();
+    let signer = RootSigner::new(
+        &store,
+        RootKeyClass::LedgerCheckpoint,
+        &policy.ledger_checkpoint,
+    )
+    .unwrap();
+    let envelope = initial.sign_checkpoint(&signer).unwrap();
+    let checkpoint =
+        ReplicaCheckpoint::verify(&envelope, sha256(&envelope.payload), &roots, NOW).unwrap();
+    cluster.replicas[0].stop().await;
+    // The same valid signed statements, union, and final position cannot hide
+    // a rewritten old prefix when retention is governed by a byte plan.
+    cluster.replicas[0]
+        .impersonate_page(vec![wire(1, &second), wire(2, &first)], false)
+        .await;
+    assert!(
+        matches!(reader().read_after(&transport, NOW, soon(), &checkpoint).await,
+        Err(UnionError::History(id)) if id == replica_id(0))
     );
 }
 

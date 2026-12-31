@@ -163,6 +163,12 @@ array of working-certificate envelopes at startup. It then fetches
 the current certificates over authenticated mutual TLS. This is a
 fragment with example loopback ports.
 
+Provision `$ACCOUNTING_DIR` as an owner-private persistent directory for this
+processor. Follow the [accounting initialization and recovery procedure](how-to/persist-gateway-accounting.md):
+the first launch adds `--initialize-accounting` to the complete serving argument
+list below. Remove that flag after initialization; subsequent attempts resume the
+same directory. Missing or corrupt established state requires recovery.
+
 ```sh
 --engineering-approval-pilot "$DIR" \
 --listen 127.0.0.1:9443 \
@@ -170,6 +176,7 @@ fragment with example loopback ports.
 --working-certificates "$WORKING_CERTIFICATES" \
 --refresh-working-certificates \
 --security-adapters "$SECURITY_CONFIG" \
+--accounting-dir "$ACCOUNTING_DIR" \
 --envoy-client-certificate-chain "$SENDER_CHAIN" \
 --envoy-client-private-key "$SENDER_KEY" \
 --annotation-task "$TASK_DIR" \

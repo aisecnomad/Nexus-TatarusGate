@@ -16,7 +16,7 @@ IMAGE = f"tatarusgate-{VERSION}-linux-amd64.oci"
 
 def platform_manifest(label, reference, path):
     """Verify the packaged chart's index and pin the one manifest that runs on linux/amd64."""
-    if not re.fullmatch(r"[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}", reference):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}", reference) or reference.endswith("0" * 64):
         raise ValueError(f"name the {label} image by digest")
     repo, digest = reference.split("@sha256:")
     with path.open("rb") as stream:
@@ -54,7 +54,8 @@ def platform_manifest(label, reference, path):
     if (child.get("mediaType") not in ("application/vnd.oci.image.manifest.v1+json",
                                        "application/vnd.docker.distribution.manifest.v2+json")
             or not isinstance(child.get("digest"), str)
-            or not re.fullmatch(r"sha256:[a-f0-9]{64}", child["digest"])):
+            or not re.fullmatch(r"sha256:[a-f0-9]{64}", child["digest"])
+            or child["digest"].endswith("0" * 64)):
         raise ValueError(f"invalid linux/amd64 {label} manifest")
     return f"{repo}@{child['digest']}"
 
@@ -79,6 +80,11 @@ def containers(services, envoy):
         "revocation": {"stage-inputs": services, "revocation": services},
         **{f"wal-{replica}": {"stage-inputs": services, "wal": services} for replica in range(3)},
     }
+
+
+def audit_adapter_containers(services, opa):
+    """Encrypted journal variant using the same two scanned platform images."""
+    return {"stage-opa": services, "stage-ledger": services, "opa": opa, "ledger": services}
 
 
 def adapter_containers(services, opa):
@@ -217,6 +223,7 @@ def main():
         "envoy_index": args.envoy_image, "opa_index": args.opa_image, "opa_image": opa,
         "containers": containers(image, envoy),
         "security_adapter_containers": adapter_containers(image, opa),
+        "audit_adapter_containers": audit_adapter_containers(image, opa),
         "base_image": labels.get("org.opencontainers.image.base.name", ""),
         "floor_sha256": build["asset_sha256"]["share/tatarusgate/policy/release-1a.cedar"],
         "files": files,

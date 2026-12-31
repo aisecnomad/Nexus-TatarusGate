@@ -41,6 +41,8 @@ use tatarus_wal::{
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
+use crate::audit_capacity::CapacityPlan;
+
 pub(crate) const CONFIG_LIMIT: usize = 64 * 1024;
 const REPORT_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -55,6 +57,39 @@ pub(crate) struct ScanBudget {
 }
 
 impl ScanBudget {
+    pub(crate) fn resolve(
+        copies: u64,
+        require_free_copies: u64,
+        deadline_ms: u64,
+        large_scan_max_bytes: Option<u64>,
+        capacity_plan: Option<CapacityPlan>,
+    ) -> Result<Self> {
+        let Some(capacity) = capacity_plan else {
+            return Self::new(
+                copies,
+                require_free_copies,
+                deadline_ms,
+                large_scan_max_bytes,
+            );
+        };
+        ensure!(
+            large_scan_max_bytes.is_none(),
+            "choose either capacity_plan or large_scan_max_bytes"
+        );
+        CapacityPlan::resolve(Some(capacity), copies, deadline_ms)
+            .context("invalid scan budget or deadline")?;
+        // Keep the aggregate encoded-byte and copy-count limits in addition to
+        // the plan's retained-memory accounting, even for duplicate records.
+        let mut scan = Self::new(
+            copies,
+            require_free_copies,
+            deadline_ms,
+            Some(4_294_967_296),
+        )?;
+        scan.export_limit = capacity.output_bytes;
+        Ok(scan)
+    }
+
     pub(crate) fn new(
         copies: u64,
         require_free_copies: u64,
@@ -202,6 +237,9 @@ struct Config {
     #[serde(default)]
     require_free_copies: u64,
     deadline_ms: u64,
+    /// Explicit finite plan for larger complete scans.
+    #[serde(default)]
+    capacity_plan: Option<CapacityPlan>,
     #[serde(default)]
     test_environment_evaluation_custody: bool,
 }
@@ -677,13 +715,19 @@ fn receipt_ledger(
     roots: &TrustRoots,
     now: tatarus_core::UnixMillis,
     budget: &ScanBudget,
-) -> Result<(AuditLedger, ReceiptCounts)> {
-    let events: Vec<ReceiptEvent> =
-        parse_as(&read(path, budget.stream.max_bytes)?, &budget.stream)?;
-    ensure!(
-        events.len() <= budget.events,
-        "receipt stream exceeds event limit"
-    );
+    capacity: Option<CapacityPlan>,
+) -> Result<(AuditLedger, ReceiptCounts, usize)> {
+    let (events, reserved) = if let Some(plan) = capacity {
+        plan.receipts(path)?
+    } else {
+        let events: Vec<ReceiptEvent> =
+            parse_as(&read(path, budget.stream.max_bytes)?, &budget.stream)?;
+        ensure!(
+            events.len() <= budget.events,
+            "receipt stream exceeds event limit"
+        );
+        (events, 0)
+    };
     let mut ledger = AuditLedger::new(identity);
     let mut counts = ReceiptCounts::default();
     for event in events {
@@ -705,7 +749,7 @@ fn receipt_ledger(
             }
         }
     }
-    Ok((ledger, counts))
+    Ok((ledger, counts, reserved))
 }
 
 /// Refuse oversized reports and listings before canonicalization allocates a full JSON tree.
@@ -795,16 +839,17 @@ impl ScanReport<'_> {
 }
 
 pub(crate) async fn run(args: Args) -> Result<()> {
-    run_within(args, REPORT_LIMIT).await
+    run_within(args, usize::MAX).await
 }
 
 async fn run_within(args: Args, report_limit: usize) -> Result<()> {
     let config: Config = json(&args.config, CONFIG_LIMIT)?;
-    let budget = ScanBudget::new(
+    let budget = ScanBudget::resolve(
         config.max_copies,
         config.require_free_copies,
         config.deadline_ms,
         config.large_scan_max_bytes,
+        config.capacity_plan,
     )?;
     ensure!(
         args.expected_identity
@@ -944,12 +989,13 @@ async fn run_within(args: Args, report_limit: usize) -> Result<()> {
         active_at(now),
         "checkpoint key is not an active pinned ledger root"
     );
-    let (ledger, receipts) = receipt_ledger(
+    let (ledger, receipts, receipt_reserved) = receipt_ledger(
         &config.receipt_stream,
         config.identity.spiffe_id.clone(),
         &roots,
         now,
         &budget,
+        config.capacity_plan,
     )?;
     let prior = match (&args.previous_checkpoint, expected) {
         (None, Some(pin)) if args.auto_chain => Some(
@@ -975,6 +1021,11 @@ async fn run_within(args: Args, report_limit: usize) -> Result<()> {
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(config.deadline_ms))
         .context("deadline overflow")?;
+    let reader = if let Some(capacity) = config.capacity_plan {
+        reader.with_retained_byte_budget(capacity.remaining(receipt_reserved)?)
+    } else {
+        reader
+    };
     let union = match prior.as_ref() {
         Some(checkpoint) => {
             reader
@@ -983,12 +1034,19 @@ async fn run_within(args: Args, report_limit: usize) -> Result<()> {
         }
         None => reader.read(&transport, now, deadline).await?,
     };
+    let reserved = receipt_reserved
+        .checked_add(union.retained_bytes())
+        .context("audit reservation overflow")?;
+    let report_limit = match config.capacity_plan {
+        Some(capacity) => report_limit.min(capacity.output_limit(reserved)?),
+        None => report_limit.min(REPORT_LIMIT),
+    };
     let records = union.records();
     let references = ticket_references(records.approval_uses.iter().map(|approval| {
         let statement = approval.statement();
         (&statement.ticket_id, &statement.operation_id)
     }));
-    check_join_budget(records, &receipts, references, REPORT_LIMIT)?;
+    check_join_budget(records, &receipts, references, report_limit)?;
     let report = reconcile_replica_union(&ledger, &union, now);
     let health_clean = union
         .heads()
@@ -1085,6 +1143,20 @@ mod tests {
 
     #[test]
     fn extended_scans_require_explicit_bounded_capacity() {
+        let plan = CapacityPlan {
+            memory_bytes: 512 * 1024 * 1024,
+            receipt_stream_bytes: 16 * 1024 * 1024,
+            receipt_events: 10_001,
+            output_bytes: 16 * 1024 * 1024,
+        };
+        assert!(ScanBudget::resolve(10_001, 1, 2_000, Some(1), Some(plan)).is_err());
+        assert!(ScanBudget::resolve(750_001, 0, 2_000, None, Some(plan)).is_err());
+        assert_eq!(
+            ScanBudget::resolve(10_001, 1, 2_000, None, Some(plan))
+                .unwrap()
+                .scan_copies,
+            10_000
+        );
         let standard = ScanBudget::new(10_000, 0, 120_000, None).unwrap();
         assert_eq!(standard.scan_copies, 10_000);
         assert_eq!(standard.wal_bytes, 655_360_000);
@@ -1576,7 +1648,8 @@ mod tests {
             "identity":{"certificate_chain":cert,"private_key":keyfile,"trust_bundle":bundle,"spiffe_id":caller},
             "trust_roots":root_file,"trust_roots_sha256":sha256(&root_bytes),"access":access_file,
             "deployment":"audit-deployment","replicas":peers,"checkpoint_key":checkpoint_file,
-            "witness_dir":witness_dir,"receipt_stream":receipts,"max_copies":100,"deadline_ms":2000
+            "witness_dir":witness_dir,"receipt_stream":receipts,"max_copies":10001,"deadline_ms":2000,
+            "capacity_plan":{"memory_bytes":536870912,"receipt_stream_bytes":16777216,"receipt_events":10001,"output_bytes":16777216}
         });
         let config_file = dir.path().join("config.json");
         crate::write_new(&config_file, &canonical_bytes_of(&config).unwrap()).unwrap();
@@ -1610,7 +1683,7 @@ mod tests {
             checkpoint_store: Some(store_dir.path().to_path_buf()),
         };
         let mut reservation = config.clone();
-        reservation["require_free_copies"] = serde_json::json!(101);
+        reservation["require_free_copies"] = serde_json::json!(10002);
         fs::write(&config_file, canonical_bytes_of(&reservation).unwrap()).unwrap();
         let error = run(initialize()).await.unwrap_err();
         assert!(error.to_string().contains("exceed max_copies"), "{error:#}");
@@ -1619,7 +1692,7 @@ mod tests {
         assert!(!store_dir.path().join("store.lock").exists());
 
         // An empty log fits when the full copy budget is reserved.
-        reservation["require_free_copies"] = serde_json::json!(100);
+        reservation["require_free_copies"] = serde_json::json!(10001);
         fs::write(&config_file, canonical_bytes_of(&reservation).unwrap()).unwrap();
         run(initialize()).await.unwrap();
         fs::write(&config_file, canonical_bytes_of(&config).unwrap()).unwrap();

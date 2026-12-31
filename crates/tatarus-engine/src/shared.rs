@@ -17,9 +17,10 @@
 //!
 //! Step 3 is one critical section, so concurrent calls cannot together pass a
 //! budget, a tree limit or a detector threshold that each of them alone would
-//! respect. One thing in it can still wait: the debit of a cumulative grant,
-//! in a deployment that has a [`crate::GrantCounter`].
+//! respect. A cumulative grant debit or a durable accounting sync can still
+//! wait under this lock.
 
+use std::path::Path;
 use std::sync::Mutex;
 
 use tatarus_core::Clock;
@@ -27,15 +28,22 @@ use tatarus_core::Clock;
 use crate::advisor::PolicyAdvisorPort;
 use crate::engine::{ApprovalAssessment, DecisionEngine, EngineCallRequest, EvaluationOutput};
 
-/// A panic interrupted a change to the engine. Its budget and its open
-/// operations can no longer be trusted, so the caller must refuse the call.
+/// A panic or accounting persistence failure interrupted the engine. Its
+/// budget and open operations cannot be trusted for another call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("decision engine lock poisoned; failing closed")]
+#[error("decision engine state unavailable; failing closed")]
 pub struct EnginePoisoned;
 
 /// A [`DecisionEngine`] that many threads evaluate calls on at once.
 pub struct SharedEngine {
-    engine: Mutex<DecisionEngine>,
+    engine: Mutex<State>,
+}
+
+struct State {
+    engine: DecisionEngine,
+    journal: Option<crate::accounting::LocalAccounting>,
+    failed: bool,
+    used: bool,
 }
 
 impl SharedEngine {
@@ -43,20 +51,108 @@ impl SharedEngine {
     #[must_use]
     pub const fn new(engine: DecisionEngine) -> Self {
         Self {
-            engine: Mutex::new(engine),
+            engine: Mutex::new(State {
+                engine,
+                journal: None,
+                failed: false,
+                used: false,
+            }),
         }
     }
 
-    /// Runs `f` on the engine, for instance to close an operation or replace
-    /// the engine. Every other call waits until `f` returns, so `f` must not
+    /// Recover accounting from a private local directory, or explicitly
+    /// initialize its first snapshot on Unix. This must run before serving calls.
+    /// The journal keeps one exclusive local writer for this engine's lifetime.
+    /// It does not enable multiple replicas. Unknown operations and their
+    /// reservations remain charged after a restart until reconciled.
+    ///
+    /// # Errors
+    /// Refuses missing/corrupt established state, another writer, unsafe files,
+    /// incompatible limits, or an already configured or failed engine.
+    pub fn enable_local_accounting(
+        &self,
+        directory: &Path,
+        initialize: bool,
+    ) -> Result<(), crate::AccountingError> {
+        let mut state = self
+            .engine
+            .lock()
+            .map_err(|_| crate::AccountingError::Invalid)?;
+        if state.failed || state.journal.is_some() || state.used {
+            return Err(crate::AccountingError::InUse);
+        }
+        // Any failed restore may have modified part of the engine. Never use
+        // that partial state, even if the caller chooses to keep this object.
+        state.failed = true;
+        let journal =
+            crate::accounting::LocalAccounting::open(directory, initialize, &mut state.engine)?;
+        state.journal = Some(journal);
+        state.failed = false;
+        Ok(())
+    }
+
+    /// Replace the policy engine. With durable accounting the replacement
+    /// inherits all live reservations, budgets, detector history and tombstones.
+    /// An incompatible replacement leaves the existing engine in service.
+    ///
+    /// # Errors
+    /// Refuses incompatible accounting settings or an unavailable engine.
+    pub fn replace_engine(
+        &self,
+        mut replacement: DecisionEngine,
+    ) -> Result<(), crate::AccountingError> {
+        self.with(|current| {
+            if current.accounting_id.is_some() {
+                replacement.restore_accounting(current.accounting_snapshot()?)?;
+                replacement.accounting_id.clone_from(&current.accounting_id);
+            }
+            *current = replacement;
+            Ok(())
+        })
+        .map_err(|_| crate::AccountingError::Invalid)?
+    }
+
+    /// Runs `f` on the engine, for instance to close an operation. Replacing
+    /// a durable engine here fences it. Use [`Self::replace_engine`] for reloads.
+    /// Every other call waits until `f` returns, so `f` must not
     /// wait for another service. Use [`Self::evaluate_call`] to evaluate.
     ///
     /// # Errors
-    /// [`EnginePoisoned`], without calling `f`, after a panic in an earlier `f`
-    /// or commit.
+    /// [`EnginePoisoned`] after a panic or durable accounting failure. An
+    /// accounting error withholds the current output and every later call.
     pub fn with<T>(&self, f: impl FnOnce(&mut DecisionEngine) -> T) -> Result<T, EnginePoisoned> {
-        let mut engine = self.engine.lock().map_err(|_| EnginePoisoned)?;
-        Ok(f(&mut engine))
+        let mut state = self.engine.lock().map_err(|_| EnginePoisoned)?;
+        if state.failed {
+            return Err(EnginePoisoned);
+        }
+        state.used = true;
+        let output = f(&mut state.engine);
+        let State {
+            engine,
+            journal,
+            failed,
+            ..
+        } = &mut *state;
+        if let Some(journal) = journal
+            && journal.persist(engine).is_err()
+        {
+            // Never return an Allow or release authority after an uncertain
+            // write. The prior snapshot preserves every earlier reservation.
+            *failed = true;
+            return Err(EnginePoisoned);
+        }
+        Ok(output)
+    }
+
+    // Copying the rules for judgement changes no accounting. Persist only
+    // the subsequent commit, before its verdict can release authority.
+    fn inspect<T>(&self, f: impl FnOnce(&DecisionEngine) -> T) -> Result<T, EnginePoisoned> {
+        let mut state = self.engine.lock().map_err(|_| EnginePoisoned)?;
+        if state.failed {
+            return Err(EnginePoisoned);
+        }
+        state.used = true;
+        Ok(f(&state.engine))
     }
 
     /// Evaluates one call as [`DecisionEngine::evaluate_call`] does, without
@@ -75,7 +171,7 @@ impl SharedEngine {
         advisor: &mut dyn PolicyAdvisorPort,
         clock: &dyn Clock,
     ) -> Result<EvaluationOutput, EnginePoisoned> {
-        let evaluation = self.with(|engine| engine.begin(req))?;
+        let evaluation = self.inspect(|engine| engine.begin(req))?;
         let judgement = evaluation.judge(req, advisor, clock.now());
         self.with(|engine| engine.commit(req, judgement, clock.now()))
     }
@@ -93,7 +189,7 @@ impl SharedEngine {
         advisor: &mut dyn PolicyAdvisorPort,
         clock: &dyn Clock,
     ) -> Result<ApprovalAssessment, EnginePoisoned> {
-        let evaluation = self.with(|engine| engine.begin(req))?;
+        let evaluation = self.inspect(|engine| engine.begin(req))?;
         Ok(evaluation.assess_for_approval(req, advisor, clock.now()))
     }
 }

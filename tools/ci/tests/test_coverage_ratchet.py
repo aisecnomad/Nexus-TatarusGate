@@ -272,20 +272,18 @@ class TestWorkflowWiring(unittest.TestCase):
 
     def test_measures_workspace_changes_without_interrupting_scheduled_or_manual_runs(self):
         self.assertIn("workflow_dispatch:", self.code)
-        _, separator, events = self.code.partition("pull_request:\n    paths:\n")
-        self.assertTrue(separator)
-        paths = events.split("\n  schedule:", 1)[0].splitlines()
-        for needle in (
-            "crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**"
-        ):
-            with self.subTest(needle=needle):
-                self.assertIn(f"      - '{needle}'", paths)
-        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", self.code)
+        self.assertIn("workflow_call:", self.code)
+        self.assertIn("schedule:", self.code)
+        self.assertNotIn("pull_request:", self.code)
+        self.assertIn(
+            "cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}",
+            self.code,
+        )
 
     def test_compares_exports_on_a_fresh_runner_using_the_base_policy(self):
         measure, compare = self.code.split("\n  compare:\n")
         self.assertIn(
-            "COVERAGE_POLICY_REF: ${{ github.event.pull_request.base.sha || github.sha }}",
+            "COVERAGE_POLICY_REF: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}",
             measure,
         )
         for job in (measure, compare):
@@ -331,6 +329,18 @@ class TestWorkflowWiring(unittest.TestCase):
         self.assertIn("path: coverage-full.json", self.code)
         self.assertIn("needs.plan.outputs.reference_commit != ''", self.code)
         self.assertIn("path: coverage-reference.json", self.code)
+
+    def test_verified_ci_requires_coverage_and_uses_the_base_selector(self):
+        code = (ROOT / ".github/workflows/verified-ci.yml").read_text(encoding="utf-8")
+        self.assertIn("uses: $/.github/workflows/coverage.yml", code)
+        self.assertIn("python3 -I .ci/base/tools/ci/coverage_changes.py --head . --base .ci/base", code)
+        self.assertNotIn("python3 -I tools/ci/coverage_changes.py", code)
+        self.assertIn("needs.inventory.outputs.coverage_mode != 'skip'", code)
+        self.assertIn("printf 'mode=measure\\n'", code)
+        aggregate = code.split("  verified-ci:", 1)[1]
+        needs = re.search(r"^    needs: \[([^\]]+)\]$", aggregate, flags=re.M)
+        self.assertIsNotNone(needs)
+        self.assertIn("coverage", [name.strip() for name in needs.group(1).split(",")])
 
     def test_refuses_symlinked_inputs_and_summary(self):
         with tempfile.TemporaryDirectory() as td:

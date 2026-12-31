@@ -63,6 +63,9 @@ def expected(role: str, container: str, values: dict, release: str) -> list[str]
     if not isinstance(adapters_value, str):
         raise ValueError("securityAdaptersConfig must be a string")
     armed = bool(adapters_value)
+    budget = values.get("revocationJournalBudget", "")
+    encrypted = _flag(_object(values.get("securitySidecars", {}), "securitySidecars").get("enabled", False),
+                      "securitySidecars.enabled")
     if container == "stage-inputs":
         args = ["stage-runtime", "--copy-dir", "/source/identity:/work/identity",
                 "--copy-dir", "/source/config:/work/config"]
@@ -70,7 +73,8 @@ def expected(role: str, container: str, values: dict, release: str) -> list[str]
             args += ["--mkdir", "0700:/var/lib/tatarus/private"]
         if role == "processor":
             if armed:
-                args += ["--mkdir", "0700:/var/lib/tatarus/private/spool"]
+                args += ["--mkdir", "0700:/var/lib/tatarus/private/spool",
+                         "--mkdir", "0700:/var/lib/tatarus/private/accounting"]
             grant = _object(values.get("grantCounter", {}), "grantCounter")
             grant_mode = grant.get("mode", "")
             if grant_mode not in ("", "dir", "postgres"):
@@ -95,6 +99,21 @@ def expected(role: str, container: str, values: dict, release: str) -> list[str]
         if role == "connector":
             args += ["--copy-file", "/source/backend/credential:/work/private/credential"]
         return args
+    if role == "processor" and armed and encrypted and container != "processor":
+        if container == "stage-opa":
+            return ["stage-runtime", "--copy-dir", "/source/config:/work/config",
+                    "--mkdir", "0750:/run/opa/private"]
+        if container == "stage-ledger":
+            return ["stage-runtime", "--copy-dir", "/source/config:/work/config",
+                    "--copy-dir", "/source/secrets:/work/secrets", "--mkdir", "0750:/run/ledger/private",
+                    "--mkdir", "0700:/var/lib/ledger/data/private", "--mkdir", "0700:/var/lib/ledger/head/private"]
+        if container == "opa":
+            return ["run", "--server", "--skip-version-check", "--addr=unix:///run/opa/private/opa.sock",
+                    "--unix-socket-perm=660", "--config-file=/run/tatarus/config/opa.yaml",
+                    "/run/tatarus/config/policy.rego"]
+        if container == "ledger":
+            return ["audit-ledger", "serve", "--config", "/run/tatarus/config/ledger.json"]
+        raise ValueError("unknown encrypted audit container")
     if role == "processor" and armed and container == "stage-opa":
         return ["stage-runtime", "--mkdir", "0710:/run/opa/private"]
     if role == "processor" and armed and container == "stage-receipt-ledger":
@@ -174,11 +193,14 @@ def expected(role: str, container: str, values: dict, release: str) -> list[str]
         adapters = values.get("securityAdaptersConfig", "")
         if adapters:
             args += ["--security-adapters", f"{config}/{_text(adapters, 'securityAdaptersConfig')}"]
+            args += ["--accounting-dir", "/var/lib/tatarus/private/accounting"]
         else:
             args.append("--evaluation-adapters")
             if _flag(values.get("testEnvironmentPublicationCheck", False),
                      "testEnvironmentPublicationCheck"):
                 args.append("--test-environment-publication-check")
+        if budget:
+            args += ["--revocation-journal-budget", f"{config}/{_text(budget, 'revocationJournalBudget')}"]
         grant = _object(values.get("grantCounter", {}), "grantCounter")
         grant_mode = grant.get("mode", "")
         if grant_mode not in ("", "dir", "postgres"):
@@ -241,6 +263,8 @@ def expected(role: str, container: str, values: dict, release: str) -> list[str]
                 _text(values.get("revocationCluster"), "revocationCluster"),
                 "--key", f"{identity}/entry.key", "--freshness-key", f"{identity}/freshness.key",
                 "--network-config", f"{config}/network.json"]
+        if budget:
+            args += ["--journal-budget", f"{config}/{_text(budget, 'revocationJournalBudget')}"]
         if _flag(values.get("revocationDrillTiming", False), "revocationDrillTiming"):
             args.append("--drill-timing")
         return args

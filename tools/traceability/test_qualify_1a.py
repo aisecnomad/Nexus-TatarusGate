@@ -257,6 +257,11 @@ def set_sources(pods, installed):
             containers[service].setdefault("volumeMounts", []).append(
                 {"name": target, "mountPath": "/run/tatarus", "readOnly": True})
         if role == "processor" and armed:
+            state = installed.get("existingClaims", {}).get("processor") or "state-gateway-processor-0"
+            item["spec"]["volumes"].append({"name": "state", "persistentVolumeClaim": {"claimName": state}})
+            containers["stage-inputs"]["volumeMounts"].append({"name": "state", "mountPath": "/var/lib/tatarus"})
+            containers["processor"]["volumeMounts"].append({
+                "name": "state", "mountPath": "/var/lib/tatarus/private", "subPath": "private"})
             for vol_name, path, init_c, writer, reader in (
                 ("opa-socket", "/run/opa", "stage-opa", "opa", "processor"),
                 ("receipt-ledger-socket", "/run/receipt-ledger", "stage-receipt-ledger", "receipt-ledger", "processor"),
@@ -319,7 +324,9 @@ def pod(workload, on, *, armed=False):
             container["args"] += ["--trust-roots-sha256", ROOTS]
         if container["name"] == "processor":
             container["args"] += ["--wal-access-version", "3", "--wal-access-sha256", ACCESS, *(
-                ["--security-adapters", "/run/tatarus/config/" + ADAPTERS] if armed else ["--evaluation-adapters"])]
+                ["--security-adapters", "/run/tatarus/config/" + ADAPTERS,
+                 "--accounting-dir", "/var/lib/tatarus/private/accounting"]
+                if armed else ["--evaluation-adapters"])]
     staged = [container for container in listed if container["name"].startswith("stage-")]
     served = [container for container in listed if container not in staged]
     # A node reports the image it runs beside the image that was asked for.
@@ -633,6 +640,17 @@ class Review(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "staged-input destination is not shared"):
             renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
         service["volumeMounts"].pop()
+
+        state = next(item for item in processor["spec"]["volumes"] if item["name"] == "state")
+        state["persistentVolumeClaim"]["claimName"] = "other"
+        with self.assertRaisesRegex(ValueError, "retain its accounting claim"):
+            renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
+        state["persistentVolumeClaim"]["claimName"] = "state-gateway-processor-0"
+        private = next(item for item in service["volumeMounts"] if item["name"] == "state")
+        private["subPath"] = "alternate"
+        with self.assertRaisesRegex(ValueError, "does not mount the reviewed source"):
+            renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
+        private["subPath"] = "private"
 
         connector = next(item for item in first["pods"]["items"]
                          if deployment_manifest.cluster_record.workload(item, "gateway") == "connector")

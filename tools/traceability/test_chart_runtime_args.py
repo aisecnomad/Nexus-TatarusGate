@@ -66,6 +66,12 @@ class ExpectedRuntimeArgs(unittest.TestCase):
     def test_every_qualified_container_matches_chart_render(self):
         variants = (
             {},
+            {"evaluationAdapters": False, "securityAdaptersConfig": "adapters.json",
+             "revocationJournalBudget": "history.json",
+             "securitySidecars": {"enabled": True, "opaImage": self.base["images"]["opa"],
+                                  "opaConfigMap": "opa-config", "ledgerConfigMap": "ledger-config",
+                                  "ledgerSecret": "ledger-keys", "ledgerDataClaim": "ledger-data",
+                                  "ledgerHeadClaim": "ledger-head"}},
             {"bootstrap": {"backend": True, "revocation": True, "notAfter": 4102444800000}},
             {"grantCounter": {"mode": "dir"}, "refreshWorkingCertificates": True,
              "processorWalPkcs11Config": "wal-signer.json", "revocationDrillTiming": True,

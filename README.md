@@ -121,7 +121,12 @@ Stock Envoy sends MCP calls to `tatarus-extproc-server`. It checks workload iden
 
 The gateway handles `initialize` for legacy clients and `server/discover` for the modern protocol. Legacy clients must initialize again after an unknown or expired session. A tool appears only when its definition matches its signed pin, the caller holds a grant, no revocation applies and policy explicitly permits `tools/list`. Listing never authorizes a call. The upstream server must answer a `2026-07-28` inventory request in a single JSON page without requiring a session.
 
-The [standalone gateway](crates/tatarus-extproc-server/src/deployment/mod.rs) treats unknown taint as fully tainted. Session keys, budgets and behaviour counts are local to one process. See [known limits](docs/kernel/known-limits.md) before deploying multiple replicas.
+The [standalone gateway](crates/tatarus-extproc-server/src/deployment/mod.rs) treats unknown taint as fully tainted. Session keys are local to one process. Each armed processor persists its own budgets and behaviour counts across restarts. See [known limits](docs/kernel/known-limits.md) before deploying multiple replicas.
+
+Armed standalone adapters require [durable gateway accounting](docs/how-to/persist-gateway-accounting.md).
+The service image offers a [receipt journal](docs/how-to/receipt-ledger-socket.md) and an optional [encrypted receiver](docs/how-to/run-a-receipt-ledger.md).
+Before a campaign, size [revocation history](docs/how-to/size-revocation-history.md)
+and [audit capacity](docs/how-to/reconcile-replicas.md). These controls do not change the release qualification counts.
 
 ## Quick start
 

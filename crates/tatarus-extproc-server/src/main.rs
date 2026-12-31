@@ -86,7 +86,8 @@ use tatarus_extproc_server::deployment::{
 };
 use tatarus_extproc_server::feed::{FeedEvent, follow};
 use tatarus_extproc_server::files::{
-    InputPaths, Inputs, check_node_identity, load_node_and_audit_signer, read_public_key,
+    InputPaths, Inputs, check_node_identity, load_node_and_audit_signer,
+    load_revocation_journal_budget, read_public_key,
 };
 use tatarus_extproc_server::write_control::{
     DEFAULT_DESK_TIMEOUT, WriteAuthorityApi, WriteAuthorityConfig,
@@ -131,6 +132,8 @@ struct Args {
 enum Command {
     /// Answer Envoy's external authorizer and external processor.
     Serve(Box<ServeArgs>),
+    /// Run the separate durable receipt-ledger process on a peer-checked Unix socket.
+    AuditLedger(tatarus_extproc_server::audit_receiver::Args),
 }
 
 /// Keep the selected key source constant through every SIGHUP.
@@ -225,6 +228,14 @@ struct ServeArgs {
     /// `--grant-counter-postgres`.
     #[arg(long, conflicts_with = "grant_counter_postgres")]
     grant_counter_dir: Option<PathBuf>,
+    /// Private persistent directory for single-instance budget, behavior and
+    /// open-operation accounting. Required with --security-adapters.
+    #[arg(long)]
+    accounting_dir: Option<PathBuf>,
+    /// Create the first accounting snapshot once. Refuses an existing marker;
+    /// subsequent starts must omit this flag and resume the same directory.
+    #[arg(long, requires = "accounting_dir")]
+    initialize_accounting: bool,
     /// Private JSON configuration for a multi-host transactional PostgreSQL
     /// task-grant counter (`tatarus_proof.debit_grant`). Mutually exclusive
     /// with `--grant-counter-dir`.
@@ -339,6 +350,9 @@ struct ServeArgs {
     /// key.
     #[arg(long)]
     revocation_freshness_key: PathBuf,
+    /// Optional owner-controlled JSON history plan, shared with the revocation authority.
+    #[arg(long)]
+    revocation_journal_budget: Option<PathBuf>,
     /// A write-ahead log replica, as host:port=SPIFFE-ID. Repeat it for each
     /// replica.
     #[arg(long = "wal-replica", required = true)]
@@ -415,6 +429,7 @@ async fn main() -> Result<()> {
     }
     match Args::parse().command {
         Command::Serve(args) => Box::pin(run(*args)).await,
+        Command::AuditLedger(args) => tatarus_extproc_server::audit_receiver::run(args).await,
     }
 }
 
@@ -521,6 +536,20 @@ async fn run(args: ServeArgs) -> Result<()> {
             .map(|bind| (directory, bind))
         })
         .transpose()?;
+    if args.evaluation_adapters && args.security_adapters.is_some() {
+        bail!("--evaluation-adapters cannot be combined with --security-adapters");
+    }
+    if !args.evaluation_adapters && args.security_adapters.is_none() {
+        bail!(
+            "security adapters are required; pass --security-adapters, or --evaluation-adapters \
+             for an evaluation process that does not enforce Gate 5, the OPA advisor, the \
+             receipt spool or the vault broker"
+        );
+    }
+    ensure!(
+        args.security_adapters.is_none() || args.accounting_dir.is_some(),
+        "--security-adapters requires --accounting-dir on persistent storage; initialize once with --initialize-accounting and resume without that flag"
+    );
     let roots = Sha256Digest::from_hex(&args.trust_roots_sha256).context("--trust-roots-sha256")?;
     let paths = InputPaths {
         trust_roots: args.trust_roots,
@@ -530,6 +559,10 @@ async fn run(args: ServeArgs) -> Result<()> {
         policy_bundle: args.policy_bundle,
         state_directory: args.state_dir,
     };
+
+    let revocation_journal_budget =
+        load_revocation_journal_budget(args.revocation_journal_budget.as_deref())
+            .context("--revocation-journal-budget")?;
 
     // Pinned to the SPIFFE ID it starts with: the audit key is certified for
     // that workload, and a reload must not make this node another one.
@@ -722,11 +755,12 @@ async fn run(args: ServeArgs) -> Result<()> {
     // until the feed has verified a heartbeat for its head.
     let replica = Arc::new(Mutex::new(
         inputs
-            .revocation_replica(
+            .revocation_replica_with_budget(
                 &args.revocation_cluster,
                 read_public_key(&args.revocation_entry_key).context("--revocation-entry-key")?,
                 read_public_key(&args.revocation_freshness_key)
                     .context("--revocation-freshness-key")?,
+                revocation_journal_budget,
             )
             .context("revocation replica")?,
     ));
@@ -786,16 +820,6 @@ async fn run(args: ServeArgs) -> Result<()> {
         ),
         _ => bail!("--wal-access-version and --wal-access-sha256 must be set together"),
     };
-    if args.evaluation_adapters && args.security_adapters.is_some() {
-        bail!("--evaluation-adapters cannot be combined with --security-adapters");
-    }
-    if !args.evaluation_adapters && args.security_adapters.is_none() {
-        bail!(
-            "security adapters are required; pass --security-adapters, or --evaluation-adapters \
-             for an evaluation process that does not enforce Gate 5, the OPA advisor, the \
-             receipt spool or the vault broker"
-        );
-    }
     let recorder = DispatchRecorder::new(
         wal.clone(),
         signer,
@@ -940,6 +964,13 @@ async fn run(args: ServeArgs) -> Result<()> {
             tokio::runtime::Handle::current(),
         )
         .context("deployment")?;
+        let deployment = if let Some(directory) = &args.accounting_dir {
+            deployment
+                .with_local_accounting(directory, args.initialize_accounting)
+                .context("durable accounting")?
+        } else {
+            deployment
+        };
         let deployment = attach_gates(deployment, advisor, relationship, &spool, stream)
             .context("security adapters")?;
         if let Some((checked, _, _)) = &admission {
@@ -985,6 +1016,11 @@ async fn run(args: ServeArgs) -> Result<()> {
         tokio::runtime::Handle::current(),
     )
     .context("deployment")?;
+    if let Some(directory) = &args.accounting_dir {
+        deployment = deployment
+            .with_local_accounting(directory, args.initialize_accounting)
+            .context("durable accounting")?;
+    }
     if args.test_environment_publication_check {
         deployment = deployment
             .with_test_environment_publication_check(|observation| {

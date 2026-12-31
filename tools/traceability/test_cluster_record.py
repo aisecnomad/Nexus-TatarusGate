@@ -408,6 +408,7 @@ class Containers(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             cluster.check(nodes, pods, deployment=armed)
         self.assertIn("processor is not started with the manifest's --security-adapters", str(caught.exception))
+        self.assertIn("processor is not started with the manifest's --accounting-dir", str(caught.exception))
         for missing in ("stage-opa", "stage-receipt-ledger", "opa", "receipt-ledger"):
             self.assertIn(f"processor/{missing} is missing", str(caught.exception))
         nodes, pods = inventory(armed=True)

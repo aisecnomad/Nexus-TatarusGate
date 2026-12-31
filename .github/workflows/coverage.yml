@@ -5,26 +5,8 @@
 name: Coverage
 
 on:
+  workflow_call:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - '.cargo/**'
-      - 'tests/fixtures/**'
-      - 'tests/support/**'
-      - 'contracts/jcs/corpus/**'
-      - 'examples/envoy-baseline/**'
-      - 'tools/agentbom/fixtures/reviewed-tool-pins.json'
-      - '.github/workflows/coverage.yml'
-      - 'tools/ci/coverage-baseline.json'
-      - 'tools/ci/coverage_ratchet.py'
-      - 'tools/ci/tests/test_coverage_ratchet.py'
-      - 'tools/ci/cargo-llvm-cov.lock'
-      - 'tools/ci/fetch_cargo_llvm_cov.sh'
-      - 'tools/ci/read_lock.sh'
   schedule:
     # Wednesday 03:41 UTC: clear of the Monday Verified CI and Saturday fuzz
     # schedules, so a slow instrumented build contends with nothing.
@@ -38,12 +20,14 @@ defaults:
     shell: bash
 
 concurrency:
-  group: coverage-${{ github.ref }}
-  # Measure the latest revision of each PR and let scheduled/manual runs finish.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Run once through Verified CI on PRs: no duplicate standalone PR build.
+  # New branch pushes supersede their old measurement; merged main commits
+  # and independent weekly/manual runs retain their complete measurements.
+  group: coverage-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 env:
-  COVERAGE_POLICY_REF: ${{ github.event.pull_request.base.sha || github.sha }}
+  COVERAGE_POLICY_REF: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
   RUSTUP_TOOLCHAIN: '1.100.0'
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
