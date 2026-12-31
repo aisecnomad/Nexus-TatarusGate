@@ -19,6 +19,26 @@ The strongest status is "a named test passes on this commit" (`evidence.py --run
 
 Add an entry only for a test you have read. Mark `partial` when in doubt. Say what is not shown.
 
+## Find gaps in security-critical evidence
+
+Run these read-only queries from the repository root with the traceability dependencies installed.
+
+```sh
+python3 tools/traceability/evidence_gaps.py
+python3 tools/traceability/evidence_gaps.py --prefix REV --status partial --details
+python3 tools/traceability/evidence_gaps.py --phase 4 --exits-only --json
+```
+
+The summary counts matching requirements by section. Combine `--prefix`, `--component`,
+`--kind`, `--phase` and `--status` to narrow the list. Each requirement counts once.
+`--details` shows the exact ID and the requested verification for an unlinked requirement
+or the remaining limitation for a partial entry. `--json` includes both fields and linked test names.
+
+`--exits-only` selects roadmap exits by exact ID. An exit with no result has a null
+outcome. A null `exit_gate` means the requirement is outside the exit list. Deferral
+is tracked separately. Interpret any recorded outcome under the reported
+[acceptance profile](acceptance.md). The report runs no tests and grants no qualification.
+
 ## Keeping the map honest
 
 - Change `component-code.yaml` in the same commit that adds or removes the code it describes. `coverage.py`

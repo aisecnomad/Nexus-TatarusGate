@@ -59,9 +59,11 @@ class PartialReview(unittest.TestCase):
         review.reports = [self.review(), self.review("RC-3", self.rc3)]
         review.recheck()
         outcomes = claim_installation.assess(self.root, self.candidate, self.deployment)
-        self.assertEqual({name for name, status in outcomes.items() if status == "requires-joint-review"},
-                         {"RC-2", "RC-3"})
-        for key, change in (("observations", {}), ("index_sha256", "0" * 64),
+        self.assertEqual(outcomes["RC-2"], "missing-index")
+        self.assertEqual(outcomes["RC-3"], "missing-index")
+        self.assertFalse((self.root / "RC-2").exists())
+        self.assertFalse((self.root / "RC-3").exists())
+        for key, change in (("observations", {}), ("proposal_sha256", "0" * 64),
                             ("cluster", {"record_sha256": "0" * 64})):
             with self.subTest(key=key), patch.dict(review.reports[1], {key: change}), self.assertRaises(ValueError):
                 review.recheck()
@@ -82,20 +84,32 @@ class PartialReview(unittest.TestCase):
             })
             self.assertNotIn("containers", json.dumps(report))
             self.assertLessEqual(len(pack._public(report)), pack.MAX_PUBLIC_BYTES)
-            index = self.root / name
+            proposal = self.root / f"{name}.proposal"
             capture = self.root / f"{name}.capture"
+            self.assertFalse((self.root / name).exists())
             self.assertEqual(fixtures.read(capture)["observations"], report["observations"])
-            self.assertEqual(report["index"], fixtures.read(index))
-            self.assertEqual(report["index"]["result"]["level"], "deployed")
-            self.assertEqual(report["index_sha256"], digest(index))
+            self.assertEqual(report["proposal"], fixtures.read(proposal))
+            self.assertEqual(report["proposal"]["schema"], "tatarus.machine-proposal.v1")
+            self.assertEqual(report["proposal"]["producer"], "ci-collector")
+            self.assertEqual(report["proposal"]["status"], "proposed")
+            self.assertNotIn("outcome", report["proposal"])
+            self.assertNotIn("level", report["proposal"])
+            self.assertNotIn("result", report["proposal"])
+            self.assertEqual(report["proposal_sha256"], digest(proposal))
             self.assertEqual(report["capture_sha256"], digest(capture))
-            self.assertEqual(report["index"]["capture_sha256"], digest(capture))
-            for path in (index, capture):
+            self.assertEqual(report["proposal"]["capture_sha256"], digest(capture))
+            for path in (proposal, capture):
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(path.stat().st_nlink, 1)
-        checked = pack.checker.collect(self.root, self.candidate, self.deployment,
-                                       selected=pack.CLAIMS, qualification=pack.PROFILE)
-        self.assertEqual(tuple(checked["results"]), pack.CLAIMS)
+            # A proposal copied onto the reviewer index name is not a pass.
+            (self.root / name).write_bytes(proposal.read_bytes())
+            with self.assertRaises(ValueError):
+                pack.checker.collect(self.root, self.candidate, self.deployment,
+                                     selected=(name,), qualification=pack.PROFILE)
+            (self.root / name).unlink()
+        with self.assertRaises(FileNotFoundError):
+            pack.checker.collect(self.root, self.candidate, self.deployment,
+                                 selected=pack.CLAIMS, qualification=pack.PROFILE)
         with self.assertRaises(ValueError):
             pack.checker.collect(self.root, self.candidate, self.deployment, selected=pack.CLAIMS,
                                  qualification="production")
@@ -106,13 +120,19 @@ class PartialReview(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.review()
         self.assertEqual(original["capture_sha256"], digest(self.root / "RC-2.capture"))
-        self.assertEqual(original["index_sha256"], digest(self.root / "RC-2"))
+        self.assertEqual(original["proposal_sha256"], digest(self.root / "RC-2.proposal"))
+        self.assertFalse((self.root / "RC-2").exists())
         self.assertEqual(original["observations"]["checks"]["permitted"]["attempts"], 2)
-        (self.root / "RC-3").symlink_to(self.root / "outside")
+        (self.root / "RC-3.proposal").symlink_to(self.root / "outside")
         with self.assertRaises(FileExistsError):
             self.review("RC-3", self.rc3)
         self.assertFalse((self.root / "outside").exists())
         self.assertFalse((self.root / "RC-3.capture").exists())
+        (self.root / "RC-3.proposal").unlink()
+        (self.root / "RC-3").symlink_to(self.root / "outside")
+        with self.assertRaises(FileExistsError):
+            self.review("RC-3", self.rc3)
+        self.assertFalse((self.root / "outside").exists())
 
     def test_refuses_unsafe_metadata_and_directory_before_publication(self):
         for update in ({"claim": "../RC-2"}, {"claim": "RC-1"}, {"conditions": "x" * 513},

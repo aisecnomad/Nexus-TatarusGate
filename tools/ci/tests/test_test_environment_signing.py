@@ -52,10 +52,20 @@ class OriginTests(unittest.TestCase):
         build.mkdir()
         self.archive = commissioned / signed.PACKED
         self.archive.write_bytes(b"commissioned")
+        recovery = commissioned / "backend-recovery.json"
+        recovery.write_bytes(b'{"recovered":true}')
+        scans = commissioned / "commissioned-scans"
+        scans.mkdir()
+        summary = scans / "summary.json"
+        summary.write_bytes(b'{"clean":true}')
         self.receipt = commissioned / signed.REHEARSAL
         self.receipt.write_text(json.dumps({
             "source_commit": COMMIT, "run_id": RUN, "success": True,
             "archive_sha256": signed.sha256(self.archive),
+            "commissioned_sha256": {
+                "backend-recovery.json": signed.sha256(recovery),
+                "commissioned-scans/summary.json": signed.sha256(summary),
+            },
         }))
         self.binary = build / "binary"
         self.binary.write_bytes(b"build")
@@ -85,7 +95,11 @@ class OriginTests(unittest.TestCase):
         path.with_name(path.name + ".sigstore.json").write_text(signed.sha256(path))
 
     def cosign(self, command, **kwargs):
-        self.assertEqual(command[:2], [str(self.program), "verify-blob"])
+        copied_program = Path(command[0])
+        self.assertNotEqual(copied_program, self.program.resolve())
+        self.assertEqual(copied_program.name, "cosign")
+        self.assertEqual(copied_program.read_bytes(), b"stand-in")
+        self.assertEqual(command[1], "verify-blob")
         for flag, value in (
             ("--certificate-identity", f"https://github.com/{self.pinned.repository}/{WORKFLOW}@{REF}"),
             ("--certificate-oidc-issuer", "https://token.actions.githubusercontent.com"),
@@ -179,7 +193,12 @@ class OriginTests(unittest.TestCase):
         self.call(self.verify, "signed statement does not match")
 
     def test_signed_list_must_cover_the_complete_download(self):
-        (self.archive.parent / "extra").write_text("new")
+        extra = self.archive.parent / "extra"
+        extra.write_text("new")
+        self.call(self.verify, "commissioned file differs from the rehearsal receipt")
+        data = json.loads(self.receipt.read_text())
+        data["commissioned_sha256"]["extra"] = signed.sha256(extra)
+        self.receipt.write_text(json.dumps(data))
         self.call(self.verify, "differs from the signed SHA256SUMS")
 
     def test_even_consistently_signed_bytes_need_a_valid_build_record_and_receipt(self):
@@ -235,6 +254,8 @@ class OriginTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.call([str(alias / path.relative_to(self.root)) if arg == str(path) else arg for arg in argv],
                           "plain directory")
+        dotted = str(self.downloads / ".." / self.downloads.name)
+        self.call([dotted if arg == str(self.downloads) else arg for arg in self.verify], "plain directory")
 
     def test_unpinned_program_is_not_invoked(self):
         self.program.write_bytes(b"different")

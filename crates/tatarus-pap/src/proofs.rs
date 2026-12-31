@@ -1108,21 +1108,14 @@ fn currency_guarantees(
             let (ct, cf) = currency_guarantees(c, false, next)?;
             let (th_t, th_f) = currency_guarantees(th, allow_forbid_fail_closed, next)?;
             let (el_t, el_f) = currency_guarantees(el, allow_forbid_fail_closed, next)?;
-            // In a positive-polarity POL-063 `forbid`, `if context.input has currency then
-            // context.input.currency == "EUR" else true` fails closed (`true`) when
-            // `currency` is omitted, whereas in a `permit` or negative-polarity `forbid`
-            // (`unless` / `when { !(...) }`) `else true` would bypass currency!
-            // The `has` test must be on the record whose currency the `then` arm pins.
-            let forbid_fail_closed = match currency_has_test_parent(c) {
-                Some(parent) if allow_forbid_fail_closed && is_constant_true(el) => {
-                    th_t.intersect(&CurrencyScope::of(parent))
-                }
-                _ => CurrencyScope::none(),
-            };
-            let when_true = ct
-                .union(&th_t)
-                .intersect(&cf.union(&el_t))
-                .union(&forbid_fail_closed);
+            // Do NOT propagate `else true` out of an `if (has currency) then ... else true`
+            // guard into outer `&&` siblings: when conjoined with an amount clause, omitting
+            // `currency` makes the currency clause `true` while the amount clause can evaluate
+            // to `false`, causing the whole `forbid` to miss. Amount comparisons that rely on
+            // an optional currency must sit inside the `then` branch of the `has currency`
+            // guard so missing currency unconditionally fires the `forbid`.
+            let _ = allow_forbid_fail_closed;
+            let when_true = ct.union(&th_t).intersect(&cf.union(&el_t));
             let when_false = ct.union(&th_f).intersect(&cf.union(&el_f));
             Ok((when_true, when_false))
         }
@@ -1167,25 +1160,6 @@ fn currency_attr_parent(path: &[String]) -> Option<Vec<String>> {
     } else {
         None
     }
-}
-
-/// The record that an `<input record> has currency` test is about (`context.input has currency`
-/// is the empty path).
-fn currency_has_test_parent(expr: &Value) -> Option<Vec<String>> {
-    let has_body = expr
-        .as_object()
-        .filter(|o| o.len() == 1)
-        .and_then(|o| o.get("has"))
-        .and_then(Value::as_object)?;
-    let attr = has_body.get("attr").and_then(Value::as_str)?;
-    if !matches!(attr, "currency" | "currency_code") {
-        return None;
-    }
-    let path = has_body.get("left").and_then(attr_path)?;
-    (path.len() >= 2
-        && path.first().map(String::as_str) == Some("context")
-        && path.get(1).map(String::as_str) == Some("input"))
-    .then(|| path.get(2..).map(<[String]>::to_vec).unwrap_or_default())
 }
 
 /// If `attr_side` is a `context.input.<...>.currency` path and `lit_side` an ISO-4217 literal,
@@ -2843,10 +2817,13 @@ fn expr_implies(given: &Value, req: &Value) -> bool {
     }
     // Numeric & decimal comparison tightening: e.g., `x > 500` implies `x > 100`,
     // and `x.greaterThan(decimal("1000.0000"))` implies `x.greaterThan(decimal("100.0000"))`.
-    if let (Some((g_path, g_op, g_val)), Some((r_path, r_op, r_val))) = (
+    // Never compare raw `Long` integers against `10^-4`-scaled `decimal` values: a schema
+    // retyping between `Long` and `decimal` must require an explicit dual-signer exception.
+    if let (Some((g_kind, g_path, g_op, g_val)), Some((r_kind, r_path, r_op, r_val))) = (
         as_int_cmp(given).or_else(|| as_decimal_cmp(given)),
         as_int_cmp(req).or_else(|| as_decimal_cmp(req)),
-    ) && g_path == r_path
+    ) && g_kind == r_kind
+        && g_path == r_path
     {
         return match (g_op, r_op) {
             (">", ">") | (">=", ">=") | (">", ">=") => g_val >= r_val,
@@ -2863,6 +2840,12 @@ fn expr_implies(given: &Value, req: &Value) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumericKind {
+    Long,
+    Decimal,
+}
+
 fn as_if_then_else(expr: &Value) -> Option<(&Value, &Value, &Value)> {
     let ite = expr
         .as_object()
@@ -2872,7 +2855,7 @@ fn as_if_then_else(expr: &Value) -> Option<(&Value, &Value, &Value)> {
     Some((ite.get("if")?, ite.get("then")?, ite.get("else")?))
 }
 
-fn as_int_cmp(expr: &Value) -> Option<(Vec<String>, &str, i64)> {
+fn as_int_cmp(expr: &Value) -> Option<(NumericKind, Vec<String>, &str, i64)> {
     let obj = expr.as_object().filter(|o| o.len() == 1)?;
     let (op, body) = obj.iter().next()?;
     let map = body.as_object()?;
@@ -2880,13 +2863,13 @@ fn as_int_cmp(expr: &Value) -> Option<(Vec<String>, &str, i64)> {
         ">" | ">=" | "<" | "<=" | "==" => {
             let path = attr_path(map.get("left")?)?;
             let val = scalar_value(map.get("right"))?.as_i64()?;
-            Some((path, op.as_str(), val))
+            Some((NumericKind::Long, path, op.as_str(), val))
         }
         _ => None,
     }
 }
 
-fn as_decimal_cmp(expr: &Value) -> Option<(Vec<String>, &'static str, i64)> {
+fn as_decimal_cmp(expr: &Value) -> Option<(NumericKind, Vec<String>, &'static str, i64)> {
     let obj = expr.as_object().filter(|o| o.len() == 1)?;
     let (op, body) = obj.iter().next()?;
     let canon_op = match op.as_str() {
@@ -2911,7 +2894,7 @@ fn as_decimal_cmp(expr: &Value) -> Option<(Vec<String>, &'static str, i64)> {
     let path = attr_path(left_node)?;
     let dec_str = extract_decimal_literal(right_node)?;
     let val = parse_decimal_ten_thousandths(&dec_str)?;
-    Some((path, canon_op, val))
+    Some((NumericKind::Decimal, path, canon_op, val))
 }
 
 /// Checks if a policy's `when`/`unless` clauses contain a direct contradiction (`POL-136`).

@@ -28,6 +28,7 @@ def count(value, minimum=1):
 
 
 BUDGETED_PLAN = "tatarus.route-plan.v2"
+WITNESSED_CAPTURE = "tatarus.route-capture.v2"
 # Nearest-rank p99 selects the maximum below this size. This is a floor
 # on resolution, not a claim that the sample represents a deployment.
 P99_MIN = 100
@@ -37,6 +38,10 @@ BUDGET_FIELDS = {
     "max_gateway_p99_ns", "max_p99_difference_ns", "max_paired_delta_p99_ns",
     "max_baseline_errors", "max_gateway_errors", "min_paired_successes",
 }
+
+
+def profiled_plan(plan):
+    return plan["schema"] == BUDGETED_PLAN and "profile" in plan
 
 
 def validate_budgets(plan):
@@ -156,8 +161,11 @@ def summarize(plan, arm, expected_deployment):
 
 def compare(plan, capture, plan_sha256):
     validate_plan(plan)
-    fields(capture, {"schema", "scope", "candidate", "plan_sha256", "runs"})
-    require(capture["schema"] == "tatarus.route-capture.v1" and capture["scope"] == plan["scope"]
+    witnessed = isinstance(capture, dict) and capture.get("schema") == WITNESSED_CAPTURE
+    names = {"schema", "scope", "candidate", "plan_sha256", "runs"}
+    fields(capture, names | {"sources_sha256"} if witnessed else names)
+    require((witnessed and hex_value(capture["sources_sha256"], 64)
+             or capture["schema"] == "tatarus.route-capture.v1") and capture["scope"] == plan["scope"]
             and capture["candidate"] == plan["candidate"] and hex_value(plan_sha256, 64)
             and capture["plan_sha256"] == plan_sha256, "capture differs from reviewed plan")
     fields(capture["runs"], {"normal", *plan["dependencies"]})

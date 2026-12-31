@@ -17,7 +17,7 @@ import claim_revocation  # noqa: E402
 import qualify_kind as diagnostic  # noqa: E402
 
 
-def exercise_claims(kube, fixture, uids, *, minutes):
+def exercise_claims(kube, fixture, uids, *, minutes, measure_latency=False):
     """Use only the original commissioned checker and its pinned mTLS client."""
     refusal, _ = diagnostic.commissioned_client(kube, fixture, uids, "--expect-annotation-refusal")
     if (refusal is None or refusal.get("annotation_refused") is not True
@@ -39,7 +39,7 @@ def exercise_claims(kube, fixture, uids, *, minutes):
                 kube, monitor.read, minutes, timing=True, after_ack=monitor.probe
             )
             report["gateway_after_ack"] = monitor.summary()
-        report["wal_failover"] = claim_failover.run(kube, fixture, uids)
+        report["wal_failover"] = claim_failover.run(kube, fixture, uids, measure_latency=measure_latency)
     # Verify the same role boundaries again after the timed window and
     # replica outages, before the driver verifies the unmodified record.
     response, _ = diagnostic.commissioned_client(kube, fixture, uids, "--authority-check")

@@ -180,6 +180,12 @@ pub(crate) async fn serve(
     let subscriber = Listener::bind(dir, Endpoint::Push)?;
     let puller = Listener::bind(dir, Endpoint::Pull)?;
     let operator = Listener::bind(dir, Endpoint::Operator)?;
+    eprintln!(
+        "revocation journal at startup: free={} automated_available={} drill_available={}",
+        authority.remaining_operator_slots(),
+        authority.remaining_automated_pool_slots(),
+        authority.remaining_drill_slots(),
+    );
     let state = Arc::new(Mutex::new(authority));
     let updates = watch::Sender::new(());
     let local = serve_unix(

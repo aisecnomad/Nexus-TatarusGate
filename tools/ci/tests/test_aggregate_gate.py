@@ -7,7 +7,6 @@ the workflow and run with each combination of results, so that weakening it fail
 """
 
 import pathlib
-import re
 import subprocess
 import sys
 import unittest

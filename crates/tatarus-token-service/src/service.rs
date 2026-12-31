@@ -393,6 +393,8 @@ struct OfferedIntent {
     /// The digest of the record that carried the intent. Two intents are the same intent
     /// when they are the same record, as they are for a Receipt WAL replica.
     record: Sha256Digest,
+    /// The certified enforcement-point instance that signed the intent record.
+    writer: Option<tatarus_wal::record::Writer>,
     /// When the record says it was written.
     written_at: UnixMillis,
 }
@@ -417,6 +419,8 @@ struct HeldIntent {
     tool: ToolName,
     /// The digest of the record that carried it.
     record: Sha256Digest,
+    /// The certified enforcement-point instance that signed the intent record.
+    writer: Option<tatarus_wal::record::Writer>,
     /// None for the single-reader API. A provisional record is invisible to mints.
     witnesses: Option<IntentWitnesses>,
     /// Whether another record was read for the operation. An enforcement point writes one
@@ -769,6 +773,16 @@ impl TokenService {
             .map_err(MintError::Approval)
     }
 
+    /// Reports the current [`tatarus_approval::TicketState`] of a held approval
+    /// ticket, if still retained in memory.
+    #[must_use]
+    pub fn approval_ticket_state(
+        &self,
+        ticket_id: &tatarus_core::TicketId,
+    ) -> Option<tatarus_approval::TicketState> {
+        self.approvals.ticket_state(ticket_id).cloned()
+    }
+
     /// Checks `pod_uid` against the state isolation `agent_spiffe` declares, changing nothing.
     ///
     /// Returns the binding to record once the mint this check belongs to has succeeded, or
@@ -781,7 +795,7 @@ impl TokenService {
         txn: &Txn,
         sub: &Subject,
     ) -> Result<Option<PodBinding>, MintError> {
-        let violation = || MintError::StateIsolationViolation {
+        let violation = |isolation| MintError::StateIsolationViolation {
             isolation,
             pod_uid: pod_uid.clone(),
         };
@@ -789,12 +803,24 @@ impl TokenService {
         let wanted = match isolation {
             StateIsolation::PerTxnPod => PodBindingState::PerTxn(txn.clone()),
             StateIsolation::SingleUser => PodBindingState::SingleUser(sub.clone()),
-            StateIsolation::PerRequest | StateIsolation::SharedMutable => return Ok(None),
+            StateIsolation::PerRequest | StateIsolation::SharedMutable => {
+                // A new catalog changes how an unbound pod can serve. It cannot
+                // clear state that this pod kept under its earlier declaration.
+                return match self.pod_isolation.get(&key) {
+                    Some(PodBindingState::PerTxn(held)) if held != txn => {
+                        Err(violation(StateIsolation::PerTxnPod))
+                    }
+                    Some(PodBindingState::SingleUser(held)) if held != sub => {
+                        Err(violation(StateIsolation::SingleUser))
+                    }
+                    _ => Ok(None),
+                };
+            }
         };
         match self.pod_isolation.get(&key) {
             None => Ok(Some((key, wanted))),
             Some(held) if *held == wanted => Ok(None),
-            Some(_) => Err(violation()),
+            Some(_) => Err(violation(isolation)),
         }
     }
 

@@ -38,9 +38,17 @@ async fn refresh_keeps_registry_generation_pending_calls_and_rate_budget() {
         .to_vec();
     let mut accepted = updated.working_certificates.clone();
     accepted.extend(new_keys);
-    gateway.refresh_working_certificates(accepted).unwrap();
+    gateway
+        .refresh_working_certificates(accepted.clone())
+        .unwrap();
     assert_eq!(gateway.trust().registry.digest(), current_registry);
     assert_eq!(gateway.trust().working_certificates.len(), 2);
+    let after_refresh = gateway.trust();
+    gateway.refresh_working_certificates(accepted).unwrap();
+    assert!(
+        std::sync::Arc::ptr_eq(&after_refresh, &gateway.trust()),
+        "no-op working-certificate refresh must not reallocate TrustState"
+    );
     assert!(gateway.refresh_working_certificates(Vec::new()).is_err());
     assert_eq!(gateway.trust().working_certificates.len(), 2);
     let second = envoy.check(&request).await.message.unwrap();

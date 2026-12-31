@@ -327,6 +327,16 @@ impl TokenEndpoint {
             .map_err(|_| Reason::ApprovalRequired)
     }
 
+    /// Reports the current lifecycle state of a held approval ticket, if still
+    /// present in the embedded Token Service.
+    #[must_use]
+    pub fn approval_ticket_state(
+        &self,
+        ticket_id: &tatarus_core::TicketId,
+    ) -> Option<tatarus_approval::TicketState> {
+        self.service.lock().ok()?.approval_ticket_state(ticket_id)
+    }
+
     /// Installs a fail-closed [`tatarus_token_service::TaintSource`] on the
     /// running Token Service (`DEL-068`). This is an in-process host capability;
     /// neither exchange bodies nor proxy headers can supply taint evidence.

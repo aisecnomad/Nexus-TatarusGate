@@ -510,8 +510,9 @@ reason says where to look.
   pod UID. Restrict each port with a network policy as well: the allowlist
   decides who is served, and the policy decides who can open a connection.
 - A restart loses live trees and their local budgets. Signed cumulative
-  limits require [shared reservations](#cumulative-limits). Alert on
-  `token service listening` and verify the original writer before resuming.
+  limits require [shared reservations](#cumulative-limits). On
+  `token service listening`, verify the original writer before resuming and
+  follow [Start a new tree after a restart](#start-a-new-tree-after-a-restart).
 - The allowances limit one workload, so that a compromised or faulty caller
   cannot take the service from the others or open trees without end. They are
   kept in memory, per pod and by this process alone, and a gateway's is shared
@@ -661,6 +662,32 @@ pod that was held before a restart is still held after it.
   There is no command that releases one binding (known limit TD18).
 
 The limits are [TD18](../kernel/known-limits.md#tatarus-tokend).
+
+## Start a new tree after a restart
+
+1. Start one Token Service with its retained state directory and original
+   [reservation writer](#cumulative-limits). Wait for successful token health and
+   [refresh the processor and connector's working certificates](../../deploy/helm/tatarusgate/README.md#refresh-working-certificates)
+   before sending work. The service issues a new signing key at startup.
+2. If an earlier dispatch has an unknown outcome, reconcile its operation ID with
+   the receipt log and the resource before authorizing another attempt.
+3. Replace a pod bound to the earlier tree with a new pod UID. A pod bound
+   to a single subject may serve that same subject again under compatible
+   isolation rules. Both restrictions survive a catalog change to
+   `per_request` or `shared_mutable`. Keep the binding journal.
+4. Obtain fresh authorization for the work. An authorized edge on the
+   direct-root route verifies the workload or user session and submits a new
+   root request. Rust edges can call `TokenServiceClient::mint_root` with the
+   expected audience URI and a deadline. A deployment with signed federation
+   routes requires a freshly verified credential on the
+   [federated root route](configure-federated-roots.md).
+5. Use the new tree ID for later exchanges and obtain the grants and approvals
+   the new call requires. The replacement tree has a fresh local budget.
+   Shared cumulative reservations continue to count through their spending window.
+
+The loopback test `fresh_authorization_restores_exchange_on_a_replacement_pod`
+keeps the issuer roots, key manager and catalog across restart. It checks the
+old token's refusal and a successful exchange under the newly authorized tree.
 
 ## Revocation recovery
 

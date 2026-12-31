@@ -103,7 +103,7 @@ use tokio::runtime::Handle;
 
 use crate::gateway::{CallParts, Gateway, RouteSettings};
 use crate::peer::PresentedPeer;
-pub(crate) use authority::{CeremonyAssessError, CeremonyRevocationCheck};
+pub(crate) use authority::{CeremonyAssessError, CeremonyRevocationCheck, StageRemoteWriteError};
 pub use exchange::{CallExchange, ExchangeSource, ServicePort, TokenServiceExchange};
 pub use grant_counter::{PostgresGrantCounter, PostgresGrantCounterConfig};
 pub use inventory::{InventoryUnavailable, MtlsInventory, ToolInventory};
@@ -670,6 +670,11 @@ impl<X: ExchangeSource> Deployment<X> {
             &self.shared.config.token_service,
             self.shared.clock.now(),
         )?;
+        // Avoid reallocating `Arc<TrustState>` on no-op periodic polls; in-flight
+        // calls and `release_list` check `Arc::ptr_eq(&self.trust, &shared.trust())`.
+        if certificates == current.working_certificates {
+            return Ok(());
+        }
         *current = Arc::new(TrustState {
             registry: current.registry.clone(),
             roots: current.roots.clone(),

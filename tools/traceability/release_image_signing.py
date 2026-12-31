@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 from pathlib import Path
 import sys
 import tarfile
@@ -62,16 +61,17 @@ def _verify_blob_signature(
     bundle: Path,
     *,
     repository: str,
+    repository_id: str,
+    owner_id: str,
     tag: str,
     commit: str,
 ) -> None:
-    data = dist.load_object(bundle)
-    if (
-        data.get("mediaType") != gate.BUNDLE_TYPE
-        or "dsseEnvelope" in data
-        or not isinstance(data.get("messageSignature"), dict)
-    ):
-        raise ValueError(f"expected a Sigstore v0.3 blob signature for {blob.name}")
+    data = dist.load_object(bundle, gate.MAX_ENVELOPE_BYTES)
+    gate.verify_sigstore_blob_bundle(
+        data,
+        repository_id=repository_id,
+        owner_id=owner_id,
+    )
     ref = "refs/tags/" + tag
     identity = f"https://github.com/{repository}/{CONTAINER_WORKFLOW_ENTRY}@{ref}"
     rebuild.run(
@@ -186,6 +186,12 @@ def prepare_package(args: argparse.Namespace) -> None:
         staged.rename(args.output / "candidate")
 
 
+def _snapshot_trust_keys(source: Path, dest: Path) -> None:
+    dest.mkdir(mode=0o700)
+    for role in ("builder", *signing.REVIEWERS):
+        rebuild.snapshot(source / f"{role}.pub", dest / f"{role}.pub", 4096)
+
+
 def authorize(args: argparse.Namespace) -> None:
     """Stage only images containing independently rebuilt and production-reviewed services."""
     lock = gate.read_lock(rebuild.HERE / "release.lock")
@@ -193,13 +199,17 @@ def authorize(args: argparse.Namespace) -> None:
     args.output.mkdir(mode=0o700)
     with TemporaryDirectory(dir=args.output) as directory:
         private = Path(directory)
+        # Snapshot the three role public keys once so every role check in this
+        # authorization observes the exact same immutable trust material.
+        trust = private / "trust"
+        _snapshot_trust_keys(args.trust, trust)
         # This runs the same service gate, including the annotated tag, builder signature,
         # exact public inventories and two independent maintainer approvals.
         services = private / "services"
         signing.authorize_services(argparse.Namespace(
             tag=args.tag, commit=args.commit, input_commit=args.input_commit,
             request_sha256=args.service_request_sha256, binaries=args.binaries,
-            trust=args.trust, output=services,
+            trust=trust, output=services,
         ))
         reviewed = services / "reviewed"
         service_request = dist.load_object(reviewed / "request.json")
@@ -215,8 +225,12 @@ def authorize(args: argparse.Namespace) -> None:
             manifests=staged / "manifests", reviewed=reviewed,
         )
         record = approved_request(approvals / REQUEST, args.request_sha256, request)
+        reviewer_keys = set()
         for role in signing.REVIEWERS:
-            candidate.verify_role(role, args.trust, approvals, record, IMAGE_REQUEST_NAMESPACE)
+            key = candidate.verify_role(role, trust, approvals, record, IMAGE_REQUEST_NAMESPACE)
+            if key in reviewer_keys:
+                raise ValueError("container signing reviewers must be distinct")
+            reviewer_keys.add(key)
         (approvals / REQUEST).rename(staged / REQUEST)
         (reviewed / "trusted_root.json").rename(staged / "trusted_root.json")
         staged.rename(args.output / "reviewed")
@@ -249,8 +263,13 @@ def verify_signed_archives(
                 bundle = root / (blob.name + ".sigstore.json")
                 rebuild.snapshot(signatures_dir / bundle.name, bundle, gate.MAX_ENVELOPE_BYTES)
                 bundle_hashes[bundle.name] = gate.sha256_file(bundle)
-                _verify_blob_signature(cosign, root, blob, bundle, repository=request["repository"],
-                                       tag=tag, commit=commit)
+                _verify_blob_signature(
+                    cosign, root, blob, bundle,
+                    repository=request["repository"],
+                    repository_id=request["repository_id"],
+                    owner_id=request["owner_id"],
+                    tag=tag, commit=commit,
+                )
 
     record_obj = {
         "schema": IMAGE_REVIEW_NAMESPACE,

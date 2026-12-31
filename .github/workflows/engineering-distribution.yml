@@ -139,6 +139,14 @@ jobs:
           envoy_amd64_ref="${envoy_repo}@${envoy_amd64_digest}"
           docker pull --platform linux/amd64 "$envoy_amd64_ref"
           envoy_config_digest=$(docker image inspect --format '{{.Id}}' "$envoy_amd64_ref")
+          opa_ref=$("$RUNNER_TEMP/distribution-python/bin/python" -I -B -c \
+            'import yaml, pathlib; print(yaml.safe_load(pathlib.Path("deploy/helm/tatarusgate/values.yaml").read_text())["images"]["opa"])')
+          opa_repo=${opa_ref%@*}
+          opa_amd64_digest=$(docker buildx imagetools inspect --raw "$opa_ref" \
+            | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] | if length == 1 then .[0] else error("expected unique linux/amd64 OPA manifest") end')
+          opa_amd64_ref="${opa_repo}@${opa_amd64_digest}"
+          docker pull --platform linux/amd64 "$opa_amd64_ref"
+          opa_config_digest=$(docker image inspect --format '{{.Id}}' "$opa_amd64_ref")
           (
             cd "$scan_cwd"
             "$RUNNER_TEMP/trivy/trivy" image --download-db-only \
@@ -155,6 +163,10 @@ jobs:
               --config "" --ignorefile "" --show-suppressed \
               --image-src docker --scanners vuln --format json --timeout 5m \
               --output "$RUNNER_TEMP/image-scans/envoy.json" "$envoy_amd64_ref"
+            "$RUNNER_TEMP/trivy/trivy" image --skip-db-update --cache-dir "$RUNNER_TEMP/trivy-cache" \
+              --config "" --ignorefile "" --show-suppressed \
+              --image-src docker --scanners vuln --format json --timeout 5m \
+              --output "$RUNNER_TEMP/image-scans/opa.json" "$opa_amd64_ref"
           )
           "$RUNNER_TEMP/distribution-python/bin/python" -I -B tools/ci/check_image_scan.py \
             --distribution "$RUNNER_TEMP/distribution" \
@@ -164,6 +176,10 @@ jobs:
             --envoy-values deploy/helm/tatarusgate/values.yaml \
             --envoy-manifest-digest "$envoy_amd64_digest" \
             --envoy-config-digest "$envoy_config_digest" \
+            --opa-scan "$RUNNER_TEMP/image-scans/opa.json" \
+            --opa-values deploy/helm/tatarusgate/values.yaml \
+            --opa-manifest-digest "$opa_amd64_digest" \
+            --opa-config-digest "$opa_config_digest" \
             --exceptions tools/ci/image-scan-exceptions.json \
             --output "$RUNNER_TEMP/image-scans/summary.json"
       - name: Validate and package the composite Helm chart
@@ -172,6 +188,8 @@ jobs:
           HELM="$RUNNER_TEMP/helm/helm" CHART_PYTHON="$RUNNER_TEMP/distribution-python/bin/python" \
             bash deploy/helm/tatarusgate/ci/render-check.sh
           "$RUNNER_TEMP/distribution-python/bin/python" -B tools/helm/test_chart.py --helm "$RUNNER_TEMP/helm/helm"
+          HELM="$RUNNER_TEMP/helm/helm" "$RUNNER_TEMP/distribution-python/bin/python" -B \
+            tools/traceability/test_chart_runtime_args.py
           mkdir "$RUNNER_TEMP/chart"
           "$RUNNER_TEMP/helm/helm" package deploy/helm/tatarusgate \
             --destination "$RUNNER_TEMP/chart" \
@@ -296,6 +314,17 @@ jobs:
             "$RUNNER_TEMP/engineering-distribution/distribution.json" > /dev/null
           docker pull --platform linux/amd64 "$envoy_amd64_ref"
           envoy_config_digest=$(docker image inspect --format '{{.Id}}' "$envoy_amd64_ref")
+          opa_ref=$("$RUNNER_TEMP/chart-validation/bin/python" -I -B -c \
+            'import yaml, pathlib; print(yaml.safe_load(pathlib.Path("deploy/helm/tatarusgate/values.yaml").read_text())["images"]["opa"])')
+          opa_repo=${opa_ref%@*}
+          opa_amd64_digest=$(docker buildx imagetools inspect --raw "$opa_ref" \
+            | jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] | if length == 1 then .[0] else error("expected unique linux/amd64 OPA manifest") end')
+          opa_amd64_ref="${opa_repo}@${opa_amd64_digest}"
+          jq -e --arg index "$opa_ref" --arg child "$opa_amd64_ref" \
+            '.opa_index == $index and .opa_image == $child and .security_adapter_containers.opa == $child' \
+            "$RUNNER_TEMP/engineering-distribution/distribution.json" > /dev/null
+          docker pull --platform linux/amd64 "$opa_amd64_ref"
+          opa_config_digest=$(docker image inspect --format '{{.Id}}' "$opa_amd64_ref")
           (
             cd "$scan_cwd"
             "$RUNNER_TEMP/trivy/trivy" image --download-db-only \
@@ -310,6 +339,10 @@ jobs:
               --config "" --ignorefile "" --show-suppressed \
               --image-src docker --scanners vuln --format json --timeout 5m \
               --output "$RUNNER_TEMP/commissioned-scans/envoy.json" "$envoy_amd64_ref"
+            "$RUNNER_TEMP/trivy/trivy" image --skip-db-update --cache-dir "$RUNNER_TEMP/trivy-cache" \
+              --config "" --ignorefile "" --show-suppressed \
+              --image-src docker --scanners vuln --format json --timeout 5m \
+              --output "$RUNNER_TEMP/commissioned-scans/opa.json" "$opa_amd64_ref"
           )
           "$RUNNER_TEMP/chart-validation/bin/python" -I -B tools/ci/check_image_scan.py \
             --distribution "$RUNNER_TEMP/engineering-distribution" \
@@ -319,6 +352,10 @@ jobs:
             --envoy-values deploy/helm/tatarusgate/values.yaml \
             --envoy-manifest-digest "$envoy_amd64_digest" \
             --envoy-config-digest "$envoy_config_digest" \
+            --opa-scan "$RUNNER_TEMP/commissioned-scans/opa.json" \
+            --opa-values deploy/helm/tatarusgate/values.yaml \
+            --opa-manifest-digest "$opa_amd64_digest" \
+            --opa-config-digest "$opa_config_digest" \
             --exceptions tools/ci/image-scan-exceptions.json \
             --output "$RUNNER_TEMP/commissioned-scans/summary.json"
       - name: Preserve executable modes in the downloadable artifact
@@ -334,9 +371,9 @@ jobs:
         run: |
           set -euo pipefail
           clients=$(mktemp -d "$RUNNER_TEMP/chart-tools.XXXXXXXX")
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 90 \
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 90 \
             --output "$clients/kind" https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 90 \
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 90 \
             --output "$clients/kubectl" https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl
           printf '%s  %s\n' aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d "$clients/kind" \
             6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f "$clients/kubectl" | sha256sum --check --strict
@@ -362,7 +399,15 @@ jobs:
           # Keep the ten-claim diagnostic separate. Only the verified CI
           # rehearsal on PR and main checks measured partial evidence.
           if [[ "$GITHUB_EVENT_NAME" == pull_request || "$GITHUB_EVENT_NAME" == push ]]; then
-            args+=(--qualification-report "$RUNNER_TEMP/policy-review.json")
+            # Verify the executable against examples/envoy-baseline/main.go
+            # before adding it to a disposable, network-isolated test image.
+            umask 077
+            envoy="$(mktemp "$RUNNER_TEMP/commission-envoy.XXXXXX")"
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --tlsv1.2 --max-filesize 536870912 --max-time 120 \
+              --output "$envoy" https://github.com/envoyproxy/envoy/releases/download/v1.40.2/envoy-1.40.2-linux-x86_64
+            args+=(--qualification-report "$RUNNER_TEMP/policy-review.json" --write-envoy "$envoy")
+            args+=(--check-private-review)
           fi
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             args+=(--check-claim-client)
@@ -380,8 +425,10 @@ jobs:
             -cf - -C "$RUNNER_TEMP" engineering-distribution | cmp - "$RUNNER_TEMP/engineering-distribution.tar"
           printf '%s  %s\n' "$ARCHIVE_SHA256" "$RUNNER_TEMP/engineering-distribution.tar" | sha256sum --check --strict
           receipt="$RUNNER_TEMP/commissioned-read.json"
-          jq -e --arg digest "$ARCHIVE_SHA256" --arg run "$GITHUB_RUN_ID" \
-            'select(.success == true) | .archive_sha256 = $digest | .run_id = $run' "$receipt" > "$receipt.new"
+          companions=$(python3 -I -B tools/ci/commissioned_digests.py "$RUNNER_TEMP")
+          jq -e --arg digest "$ARCHIVE_SHA256" --arg run "$GITHUB_RUN_ID" --argjson companions "$companions" \
+            'select(.success == true) | .archive_sha256 = $digest | .run_id = $run | .commissioned_sha256 = $companions' \
+            "$receipt" > "$receipt.new"
           mv "$receipt.new" "$receipt"
       - name: Check measured RC-2 and RC-3 and the RC-8 rehearsal against this installation
         if: github.event_name == 'pull_request' || github.event_name == 'push'
@@ -410,22 +457,44 @@ jobs:
               .review.refusals.weaker_probe.refused_by == "probe" and
               .review.refusals.weaker_corpus.refused_by == "recorded_input" and
               .review.refusals.weaker_structure.refused_by == "subsumption") and
-            all(.checks[]; .candidate == $candidate and .index.result.candidate == $candidate and
+            all(.checks[]; .candidate == $candidate and
               .profile == "test-environment" and .release_authorized == false and
-              .index.claim == .claim and .index.result.outcome == "pass" and
-              .index.result.level == "deployed" and .index.capture_sha256 == .capture_sha256)
+              (.proposal | keys == ["candidate","capture_sha256","claim","producer","profile","release_authorized","schema","status"]) and
+              .proposal.schema == "tatarus.machine-proposal.v1" and
+              .proposal.producer == "ci-collector" and .proposal.status == "proposed" and
+              .proposal.claim == .claim and .proposal.candidate == $candidate and
+              .proposal.profile == "test-environment" and .proposal.release_authorized == false and
+              .proposal.capture_sha256 == .capture_sha256 and
+              (.proposal_sha256 | test("^[0-9a-f]{64}$")) and
+              (has("index") | not))
           ' "$file" >/dev/null
           # The bounded public report excludes tokens, private inventories
           # and Pod logs. Retain its exact pins for the acceptance review.
           jq -c '.checks[] | {reviewed_claim: .}' "$file"
           jq -c 'del(.checks)' "$file"
           sha256sum "$file"
+      - name: Verify the isolated approval pilot on the same candidate
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          jq -ec --slurpfile policy "$RUNNER_TEMP/policy-review.json" '
+            .service_image as $base |
+            .approved_write_pilot |
+            select(.schema == "tatarus.write-pilot.v1" and .success == true and .release_authorized == false and
+              .candidate == $policy[0].candidate and .connector_sha256 == $policy[0].programs["tatarus-connector"] and
+              .base_image == $base and .scope == "isolated-engineering-pod" and .approval == "simulated-webauthn" and
+              .test == "approved::processes::approved_write_survives_a_backend_process_restart" and
+              (.pilot.image | startswith("ghcr.io/aisecnomad/tatarusgate-write-check@sha256:")) and
+              all(.output_sha256, .pilot.envoy_sha256, .pilot.harness_sha256; test("^[0-9a-f]{64}$")))
+          ' "$RUNNER_TEMP/commissioned-read.json" | tee "$RUNNER_TEMP/approved-write-pilot.json"
       - name: Retain partial test-environment observations
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-environment-policy-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/policy-review.json
+          path: |
+            ${{ runner.temp }}/policy-review.json
+            ${{ runner.temp }}/approved-write-pilot.json
           if-no-files-found: error
           retention-days: 14
       - name: Retain commissioned engineering distribution, scan summary, and public receipts
@@ -542,11 +611,17 @@ jobs:
                  .checks[0].cluster == .checks[1].cluster and
                  (.checks[0].cluster.record_sha256 | test("^[0-9a-f]{64}$")) and
                  all(.checks[]; .candidate == $report.candidate and .profile == $report.profile and
-                   .release_authorized == false and .index.claim == .claim and
-                   .index.result.candidate == $report.candidate and .index.result.level == "deployed" and
-                   .index.result.outcome == "pass" and .index.capture_sha256 == .capture_sha256 and
+                   .release_authorized == false and
+                   (.proposal | keys == ["candidate","capture_sha256","claim","producer","profile","release_authorized","schema","status"]) and
+                   .proposal.schema == "tatarus.machine-proposal.v1" and
+                   .proposal.producer == "ci-collector" and .proposal.status == "proposed" and
+                   .proposal.claim == .claim and .proposal.candidate == $report.candidate and
+                   .proposal.profile == $report.profile and .proposal.release_authorized == false and
+                   .proposal.capture_sha256 == .capture_sha256 and
+                   (has("index") | not) and
                    (.capture_sha256 | test("^[0-9a-f]{64}$")) and
-                   $report.claims[.claim].evidence_check == "requires-joint-review") and
+                   (.proposal_sha256 | test("^[0-9a-f]{64}$")) and
+                   $report.claims[.claim].evidence_check == "missing-index") and
                  (.publication_rehearsal | .claim == "RC-8" and .accepted == false and
                    .release_authorized == false and .scope == "rehearsal" and .custody == "same-host" and
                    .review.floor_sha256 == $fresh.floor_sha256)) and
@@ -589,7 +664,7 @@ jobs:
           jq -r '
             "## Release 1a cluster checks",
             "The inventory matched all 18 containers across eight workloads on three kind nodes.",
-            "RC-2 and RC-3 passed the deployment checker on this installation. Independent acceptance is pending.",
+            "RC-2 and RC-3 measurements passed the deployment checker on this installation. Independent acceptance is pending.",
             "RC-8 used same-host test signers to replay measured policy decisions and remains a rehearsal.",
             "The processor denied the agent permission to issue a grant and rejected an unknown ticket before and after the drill. No human approved a write.",
             (.claim_diagnostics.gateway_after_ack |

@@ -538,10 +538,15 @@ impl WalStore {
             }),
             Err(error) => {
                 let mut index = lock(&self.index);
-                // Release the slot and the claim unless another caller is
-                // waiting on the slot. This function and the map each hold
-                // one reference.
-                if Arc::strong_count(&cell) == 2 && !cell.initialized() {
+                // Drop our handle under the lock so the last failing caller
+                // reliably observes `strong_count == 1` (the map's reference
+                // alone) and never leaks a phantom slot/claim.
+                drop(cell);
+                let unused = index
+                    .slots
+                    .get(&digest)
+                    .is_some_and(|held| Arc::strong_count(held) == 1 && !held.initialized());
+                if unused {
                     index.slots.remove(&digest);
                     if index
                         .claims

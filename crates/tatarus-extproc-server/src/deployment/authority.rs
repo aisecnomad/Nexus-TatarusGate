@@ -20,6 +20,12 @@ use super::{Deployment, ExchangeSource};
 use crate::approval_host::HostError;
 
 const CAPACITY: usize = 4096;
+/// Maximum concurrent live task grants held for a single workload identity,
+/// preventing one agent from exhausting [`CAPACITY`] for other agents.
+const MAX_GRANTS_PER_ACTOR: usize = 256;
+/// Maximum concurrent staged approved writes held for a single workload
+/// identity, preventing one agent from exhausting [`CAPACITY`] for others.
+const MAX_WRITES_PER_ACTOR: usize = 256;
 
 type WriteKey = (Txn, SpiffeId, Sha256Digest);
 
@@ -81,7 +87,12 @@ impl Authority {
         } else {
             WriteSpend::BindingMismatch
         };
-        tracing::info!(?reason, "staged write approval spent");
+        tracing::info!(
+            txn = %key.0,
+            backend = %approval.subject.backend,
+            ?reason,
+            "staged write approval spent"
+        );
         matched.then_some(approval)
     }
 
@@ -130,7 +141,8 @@ impl<X: ExchangeSource> Deployment<X> {
         if let Some(existing) = grants.get(&key) {
             return (existing.digest() == grant.digest()).then_some(false);
         }
-        if grants.len() >= CAPACITY {
+        let actor_grants = grants.keys().filter(|(_, actor)| actor == &key.1).count();
+        if grants.len() >= CAPACITY || actor_grants >= MAX_GRANTS_PER_ACTOR {
             return None;
         }
         grants.insert(key, grant);
@@ -190,10 +202,23 @@ impl<X: ExchangeSource> Deployment<X> {
             if existing.digest() != grant.digest() {
                 return Err(HostError::Unavailable);
             }
-        } else if grants.len() >= CAPACITY {
-            return Err(HostError::Unavailable);
+        } else {
+            let actor_grants = grants
+                .keys()
+                .filter(|(_, actor)| actor == &grant_key.1)
+                .count();
+            if grants.len() >= CAPACITY || actor_grants >= MAX_GRANTS_PER_ACTOR {
+                return Err(HostError::Unavailable);
+            }
         }
-        if writes.len() >= CAPACITY || writes.contains_key(&prepared.key) {
+        let actor_writes = writes
+            .keys()
+            .filter(|(_, actor, _)| actor == &prepared.key.1)
+            .count();
+        if writes.len() >= CAPACITY
+            || actor_writes >= MAX_WRITES_PER_ACTOR
+            || writes.contains_key(&prepared.key)
+        {
             return Err(HostError::Unavailable);
         }
         endpoint
@@ -326,7 +351,14 @@ impl<X: ExchangeSource> Deployment<X> {
             return Err(invalid());
         }
         writes.retain(|_, w| w.subject.expires_at > now && w.registry == *registry.digest());
-        if writes.len() >= CAPACITY || writes.contains_key(&prepared.key) {
+        let actor_writes = writes
+            .keys()
+            .filter(|(_, actor, _)| actor == &prepared.key.1)
+            .count();
+        if writes.len() >= CAPACITY
+            || actor_writes >= MAX_WRITES_PER_ACTOR
+            || writes.contains_key(&prepared.key)
+        {
             return Err(invalid());
         }
         writes.insert(prepared.key, prepared.write);
@@ -524,7 +556,9 @@ impl<X: ExchangeSource> Deployment<X> {
             .scope_of_at(&backend.name, &tool.name, now)
             .cloned()
             .ok_or(CeremonyAssessError::PolicyDenied)?;
-        if tool.effect() != tatarus_core::Effect::Additive
+        if backend.agentic()
+            || (tool.name.as_str() == "annotate_record") != (scope.as_str() == "records:write")
+            || tool.effect() != tatarus_core::Effect::Additive
             || tool.action_classes().is_high_impact()
             || tool.is_irreversible_at(backend, now)
             || !tool.backend_enforces_preview_digest
@@ -835,32 +869,52 @@ impl<X: ExchangeSource> Deployment<X> {
         preview: Sha256Digest,
         body: &[u8],
         proof: String,
-    ) -> Result<(), ApprovalError> {
-        let invalid = || ApprovalError::Invalid("unbound write approval");
+    ) -> Result<(), StageRemoteWriteError> {
         if proof.is_empty() || proof.len() > 16 * 1024 {
-            return Err(invalid());
+            return Err(StageRemoteWriteError::StaleOrInvalid);
         }
-        let parsed = parse(body, &Limits::DEFAULT).map_err(|_| invalid())?;
+        let parsed =
+            parse(body, &Limits::DEFAULT).map_err(|_| StageRemoteWriteError::StaleOrInvalid)?;
         if to_canonical_bytes(&parsed) != body
             || parsed.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
             || parsed.get("method").and_then(Value::as_str) != Some("tools/call")
             || parsed.pointer("/params/name").and_then(Value::as_str) != Some(subject.tool.as_str())
         {
-            return Err(invalid());
+            return Err(StageRemoteWriteError::StaleOrInvalid);
         }
-        let actor = subject.actor_chain.last().ok_or_else(invalid)?.clone();
+        let actor = subject
+            .actor_chain
+            .last()
+            .ok_or(StageRemoteWriteError::StaleOrInvalid)?
+            .clone();
         let key = (subject.txn.clone(), actor, sha256(body));
 
-        let trust = self.shared.trust.read().map_err(|_| invalid())?;
+        let trust = self
+            .shared
+            .trust
+            .read()
+            .map_err(|_| StageRemoteWriteError::Unavailable)?;
         let registry = &trust.registry;
-        let mut writes = self.shared.authority.writes.lock().map_err(|_| invalid())?;
+        let mut writes = self
+            .shared
+            .authority
+            .writes
+            .lock()
+            .map_err(|_| StageRemoteWriteError::Unavailable)?;
         let now = self.shared.now();
         if registry_digest != *registry.digest() || subject.expires_at <= now {
-            return Err(invalid());
+            return Err(StageRemoteWriteError::StaleOrInvalid);
         }
         writes.retain(|_, w| w.subject.expires_at > now && w.registry == *registry.digest());
-        if writes.len() >= CAPACITY || writes.contains_key(&key) {
-            return Err(invalid());
+        let actor_writes = writes
+            .keys()
+            .filter(|(_, actor, _)| actor == &key.1)
+            .count();
+        if writes.contains_key(&key) {
+            return Err(StageRemoteWriteError::Duplicate);
+        }
+        if writes.len() >= CAPACITY || actor_writes >= MAX_WRITES_PER_ACTOR {
+            return Err(StageRemoteWriteError::CapacityExhausted);
         }
         writes.insert(
             key,
@@ -875,6 +929,180 @@ impl<X: ExchangeSource> Deployment<X> {
         );
         Ok(())
     }
+
+    /// Cross-checks recorded approvals returned by `tokend`'s Approval Desk
+    /// against the processor's live signed Registry, separation-of-duties
+    /// exclusions (`sub` and `actor_chain` owners on group holds), case-folded
+    /// `PersonId` identity, and `distinct_person_across_rules` disjoint
+    /// assignment.
+    pub(crate) fn verify_ceremony_approvals(
+        &self,
+        registry_digest: &Sha256Digest,
+        subject: &ApprovalSubject,
+        holds: &[tatarus_approval::HoldingRule],
+        recorded: &[tatarus_approval_verifier::wire::ApprovalWire],
+    ) -> Result<bool, CeremonyAssessError> {
+        let trust = self
+            .shared
+            .trust
+            .read()
+            .map_err(|_| CeremonyAssessError::Unavailable)?;
+        let registry = &trust.registry;
+        if *registry_digest != *registry.digest() {
+            return Err(CeremonyAssessError::InvalidRequest("stale_registry"));
+        }
+        Ok(approvals_satisfy_holds_in_registry(
+            subject, holds, recorded, registry,
+        ))
+    }
+}
+
+/// Failure category when staging a verified remote write approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageRemoteWriteError {
+    /// Registry digest or subject expiry is stale, or the request/proof is invalid.
+    StaleOrInvalid,
+    /// Processor trust or authority lock is unavailable.
+    Unavailable,
+    /// Staged write capacity is temporarily exhausted.
+    CapacityExhausted,
+    /// An unconsumed staged write already exists for `(txn, actor, sha256(body))`.
+    Duplicate,
+}
+
+fn approvals_satisfy_holds_in_registry(
+    subject: &ApprovalSubject,
+    holds: &[tatarus_approval::HoldingRule],
+    recorded: &[tatarus_approval_verifier::wire::ApprovalWire],
+    registry: &Registry,
+) -> bool {
+    if holds.is_empty() {
+        return false;
+    }
+    let hold_rules: std::collections::BTreeSet<&str> =
+        holds.iter().map(|hold| hold.rule.as_str()).collect();
+    if recorded
+        .iter()
+        .any(|approval| !hold_rules.contains(approval.rule.as_str()))
+    {
+        return false;
+    }
+    let mut chain_owners = std::collections::BTreeSet::new();
+    for spiffe_id in &subject.actor_chain {
+        let Some(agent) = registry.agent_by_spiffe_id(spiffe_id) else {
+            return false;
+        };
+        chain_owners.insert(agent.owner.as_str().to_ascii_lowercase());
+    }
+
+    let mut eligible_by_rule: BTreeMap<&str, std::collections::BTreeSet<String>> = BTreeMap::new();
+    for hold in holds {
+        let mut candidates = std::collections::BTreeSet::new();
+        for approval in recorded {
+            if approval.rule != hold.rule.as_str() {
+                continue;
+            }
+            let Ok(person) = tatarus_core::PersonId::parse(&approval.person) else {
+                return false;
+            };
+            let Some(entry) = registry.approver_by_person(&person) else {
+                continue;
+            };
+            if entry.revoked {
+                continue;
+            }
+            let canonical_person = entry.person.as_str().to_ascii_lowercase();
+            let eligible = match &hold.approvers {
+                tatarus_policy::Approvers::SelfUser => match &subject.sub {
+                    tatarus_core::Subject::User(sub_user) => entry.user.as_ref() == Some(sub_user),
+                    _ => false,
+                },
+                tatarus_policy::Approvers::Group { group, .. } => {
+                    let sub_ok = match &subject.sub {
+                        tatarus_core::Subject::User(sub_user) => {
+                            entry.user.as_ref().is_some_and(|u| u != sub_user)
+                        }
+                        _ => true,
+                    };
+                    let owner_ok = !chain_owners.contains(&canonical_person);
+                    let in_group = registry.group_members(group).is_some_and(|members| {
+                        members
+                            .iter()
+                            .any(|m| m.as_str().to_ascii_lowercase() == canonical_person)
+                    });
+                    sub_ok && owner_ok && in_group
+                }
+            };
+            if eligible {
+                candidates.insert(canonical_person);
+            }
+        }
+        if candidates.len() < usize::from(hold.approver_count.get()) {
+            return false;
+        }
+        eligible_by_rule.insert(hold.rule.as_str(), candidates);
+    }
+
+    assign_holds(holds, &eligible_by_rule)
+}
+
+fn assign_holds(
+    holds: &[tatarus_approval::HoldingRule],
+    eligible_by_rule: &BTreeMap<&str, std::collections::BTreeSet<String>>,
+) -> bool {
+    // Enforce `distinct_person_across_rules: true` using polynomial augmenting-path
+    // bipartite matching (matching `tatarus-approval`'s `Ticket` check). Only
+    // `Approvers::Group` holds compete across rules; `SelfUser` holds are exempt
+    // because the requesting user must satisfy every `SelfUser` hold.
+    let mut seats: Vec<&std::collections::BTreeSet<String>> = Vec::new();
+    for hold in holds {
+        let Some(candidates) = eligible_by_rule.get(hold.rule.as_str()) else {
+            return false;
+        };
+        let needed = usize::from(hold.approver_count.get());
+        if candidates.len() < needed {
+            return false;
+        }
+        if matches!(hold.approvers, tatarus_policy::Approvers::SelfUser) {
+            continue;
+        }
+        seats.extend(std::iter::repeat_n(candidates, needed));
+    }
+    every_seat_gets_a_different_person(&seats)
+}
+
+fn every_seat_gets_a_different_person(seats: &[&std::collections::BTreeSet<String>]) -> bool {
+    let mut holder: BTreeMap<&str, usize> = BTreeMap::new();
+    (0..seats.len()).all(|seat| {
+        let mut tried: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        seat_by_augmenting_path(seat, seats, &mut holder, &mut tried)
+    })
+}
+
+fn seat_by_augmenting_path<'a>(
+    seat: usize,
+    seats: &[&'a std::collections::BTreeSet<String>],
+    holder: &mut BTreeMap<&'a str, usize>,
+    tried: &mut std::collections::BTreeSet<&'a str>,
+) -> bool {
+    let Some(people) = seats.get(seat) else {
+        return false;
+    };
+    for person in *people {
+        let key = person.as_str();
+        if !tried.insert(key) {
+            continue;
+        }
+        let free = match holder.get(key).copied() {
+            None => true,
+            Some(other) => seat_by_augmenting_path(other, seats, holder, tried),
+        };
+        if free {
+            holder.insert(key, seat);
+            return true;
+        }
+    }
+    false
 }
 
 /// Verified facts derived exclusively from the processor's own Registry,
@@ -926,4 +1154,108 @@ pub(crate) struct CeremonyRevocationCheck<'a> {
     pub(crate) backend: &'a BackendName,
     pub(crate) backend_namespace: &'a tatarus_core::Namespace,
     pub(crate) tool: &'a tatarus_core::ToolName,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use tatarus_approval::{ApproverCount, CodeMode, HoldingRule};
+    use tatarus_core::{GroupName, RuleId};
+    use tatarus_policy::Approvers;
+
+    use super::{assign_holds, every_seat_gets_a_different_person};
+
+    fn group_hold(rule: &str, count: ApproverCount) -> HoldingRule {
+        HoldingRule {
+            rule: RuleId::parse(rule).unwrap(),
+            approvers: Approvers::Group {
+                group: GroupName::parse("finance-approvers").unwrap(),
+                rota: GroupName::parse("finance-oncall").unwrap(),
+            },
+            approver_count: count,
+            code_mode: CodeMode::Compare,
+        }
+    }
+
+    fn self_hold(rule: &str) -> HoldingRule {
+        HoldingRule {
+            rule: RuleId::parse(rule).unwrap(),
+            approvers: Approvers::SelfUser,
+            approver_count: ApproverCount::One,
+            code_mode: CodeMode::Compare,
+        }
+    }
+
+    #[test]
+    fn bipartite_matcher_requires_disjoint_assignment_in_polynomial_time() {
+        let a_or_b = BTreeSet::from(["person:a".to_owned(), "person:b".to_owned()]);
+        let only_a = BTreeSet::from(["person:a".to_owned()]);
+        let b_or_c = BTreeSet::from(["person:b".to_owned(), "person:c".to_owned()]);
+
+        assert!(every_seat_gets_a_different_person(&[&a_or_b, &only_a]));
+        assert!(!every_seat_gets_a_different_person(&[&only_a, &only_a]));
+        assert!(every_seat_gets_a_different_person(&[
+            &a_or_b, &only_a, &b_or_c
+        ]));
+        assert!(!every_seat_gets_a_different_person(&[
+            &a_or_b, &a_or_b, &only_a
+        ]));
+
+        // Hall-violating instance: 14 one-approver rules sharing the same 13
+        // candidates would trigger billions of calls with naive backtracking.
+        let thirteen: BTreeSet<String> = (0..13).map(|i| format!("person:p{i:02}")).collect();
+        let fourteen_seats = vec![&thirteen; 14];
+        assert!(!every_seat_gets_a_different_person(&fourteen_seats));
+    }
+
+    #[test]
+    fn self_user_holds_are_exempt_from_cross_rule_uniqueness() {
+        let alice = BTreeSet::from(["person:alice".to_owned()]);
+        let a_or_b = BTreeSet::from(["person:a".to_owned(), "person:b".to_owned()]);
+        let only_a = BTreeSet::from(["person:a".to_owned()]);
+        let abc = BTreeSet::from([
+            "person:a".to_owned(),
+            "person:b".to_owned(),
+            "person:c".to_owned(),
+        ]);
+
+        // Two SelfUser holds satisfied by the same single user must succeed.
+        let two_self = [self_hold("finance::self-1"), self_hold("finance::self-2")];
+        let self_map = BTreeMap::from([
+            ("finance::self-1", alice.clone()),
+            ("finance::self-2", alice),
+        ]);
+        assert!(assign_holds(&two_self, &self_map));
+
+        // Two Group holds with only one shared person must still fail.
+        let two_group = [
+            group_hold("finance::grp-1", ApproverCount::One),
+            group_hold("finance::grp-2", ApproverCount::One),
+        ];
+        assert!(!assign_holds(
+            &two_group,
+            &BTreeMap::from([
+                ("finance::grp-1", only_a.clone()),
+                ("finance::grp-2", only_a.clone()),
+            ])
+        ));
+
+        // Two-approver Group hold + one-approver Group hold require 3 distinct people.
+        let two_and_one = [
+            group_hold("finance::grp-1", ApproverCount::Two),
+            group_hold("finance::grp-2", ApproverCount::One),
+        ];
+        assert!(!assign_holds(
+            &two_and_one,
+            &BTreeMap::from([
+                ("finance::grp-1", a_or_b),
+                ("finance::grp-2", only_a.clone()),
+            ])
+        ));
+        assert!(assign_holds(
+            &two_and_one,
+            &BTreeMap::from([("finance::grp-1", abc), ("finance::grp-2", only_a)])
+        ));
+    }
 }

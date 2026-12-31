@@ -206,6 +206,8 @@ class CapabilityPackTests(unittest.TestCase):
                 ("tatarus-extproc-server", "isolated_qualification", "isolated_envoy_qualification"),
                 ("tatarus-extproc-server", "token_exchange",
                  "live::an_unmodified_mcp_client_reads_through_stock_envoy"),
+                ("tatarus-extproc-server", "token_exchange",
+                 "approved::processes::approved_write_survives_a_backend_process_restart"),
             ),
         )
         self.assertIn(
@@ -228,7 +230,7 @@ class CapabilityPackTests(unittest.TestCase):
                 pack.check_ignored(("wrong-crate", target[1]), "\n".join(lines))
         pack.check_ignored(("other", None), "0 tests, 0 benchmarks")
 
-    def test_functional_token_exchange_inventory_matches_stock_envoy_workflow(self):
+    def test_functional_token_exchange_inventory_matches_envoy_and_distribution_workflows(self):
         root = Path(__file__).resolve().parents[3]
         workflow = (root / ".github/workflows/envoy-wire-server.yml").read_text()
         target = ("tatarus-extproc-server", "token_exchange")
@@ -248,6 +250,13 @@ class CapabilityPackTests(unittest.TestCase):
                 name = re.search(r"(?m)^ +name=([\w:]+)$", step)
                 self.assertIsNotNone(name)
                 selected.append(name[1])
+        distribution = (root / ".github/workflows/engineering-distribution.yml").read_text()
+        pilot = (root / "deploy/rehearsal/commission/write_pilot.py").read_text()
+        self.assertIn('--write-envoy "$envoy"', distribution)
+        case, = re.findall(r'^CASE = "([\w:]+)"$', pilot, re.MULTILINE)
+        self.assertIn('"--exact", "--ignored"', pilot)
+        self.assertEqual(re.findall(r'\.test == "([\w:]+)"', distribution), [case])
+        selected.append(case)
         expected = (*pack.REQUIRED, *pack.SEPARATE_HARNESS)
         self.assertCountEqual(selected, [case[2] for case in expected if case[:2] == target])
         self.assertEqual([case[2] for case in pack.MEASUREMENTS if case[:2] == target],

@@ -12,6 +12,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tomllib
 import unittest
 
 # One definition of a comment for every test that reads a workflow; see
@@ -811,6 +812,10 @@ WORKFLOWS = (
             "        run: python3 tools/ci/check_action_pins.py",
         ],
         [
+            "      - name: Check dated scan exceptions and engineering fixtures (QL-13)",
+            "        run: python3 tools/ci/check_expiring_inputs.py",
+        ],
+        [
             "      - name: The checker's own tests",
             "        run: python3 -m unittest discover -s tools/ci/tests",
         ],
@@ -1247,6 +1252,23 @@ class TagRuleset(unittest.TestCase):
                         self.assertIn("--proto '=https'", stripped)
                         self.assertIn("--proto-redir '=https'", stripped)
         self.assertGreater(checked, 0, "expected at least one curl --location invocation")
+
+
+class HistoricalDetectorFixtures(unittest.TestCase):
+    def test_github_test_values_are_limited_to_their_original_commits(self):
+        config = tomllib.loads((ROOT / ".gitleaks.toml").read_text(encoding="utf-8"))
+        rules = [rule for rule in config["rules"] if rule["id"] == "github-pat"]
+        self.assertEqual(len(rules), 1)
+        for fixture in rules[0]["allowlists"]:
+            with self.subTest(fixture=fixture["description"]):
+                self.assertEqual(fixture["condition"], "AND")
+                self.assertEqual(len(fixture.get("commits", [])), 1)
+                self.assertRegex(fixture["commits"][0], r"^[0-9a-f]{40}$")
+                self.assertEqual(len(fixture["paths"]), 1)
+                self.assertTrue(fixture["paths"][0].endswith(r"\.rs$"))
+                self.assertEqual(fixture["regexTarget"], "secret")
+                self.assertEqual(len(fixture["regexes"]), 1)
+                self.assertRegex(fixture["regexes"][0], r"^\^ghp_[A-Za-z0-9]{36}\$$")
 
 
 if __name__ == "__main__":

@@ -48,8 +48,8 @@ use crate::contract::{
 /// single-slot head-of-line blocking under gateway concurrency.
 pub const MAX_IN_FLIGHT: usize = 32;
 
-/// Bounded queue depth ahead of the concurrency semaphore.
-const QUEUE_CAPACITY: usize = MAX_IN_FLIGHT * 2;
+/// Bounded queue depth per stage (channel + EDF pending set together hold at most 2 * MAX_IN_FLIGHT).
+const QUEUE_CAPACITY: usize = MAX_IN_FLIGHT;
 
 /// Where the advisor is and what is expected of it.
 #[derive(Debug, Clone)]
@@ -185,38 +185,74 @@ impl OpaAdvisor {
                 };
                 drop(started.try_send(Ok(())));
                 let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+                let returned = Arc::new(tokio::sync::Notify::new());
                 runtime.block_on(async move {
-                    while let Some(job) = queue.recv().await {
-                        if Instant::now() >= job.deadline {
-                            send_reply(&job.reply, job.deadline, Err(AdvisorFailure::Timeout));
-                            continue;
-                        }
-                        let permit = match tokio::time::timeout_at(
-                            job.deadline,
-                            Arc::clone(&permits).acquire_owned(),
-                        )
-                        .await
-                        {
-                            Ok(Ok(permit)) => permit,
-                            Ok(Err(_)) => {
+                    let mut pending = std::collections::BTreeMap::<(Instant, u64), Job>::new();
+                    let mut seq: u64 = 0;
+                    let mut closed = false;
+                    loop {
+                        let now = Instant::now();
+                        while let Some(entry) = pending.first_entry() {
+                            if now >= entry.key().0 {
+                                let (_, expired) = entry.remove_entry();
                                 send_reply(
-                                    &job.reply,
-                                    job.deadline,
-                                    Err(AdvisorFailure::Unavailable),
+                                    &expired.reply,
+                                    expired.deadline,
+                                    Err(AdvisorFailure::Timeout),
                                 );
-                                continue;
+                            } else {
+                                break;
                             }
-                            Err(_) => {
-                                send_reply(&job.reply, job.deadline, Err(AdvisorFailure::Timeout));
-                                continue;
+                        }
+                        // Register wakeup interest before checking permits so a
+                        // concurrent worker release can never be missed.
+                        let notified = returned.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        while let Some(first_key) = pending.first_key_value().map(|(k, _)| *k) {
+                            let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                                break;
+                            };
+                            if let Some(job) = pending.remove(&first_key) {
+                                let worker = Arc::clone(&worker);
+                                let notify = Arc::clone(&returned);
+                                tokio::spawn(async move {
+                                    let _guard = PermitGuard {
+                                        permit: Some(permit),
+                                        notify,
+                                    };
+                                    let answer = worker.ask(job.body, job.deadline).await;
+                                    send_reply(&job.reply, job.deadline, answer);
+                                });
                             }
-                        };
-                        let worker = Arc::clone(&worker);
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            let answer = worker.ask(job.body, job.deadline).await;
-                            send_reply(&job.reply, job.deadline, answer);
-                        });
+                        }
+                        if closed && pending.is_empty() {
+                            break;
+                        }
+                        let next_expiry = pending.first_key_value().map(|((d, _), _)| *d);
+                        let can_recv = !closed && pending.len() < QUEUE_CAPACITY;
+                        tokio::select! {
+                            () = &mut notified, if !pending.is_empty() => {}
+                            () = async {
+                                if let Some(deadline) = next_expiry {
+                                    tokio::time::sleep_until(deadline).await;
+                                }
+                            }, if next_expiry.is_some() => {}
+                            maybe_job = queue.recv(), if can_recv => match maybe_job {
+                                Some(job) => {
+                                    if Instant::now() >= job.deadline {
+                                        send_reply(&job.reply, job.deadline, Err(AdvisorFailure::Timeout));
+                                    } else {
+                                        let key = (job.deadline, seq);
+                                        seq = seq.wrapping_add(1);
+                                        pending.insert(key, job);
+                                    }
+                                }
+                                None => {
+                                    closed = true;
+                                }
+                            },
+                        }
                     }
                 });
             })
@@ -379,6 +415,20 @@ fn send_reply(reply: &SyncSender<Reply>, deadline: Instant, answer: Reply) {
     drop(reply.try_send(answer));
 }
 
+struct PermitGuard {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for PermitGuard {
+    fn drop(&mut self) {
+        // Release the permit back to the semaphore before waking the dispatcher
+        // so `try_acquire_owned()` on wakeup sees the freed slot immediately.
+        drop(self.permit.take());
+        self.notify.notify_one();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +439,31 @@ mod tests {
         let expired = Instant::now();
         send_reply(&sender, expired, Ok(AdvisorVerdict::NoObjection));
         assert_eq!(receiver.try_recv(), Ok(Err(AdvisorFailure::Timeout)));
+    }
+
+    #[test]
+    fn permit_guard_releases_permit_before_notify() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let sem = Arc::new(Semaphore::new(1));
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let permit = Arc::clone(&sem).try_acquire_owned().expect("permit");
+            let guard = PermitGuard {
+                permit: Some(permit),
+                notify: Arc::clone(&notify),
+            };
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            drop(guard);
+            notified.await;
+            assert!(
+                Arc::clone(&sem).try_acquire_owned().is_ok(),
+                "permit must already be available when dispatcher wakes"
+            );
+        });
     }
 }

@@ -447,7 +447,30 @@ pub fn attach_gates<X: ExchangeSource>(
 fn read_file(path: &Path) -> Result<File, SecurityAdapterError> {
     let bytes = crate::files::read_private(path, crate::files::MAX_SMALL_FILE_BYTES)
         .map_err(|error| SecurityAdapterError::Io(error.to_string()))?;
-    serde_json::from_slice(&bytes).map_err(|error| SecurityAdapterError::Parse(error.to_string()))
+    parse_json_object(&bytes).map_err(|error| SecurityAdapterError::Parse(error.to_string()))
+}
+
+fn parse_json_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
+    struct ObjectOnly<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for ObjectOnly<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    use serde::Deserializer as _;
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let value = de.deserialize_map(ObjectOnly(std::marker::PhantomData))?;
+    de.end()?;
+    Ok(value)
 }
 
 fn read_sealing_key(path: &Path) -> Result<SealingKey, SecurityAdapterError> {
@@ -488,5 +511,21 @@ mod tests {
         assert!(serde_json::from_value::<SpoolFile>(config.clone()).is_err());
         config["ledger_uid"] = 10007.into();
         assert!(serde_json::from_value::<SpoolFile>(config).is_ok());
+    }
+
+    #[test]
+    fn parse_json_object_rejects_arrays_and_trailing_bytes() {
+        let valid = br#"{"directory":"/data/spool","capacity":1048576,"sealing_key":"/data/seal","ledger_socket":"/run/audit/ledger.sock","ledger_uid":10007}"#;
+        assert!(parse_json_object::<SpoolFile>(valid).is_ok());
+        assert!(
+            parse_json_object::<SpoolFile>(
+                br#"["/data/spool",1048576,"/data/seal","/run/audit/ledger.sock",10007]"#
+            )
+            .is_err()
+        );
+        let mut with_trailing = valid.to_vec();
+        with_trailing.extend_from_slice(b" {}");
+        assert!(parse_json_object::<SpoolFile>(&with_trailing).is_err());
+        assert!(parse_json_object::<SpoolFile>(b"null").is_err());
     }
 }

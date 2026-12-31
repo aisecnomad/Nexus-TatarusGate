@@ -203,6 +203,14 @@ record exactly these fields.
 | `trace_sha256`, `deployment_sha256` | Digests of the retained trace and the installed arm manifest. |
 | `from_ns`, `through_ns` | Bounds of uninterrupted monitoring in the caller's monotonic clock domain. Include the warm-up, offered window and last completion. |
 | `unavailable` | An empty list for normal operation or a list containing only the selected dependency for the whole interval. |
+| `evidence_sha256` | For a profiled v2 plan, the digest of the independent monitor record. Save its nonempty raw bytes beside the traces as `<run_id>.monitor`. |
+
+For qualification, keep the exact pinned window file as `$PROOFS/RC-10.sources`
+and all named traces and monitor records in `$PROOFS`. The capture carries the
+window file's digest. The release checker rereads these files, reconstructs
+every scheduled observation, and checks it against the submitted capture.
+For revocation and OpenFGA outages, observe the five-second cache interval
+before warm-up.
 
 Verify clock alignment, cache state, warm-up traffic and actual outage transitions
 independently. Reject gaps or changes in the monitored state. An HTTP failure by
@@ -362,27 +370,64 @@ timed interval. Concurrency never changes the attempt-to-credential pairing.
 The arm omits the credentials and their file digest. Authentication failures
 remain measured. No new tokens are issued, retried or refreshed by this tool.
 
-For each dependency in the plan, the operator establishes the reviewed
-failure condition separately and collects both arms again. Set
-`CONDITION` to that dependency and add
-`--fault-evidence "$FAULT_RECORD" --fault-evidence-sha256 "$FAULT_SHA256"`.
-The file must independently establish which dependency failed and when.
-The collector records its hash; it neither induces the outage nor proves
-that the evidence is accurate. The normal condition refuses fault evidence.
+For each dependency in the plan, establish the reviewed failure condition
+and collect each arm with `CONDITION` set to that dependency. For every
+arm, including normal operation, have an independent observer monitor the
+deployment and all named dependencies. Start monitoring before warm-up.
+Keep the condition in effect until the collector returns. It stays active
+through the entire offered window and the final response or timeout.
+Synchronize the observer and collector UTC clocks and account for their
+uncertainty when establishing the bounds. Keep the time-stamped source
+observations in a private file. A gap or a second simultaneous outage
+requires a fresh run.
 
 Every output is a new owner-only file with schema `tatarus.route-arm.v1`.
-It records both the endpoint hash and the authenticated server leaf
-certificate digest. Preserve its digest, collection times and raw failure evidence. A second
-invocation never overwrites it. Build a reviewed sibling manifest with
-schema `tatarus.route-arms.v1` and an `arms` array of `file` and `sha256`
-pairs. Include exactly one baseline and one gateway result for normal and
-every declared dependency. Then assemble the original comparator format:
+It records the endpoint hash, authenticated server leaf digest and collection
+times. After all arms finish, assemble a manifest with schema
+`tatarus.route-arms.v2`. Put the manifest, arm files and observed-state
+records in one private directory. The `arms` array holds exactly one entry
+for each baseline and gateway condition. This example shows the gateway arm
+during the connector outage.
+
+```json
+{
+  "file": "connector-gateway.json",
+  "sha256": "<SHA-256 of the completed arm>",
+  "window": {
+    "arm": "gateway",
+    "condition": "connector",
+    "unavailable": ["connector"],
+    "from_utc": "2026-12-20T09:00:00Z",
+    "through_utc": "2026-12-20T09:02:00Z",
+    "evidence_file": "connector-gateway-monitor.jsonl",
+    "evidence_sha256": "<SHA-256 of the independent monitor record>"
+  }
+}
+```
+
+Use the actual uninterrupted observation bounds. Record `[]` under
+`unavailable` for a healthy run and exactly the chosen dependency for an
+outage. The revocation and OpenFGA outage records must cover more than five
+seconds before warm-up for cached state to expire. Have the observer review
+the manifest against the source records, and obtain its digest independently.
+The assembler verifies the monitor file's bytes and the reported UTC bounds.
+The reviewer establishes what those bytes demonstrate about dependency
+health. Keep the exact reviewed manifest as `$PROOFS/RC-10.sources` and all its
+named arm and monitor files in `$PROOFS`. Run the assembler with the reviewed
+manifest and its digest.
 
 ```sh
 python3 -I -B tools/ci/collect_route_latency.py \
   --plan "$PLAN" --plan-sha256 "$PLAN_SHA256" --output "$CAPTURE" \
   assemble --arms "$ARMS" --arms-sha256 "$ARMS_SHA256"
 ```
+
+Profiled measured plans require the v2 manifest. Earlier unprofiled or
+fixture comparisons can still use `tatarus.route-arms.v1` with `file` and
+`sha256` entries. That workflow supplies
+`--fault-evidence "$FAULT_RECORD" --fault-evidence-sha256 "$FAULT_SHA256"`
+before each outage collection. A profiled measured collection can also
+retain this starting record alongside the independent post-run observation.
 
 The assembly step checks the complete condition/arm set, schedule and
 deployment bindings, and requires the same endpoint and server leaf for
@@ -397,8 +442,11 @@ compact capture. All collection metadata keeps `release_authorized=false`.
 
 ## Read the results
 
-The capture has `schema` of `tatarus.route-capture.v1`, the same `candidate`
-and `scope`, `plan_sha256` of the exact reviewed plan bytes, and `runs`.
+For qualification, the capture has schema `tatarus.route-capture.v2` and the
+`sources_sha256` of the exact post-run inventory. The offline calculator
+also reads historical `tatarus.route-capture.v1` comparisons. Both formats
+retain the same `candidate` and `scope`, the `plan_sha256` of the reviewed
+plan bytes, and `runs`.
 Include one `normal` run and one run keyed by each dependency name with
 only that dependency unavailable. Each run contains `baseline` and `gateway`
 objects. Each holds its observed `deployment_sha256` and a `samples` array.

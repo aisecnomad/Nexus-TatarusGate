@@ -1159,6 +1159,12 @@ async fn hosted_approval_desk_config_validation_and_preflight_refusals() {
         refused(fixture.load_config(&notifier_collision))
             .contains("notifier.identity must be distinct")
     );
+    let mut notifier_intake_collision = base.clone();
+    notifier_intake_collision["approval_desk"]["notifier"]["identity"] = json!(fixture.processor);
+    assert!(
+        refused(fixture.load_config(&notifier_intake_collision))
+            .contains("notifier.identity must be distinct")
+    );
     for path in [
         "//host/path",
         "/path#fragment",
@@ -1764,6 +1770,24 @@ impl ApprovalHandoff for EndpointHandoff {
             .hold_approval_ticket(ticket)
             .map_err(|_| HandoffRefused)
     }
+
+    fn handed_off_state(
+        &self,
+        ticket: &TicketId,
+        _now: UnixMillis,
+    ) -> tatarus_approval_verifier::HandoffTicketState {
+        use tatarus_approval::TicketState;
+        use tatarus_approval_verifier::HandoffTicketState;
+        match self.endpoint.approval_ticket_state(ticket) {
+            Some(TicketState::Pending) => HandoffTicketState::Known(StateWire::Pending),
+            Some(TicketState::Approved) => HandoffTicketState::Known(StateWire::Approved),
+            Some(TicketState::Denied { .. }) => HandoffTicketState::Known(StateWire::Denied),
+            Some(TicketState::Expired) => HandoffTicketState::Known(StateWire::Expired),
+            Some(TicketState::Void(_)) => HandoffTicketState::Known(StateWire::Void),
+            Some(TicketState::Redeemed { .. }) => HandoffTicketState::Known(StateWire::Redeemed),
+            None => HandoffTicketState::EvictedOrUnavailable,
+        }
+    }
 }
 
 #[tokio::test]
@@ -2093,10 +2117,26 @@ async fn hosted_desk_in_process_handoff_redeems_at_exchange_and_writes_durable_a
         .unwrap();
     assert_eq!(outcome.outcome, OutcomeKind::Approved);
 
+    // Before token exchange, `GET /v1/tickets/{id}` reports `Approved` via the
+    // handoff bridge.
+    let status_path = format!("/v1/tickets/{tid_str}");
+    let (st_before, body_before) = send_mtls_json(
+        &processor_client,
+        desk_addr,
+        &fixture.service,
+        Method::GET,
+        &status_path,
+        None,
+    )
+    .await;
+    assert_eq!(st_before, StatusCode::OK);
+    let parsed_before: TicketStatus = serde_json::from_slice(&body_before).unwrap();
+    assert_eq!(parsed_before.state, StateWire::Approved);
+
     // 3. Processor appends DispatchIntent carrying approval_h = Some(H) to the live WAL.
     let operation_id = OperationId::from_random([0x77; 16]);
     let request_digest = sha256(canonical_request);
-    let processor_wal_transport = Arc::new(MtlsTransport::new(processor_client));
+    let processor_wal_transport = Arc::new(MtlsTransport::new(processor_client.clone()));
     let processor_wal = WalClient::with_deadline(
         Replication::single(wal_spec.clone()),
         processor_wal_transport,
@@ -2209,6 +2249,21 @@ async fn hosted_desk_in_process_handoff_redeems_at_exchange_and_writes_durable_a
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let minted: TokenResponse = serde_json::from_slice(&body).unwrap();
     assert_eq!(minted.scope, "payments:refund");
+
+    // Immediately after redemption at `/v1/token/exchange`, `GET /v1/tickets/{id}`
+    // reflects `StateWire::Redeemed` instead of remaining frozen at `Approved`.
+    let (st_after, body_after) = send_mtls_json(
+        &processor_client,
+        desk_addr,
+        &fixture.service,
+        Method::GET,
+        &status_path,
+        None,
+    )
+    .await;
+    assert_eq!(st_after, StatusCode::OK);
+    let parsed_after: TicketStatus = serde_json::from_slice(&body_after).unwrap();
+    assert_eq!(parsed_after.state, StateWire::Redeemed);
 
     // Verify the minted JWT carries the exact approval digest H.
     let jwt_parts: Vec<&str> = minted.access_token.split('.').collect();

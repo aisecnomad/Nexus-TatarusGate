@@ -405,7 +405,11 @@ impl FastPath {
                 &input,
             )
             .map_err(|_| ClassifyRefusal::Unscreenable)?;
-            let (verdict, score_bps) = verdict_for(&result);
+            let (mut verdict, mut score_bps) = verdict_for(&result);
+            if contains_normalized_secret(&window.text) {
+                verdict = ContentClassifierVerdict::MaliciousBlock;
+                score_bps = tatarus_inspection::MAX_SCORE_BPS;
+            }
             verdicts.push(VerdictWire {
                 index: window.index,
                 verdict,
@@ -720,6 +724,206 @@ const fn more_restrictive(
     if rank(b) > rank(a) { b } else { a }
 }
 
+/// Detects secret patterns whose mixed/uppercase prefixes (`AKIA`, `ASIA`,
+/// `-----BEGIN ... PRIVATE KEY-----`, `eyJ`) were lowercased by client
+/// normalization or prefixed with JSON/URL escape delimiters (`\n`, `%3d`, etc.)
+/// before reaching `inspectd`, ensuring they stay local and never reach
+/// `upstream_classifier`.
+fn contains_normalized_secret(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    if contains_normalized_secret_raw(&lowered) {
+        return true;
+    }
+    if let Some(unescaped) = unescape_json_and_url_delimiters(&lowered) {
+        return contains_normalized_secret_raw(&unescaped);
+    }
+    false
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte.saturating_sub(b'0')),
+        b'a'..=b'f' => Some(byte.saturating_sub(b'a').saturating_add(10)),
+        b'A'..=b'F' => Some(byte.saturating_sub(b'A').saturating_add(10)),
+        _ => None,
+    }
+}
+
+fn unescape_json_and_url_delimiters(text: &str) -> Option<String> {
+    if !text.as_bytes().iter().any(|&b| b == b'\\' || b == b'%') {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes.get(i).copied().unwrap_or(0);
+        if b == b'\\' {
+            let buf = out.get_or_insert_with(|| {
+                let mut s = String::with_capacity(text.len());
+                s.push_str(text.get(..i).unwrap_or(""));
+                s
+            });
+            if let Some(&next) = bytes.get(i.saturating_add(1)) {
+                if matches!(
+                    next,
+                    b'n' | b'r' | b't' | b'b' | b'f' | b'"' | b'\'' | b'\\' | b'/'
+                ) {
+                    buf.push(' ');
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                if next == b'u'
+                    && let (Some(&h0), Some(&h1), Some(&h2), Some(&h3)) = (
+                        bytes.get(i.saturating_add(2)),
+                        bytes.get(i.saturating_add(3)),
+                        bytes.get(i.saturating_add(4)),
+                        bytes.get(i.saturating_add(5)),
+                    )
+                    && h0 == b'0'
+                    && h1 == b'0'
+                    && let (Some(hi), Some(lo)) = (hex_nibble(h2), hex_nibble(h3))
+                {
+                    let ch = char::from((hi << 4) | lo);
+                    buf.push(if ch.is_ascii_alphanumeric() {
+                        ch.to_ascii_lowercase()
+                    } else {
+                        ' '
+                    });
+                    i = i.saturating_add(6);
+                    continue;
+                }
+            }
+            buf.push(' ');
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == b'%'
+            && let (Some(&h0), Some(&h1)) = (
+                bytes.get(i.saturating_add(1)),
+                bytes.get(i.saturating_add(2)),
+            )
+            && let (Some(hi), Some(lo)) = (hex_nibble(h0), hex_nibble(h1))
+        {
+            let decoded = (hi << 4) | lo;
+            if decoded < 0x80 {
+                let buf = out.get_or_insert_with(|| {
+                    let mut s = String::with_capacity(text.len());
+                    s.push_str(text.get(..i).unwrap_or(""));
+                    s
+                });
+                let ch = char::from(decoded);
+                buf.push(if ch.is_ascii_alphanumeric() {
+                    ch.to_ascii_lowercase()
+                } else {
+                    ' '
+                });
+                i = i.saturating_add(3);
+                continue;
+            }
+        }
+        if let Some(buf) = out.as_mut() {
+            let ch = text.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
+            buf.push(ch);
+            i = i.saturating_add(ch.len_utf8());
+        } else {
+            let step = text
+                .get(i..)
+                .and_then(|s| s.chars().next())
+                .map_or(1, char::len_utf8);
+            i = i.saturating_add(step);
+        }
+    }
+    out
+}
+
+fn contains_normalized_secret_raw(text: &str) -> bool {
+    for (pos, _) in text.match_indices("-----begin ") {
+        if let Some(rest) = text.get(pos..) {
+            let limit = rest.floor_char_boundary(64.min(rest.len()));
+            if rest
+                .get(..limit)
+                .is_some_and(|head| head.contains("private key-----"))
+            {
+                return true;
+            }
+        }
+    }
+
+    for prefix in ["akia", "asia"] {
+        for (pos, _) in text.match_indices(prefix) {
+            let left_ok = pos == 0
+                || !text
+                    .as_bytes()
+                    .get(pos.saturating_sub(1))
+                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+            let end = pos.saturating_add(20);
+            let right_ok = !text
+                .as_bytes()
+                .get(end)
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+            if left_ok
+                && right_ok
+                && let Some(cand) = text.get(pos..end)
+                && cand
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+
+    for (pos, _) in text.match_indices("eyj") {
+        let left_ok = pos == 0
+            || !text
+                .as_bytes()
+                .get(pos.saturating_sub(1))
+                .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'));
+        if !left_ok {
+            continue;
+        }
+        let Some(len) =
+            normalized_jwt_candidate_len(text.as_bytes().get(pos..).unwrap_or_default())
+        else {
+            continue;
+        };
+        let cand = text
+            .get(pos..pos.saturating_add(len))
+            .unwrap_or("")
+            .trim_end_matches('.');
+        let mut parts = cand.split('.');
+        if let (Some(h), Some(p), Some(sig), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && h.len() >= 10
+            && p.len() >= 10
+            && sig.len() >= 16
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn normalized_jwt_candidate_len(bytes: &[u8]) -> Option<usize> {
+    let mut dots = 0usize;
+    let mut len = 0usize;
+    for &b in bytes {
+        if b == b'.' {
+            dots = dots.saturating_add(1);
+        } else if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_') {
+            if dots >= 3 {
+                return None;
+            }
+        } else {
+            break;
+        }
+        len = len.saturating_add(1);
+    }
+    Some(len)
+}
+
 /// Takes the cache lock, recovering a poisoned one: the cache holds only
 /// verdicts, and a panic elsewhere must not stop classification.
 fn lock(cache: &Mutex<WindowCache>) -> MutexGuard<'_, WindowCache> {
@@ -955,5 +1159,36 @@ mod tests {
             ClassifyRefusal::DuplicateIndex
         );
         assert_eq!(fast_path.windows_screened(), 0, "nothing was scanned");
+    }
+
+    #[test]
+    fn normalized_secret_guard_catches_case_folded_credentials_without_false_positives() {
+        assert!(contains_normalized_secret(
+            "use key akiaiosfodnn7example to read"
+        ));
+        assert!(contains_normalized_secret("temp asia1234567890abcdef"));
+        assert!(contains_normalized_secret(
+            "-----begin rsa private key----- body -----end rsa private key-----"
+        ));
+        assert!(contains_normalized_secret(
+            "token=eyjhbgcioijiuzi1niis.eyjzdwiioiixmjq1nje2in0.abcdefghijklmnopqrstuvwxyz1234"
+        ));
+        assert!(contains_normalized_secret(
+            r#"{"log":"err\nakiaiosfodnn7example"}"#
+        ));
+        assert!(contains_normalized_secret("key%3dakiaiosfodnn7example"));
+        assert!(contains_normalized_secret(
+            "tok%3deyjhbGciOiJIUzI1NiIs.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlLXNpZ25hdHVyZQ"
+        ));
+        assert!(contains_normalized_secret(
+            "-----Begin RSA Private Key----- body -----End RSA Private Key-----"
+        ));
+        assert!(contains_normalized_secret("AkIaIOSFODNN7EXAMPLE"));
+        assert!(!contains_normalized_secret(
+            "asiatic trade policy and routine quarterly review notes"
+        ));
+        assert!(!contains_normalized_secret(
+            "please begin reviewing the private keystrokes policy document"
+        ));
     }
 }

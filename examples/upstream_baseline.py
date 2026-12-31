@@ -86,11 +86,11 @@ def baseline(binary):
             try:
                 status, body = probe(connection, True)
                 break
-            except (ConnectionRefusedError, http.client.RemoteDisconnected):
+            except (ConnectionRefusedError, http.client.RemoteDisconnected) as error:
                 connection.close()
                 if gateway.poll() is not None or time.monotonic() >= deadline:
                     output.seek(0)
-                    raise RuntimeError(f"agentgateway did not start\n{output.read()}")
+                    raise RuntimeError(f"agentgateway did not start\n{output.read()}") from error
                 time.sleep(0.04)
         assert (status, body) == (200, b"local upstream fixture")
         assert probe(connection, False)[0] == 403
