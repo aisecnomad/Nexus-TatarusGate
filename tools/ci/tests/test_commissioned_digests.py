@@ -112,15 +112,27 @@ class CommissionedDigestsTests(unittest.TestCase):
         (other / "a-scan.json").write_bytes(b"wrong file")
         open_file = os.open
 
+        reads = []
+        hash_regular = commissioned_digests._hash_regular
+
+        def record_read(parent, name):
+            digest = hash_regular(parent, name)
+            if name == "a-scan.json":
+                reads.append(digest)
+            return digest
+
         def replace_before_open(path, flags, **kwargs):
             if Path(path).name == "a-scan.json":
                 nested.rename(self.root / "previous")
                 nested.symlink_to(other)
             return open_file(path, flags, **kwargs)
 
-        with mock.patch("os.open", side_effect=replace_before_open):
+        with mock.patch("os.open", side_effect=replace_before_open), mock.patch.object(
+            commissioned_digests, "_hash_regular", record_read
+        ):
             with self.assertRaisesRegex(SystemExit, "directory changed"):
                 commissioned_digests.digests(self.root)
+        self.assertEqual(reads, [hashlib.sha256(b'{"a":2}').hexdigest()])
 
     def test_refuses_same_size_replacement_while_hashing(self):
         recovery = self.root / "backend-recovery.json"
