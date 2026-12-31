@@ -540,7 +540,11 @@ impl Loaded {
         }
     }
 
-    pub(super) fn register(&self, journal: &mut DurableAuditLedger<'_>) -> Result<()> {
+    pub(super) fn register(
+        &self,
+        journal: &mut DurableAuditLedger<'_>,
+        clock: &dyn Clock,
+    ) -> Result<()> {
         self.directories.check()?;
         ensure!(
             journal.head()?.bytes <= self.file.max_journal_bytes,
@@ -558,7 +562,7 @@ impl Loaded {
                 .context(
                     "audit enrolment lacks journal capacity including pending retry headroom",
                 )?;
-            journal.register_node_chain(entry.chain.clone(), SystemClock.now())?;
+            journal.register_node_chain(entry.chain.clone(), clock.now())?;
         }
         self.directories.check()?;
         ensure!(

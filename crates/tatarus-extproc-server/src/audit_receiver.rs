@@ -494,7 +494,7 @@ pub async fn run(args: Args) -> Result<()> {
             );
             loaded.directories.check()?;
             let mut journal = DurableAuditLedger::create(loaded.journal_config())?;
-            loaded.register(&mut journal)?;
+            loaded.register(&mut journal, &SystemClock)?;
             loaded.directories.check()?;
             let mut bytes = canonical_bytes_of(&journal.head()?)?;
             bytes.push(b'\n');
@@ -582,7 +582,7 @@ async fn serve(path: std::path::PathBuf) -> Result<()> {
             }
             let opened = DurableAuditLedger::open(loaded.journal_config(), minimum);
             let journal = match opened {
-                Ok(mut journal) => match loaded.register(&mut journal) {
+                Ok(mut journal) => match loaded.register(&mut journal, &SystemClock) {
                     Ok(()) => journal,
                     Err(error) => {
                         let _sent = ready.send(Err(error));
@@ -1019,7 +1019,7 @@ mod tests {
         let mut loaded = config::Loaded::load_at(&path, false, T0).unwrap();
         loaded.file.max_journal_bytes = tight;
         let error = loaded
-            .register(&mut receiver.journal)
+            .register(&mut receiver.journal, &fixture.clock)
             .err()
             .unwrap()
             .to_string();
@@ -1107,19 +1107,9 @@ mod tests {
         assert!(ensure_journal_frame_capacity(&receiver.journal, tight, 2).is_err());
         let mut loaded = config::Loaded::load_at(&path, false, T0).unwrap();
         loaded.file.max_journal_bytes = tight;
-        // Fixture certificates are issued at T0. Registration verifies them at
-        // the wall clock, so a pre-T0 run may refuse the chain after the
-        // capacity check. Either outcome must leave the pending retry intact.
-        match loaded.register(&mut receiver.journal) {
-            Ok(()) => {}
-            Err(error) => {
-                let message = error.to_string();
-                assert!(
-                    !message.contains("pending retry headroom"),
-                    "unchanged enrolment reserved a new frame: {message}"
-                );
-            }
-        }
+        loaded
+            .register(&mut receiver.journal, &fixture.clock)
+            .unwrap();
         assert_eq!(receiver.journal.head().unwrap(), before);
         assert_eq!(receiver.pending().unwrap(), 1);
         receiver.max_journal_bytes = tight;
