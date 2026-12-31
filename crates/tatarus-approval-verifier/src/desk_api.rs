@@ -3,7 +3,7 @@
 //!
 //! Who may do what is decided by SPIFFE ID, which the handshake proved:
 //! intake callers may register tickets, plain or payment
-//! (`POST /v1/payment-tickets`, `APR-077`), and read their state; ceremony
+//! (`POST /v1/payment-tickets`, `APR-077`), and read or void their own tickets. Ceremony
 //! callers may read a page model, ask for a challenge and submit an assertion.
 //! Nobody else gets past `403`, and the two sets are configured apart so that
 //! the page's identity can never register a ticket (`APR-012`). When an
@@ -179,7 +179,7 @@ impl DeskApi {
                 let Ok(ticket) = TicketId::parse(id) else {
                     return error(StatusCode::NOT_FOUND, "unknown_ticket");
                 };
-                match self.desk.intake_status(&ticket) {
+                match self.desk.intake_status(&ticket, Some(caller)) {
                     Ok(Some(status)) => json(StatusCode::OK, &status),
                     Ok(None) => error(StatusCode::NOT_FOUND, "unknown_ticket"),
                     Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "desk_unavailable"),

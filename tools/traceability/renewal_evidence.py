@@ -94,6 +94,12 @@ def effective_references(values, release: str) -> dict[str, str]:
             result[name] = value
 
     inactive = set()
+    for field in ("ledgerSecret", "ledgerConfigMap"):
+        key = ("securitySidecars", field)
+        if value_at(("securitySidecars", "enabled")):
+            require(cluster_record.text(value_at(key)), "missing encrypted receiver input")
+        else:
+            inactive.add(key)
     if not value_at(("securityAdaptersConfig",)):
         inactive.add(("opaPolicyConfigMap",))
     if not value_at(("bootstrap", "backend")):
@@ -136,6 +142,10 @@ SOURCE_USAGE = {
     ("reconciler", "identity-source"): ("stage-reconciler", "/source/identity", ("--copy-dir", "/source/identity:/work/identity")),
     ("reconciler", "config-source"): ("stage-reconciler", "/source/config", ("--copy-dir", "/source/config:/work/config")),
     ("reconciler", "checkpoint-key-source"): ("stage-reconciler", "/source/checkpoint-key", ("--copy-dir", "/source/checkpoint-key:/work/checkpoint-key")),
+    ("processor", "ledger-source"): ("stage-receipt-ledger", "/source/config",
+                                     ("--copy-dir", "/source/config:/work/config")),
+    ("processor", "ledger-secret"): ("stage-receipt-ledger", "/source/secrets",
+                                     ("--copy-dir", "/source/secrets:/work/secrets")),
     ("processor", "opa-policy-source"): ("opa", "/run/opa/policy", None),
 }
 for _role in ("processor", "connector", "tokend", "revocation", "wal-0", "wal-1", "wal-2"):
@@ -143,13 +153,13 @@ for _role in ("processor", "connector", "tokend", "revocation", "wal-0", "wal-1"
     SOURCE_USAGE[(_role, "config-source")] = ("stage-inputs", "/source/config", ("--copy-dir", "/source/config:/work/config"))
 
 
-def source_usage(role, volume, *, armed: bool = False):
+def source_usage(role, volume, *, armed: bool = False, encrypted: bool = False):
     require((role, volume) in SOURCE_USAGE, "unmapped staged-input volume")
     usage = [SOURCE_USAGE[(role, volume)]]
     if (role, volume) == ("connector", "backend-source"):
         usage.append(("stage-inputs", "/source/backend",
                       ("--copy-file", "/source/backend/credential:/work/private/credential")))
-    if armed and (role, volume) == ("processor", "config-source"):
+    if armed and not encrypted and (role, volume) == ("processor", "config-source"):
         usage.append(("stage-receipt-ledger", "/source/config",
                       ("--copy-file", "/source/config/trust-roots.json:/work/config/trust-roots.json")))
     return usage
@@ -174,11 +184,10 @@ def _normalized_mount_path(raw) -> str:
     return normalized
 
 
-def checked_mount(mounts, path, volume, read_only, allowed_overlays=()):
+def checked_mount(mounts, path, volume, read_only, *, private=False):
     require(isinstance(mounts, list), "staged-input consumer has no mounts")
     target = _normalized_mount_path(path)
     target_prefix = "/" if target == "/" else target + "/"
-    allowed = {(_normalized_mount_path(p), name, ro) for p, name, ro in allowed_overlays}
     matches = []
     for mount in mounts:
         require(isinstance(mount, dict), "staged-input consumer has an invalid volumeMount")
@@ -188,27 +197,36 @@ def checked_mount(mounts, path, volume, read_only, allowed_overlays=()):
         else:
             other_prefix = "/" if other == "/" else other + "/"
             if other.startswith(target_prefix) or target.startswith(other_prefix):
-                key = (other, mount.get("name"), mount.get("readOnly", False))
-                require(key in allowed
-                        and "subPath" not in mount
-                        and "subPathExpr" not in mount
-                        and mount.get("mountPropagation") in (None, "None"),
-                        "unreviewed volume overlays a staged input")
+                raise ValueError("unreviewed volume overlays a staged input")
     require(len(matches) == 1 and matches[0].get("name") == volume
             and matches[0].get("readOnly", False) is read_only
-            and "subPath" not in matches[0]
+            and (matches[0].get("subPath") == "private" if private else "subPath" not in matches[0])
             and "subPathExpr" not in matches[0]
             and matches[0].get("mountPropagation") in (None, "None"),
             "staged-input consumer does not mount the reviewed source")
 
 
+def checked_claim(volumes, volume, claim):
+    entry = volumes.get(volume, {})
+    pvc = entry.get("persistentVolumeClaim")
+    require(entry.keys() == {"name", "persistentVolumeClaim"} and isinstance(pvc, dict)
+            and pvc.get("claimName") == claim and pvc.get("readOnly", False) is False,
+            f"processor volume {volume} must use the reviewed writable claim")
+
+
 def pod_sources(references: dict[str, str]) -> dict[str, list[tuple[str, str, str, str]]]:
     """Map each staged reference to its chart volume and consuming workload."""
     sources = {}
+    owners = {}
 
     def add(key, workload, volume, kind):
         if key in references:
-            sources.setdefault(key, []).append((workload, volume, kind, references[key]))
+            name = references[key]
+            # One reference can serve several workloads. Distinct references
+            # must resolve to distinct objects within each Kubernetes kind.
+            require(owners.setdefault((kind, name), key) == key,
+                    "staged-input references must name distinct objects of each kind")
+            sources.setdefault(key, []).append((workload, volume, kind, name))
 
     add("identitySecrets.gateway", "gateway", "gateway-source", "secret")
     add("envoyClientSecret", "gateway", "envoy-client-source", "secret")
@@ -227,6 +245,8 @@ def pod_sources(references: dict[str, str]) -> dict[str, list[tuple[str, str, st
         ("reconciler.configMap", "reconciler", "config-source", "configMap"),
         ("reconciler.checkpointKeySecret", "reconciler", "checkpoint-key-source", "secret"),
         ("opaPolicyConfigMap", "processor", "opa-policy-source", "configMap"),
+        ("securitySidecars.ledgerSecret", "processor", "ledger-secret", "secret"),
+        ("securitySidecars.ledgerConfigMap", "processor", "ledger-source", "configMap"),
     ):
         add(key, role, volume, kind)
     require(sources.keys() == references.keys(), "unmapped staged-input reference")
@@ -270,13 +290,12 @@ def installed_sources(pods, deployment, sources, values) -> dict[str, str]:
                     member = "secretName" if kind == "secret" else "name"
                     require(isinstance(mounted, dict) and mounted.get(member) == name,
                             "renewal Pod mounts another staged source")
-                    for stage, path, operation in source_usage(role, volume, armed=armed):
+                    for stage, path, operation in source_usage(
+                        role, volume, armed=armed, encrypted=deployment.encrypted_ledger
+                    ):
                         container = containers.get(stage)
                         require(isinstance(container, dict), "staged-input consumer is missing")
-                        allowed = (("/run/opa", "opa-socket", False),) if (
-                            role == "processor" and armed and stage == "opa" and path == "/run/opa/policy"
-                        ) else ()
-                        checked_mount(container.get("volumeMounts"), path, volume, True, allowed)
+                        checked_mount(container.get("volumeMounts"), path, volume, True)
                         if operation is not None:
                             staged_targets.add(stage)
         for stage, container in containers.items():
@@ -296,15 +315,37 @@ def installed_sources(pods, deployment, sources, values) -> dict[str, str]:
                     except ValueError as error:
                         raise ValueError("staged-input destination is not shared with its service") from error
         if role == "processor" and armed:
-            for vol_name, path, writer, reader, writer_allowed in (
-                ("opa-socket", "/run/opa", "opa", "processor",
-                 (("/run/opa/policy", "opa-policy-source", True),)),
-                ("receipt-ledger-socket", "/run/receipt-ledger", "receipt-ledger", "processor", ()),
+            # The accounting path must resolve to the same durable state on every restart.
+            claims = values.get("existingClaims", {})
+            require(isinstance(claims, dict), "existingClaims must be a Helm object")
+            override = claims.get("processor", "")
+            require(override == "" or cluster_record.text(override), "invalid processor claim")
+            state_claim = override or f"state-{deployment.release}-processor-0"
+            checked_claim(by_name, "state", state_claim)
+            checked_mount(containers.get("stage-inputs", {}).get("volumeMounts"),
+                          "/var/lib/tatarus", "state", False)
+            checked_mount(containers.get("processor", {}).get("volumeMounts"),
+                          "/var/lib/tatarus/private", "state", False, private=True)
+            for vol_name, path, writer in (
+                ("opa-socket", "/run/opa", "opa"),
+                ("receipt-ledger-socket", "/run/receipt-ledger", "receipt-ledger"),
             ):
                 require(isinstance(by_name.get(vol_name, {}).get("emptyDir"), dict),
                         "armed processor socket volume is missing")
-                checked_mount(containers.get(writer, {}).get("volumeMounts"), path, vol_name, False, writer_allowed)
-                checked_mount(containers.get(reader, {}).get("volumeMounts"), path, vol_name, True)
+                checked_mount(containers.get("stage-" + writer, {}).get("volumeMounts"), path, vol_name, False)
+                for consumer, read_only in ((writer, False), ("processor", True)):
+                    checked_mount(containers.get(consumer, {}).get("volumeMounts"),
+                                  path + "/private", vol_name, read_only, private=True)
+            if deployment.encrypted_ledger:
+                for purpose in ("data", "head"):
+                    volume = "ledger-" + purpose
+                    claim = values["securitySidecars"]["ledger" + purpose.title() + "Claim"]
+                    require(claim != state_claim, "encrypted receiver shares the processor state claim")
+                    checked_claim(by_name, volume, claim)
+                    path = "/var/lib/ledger/" + purpose
+                    checked_mount(containers["stage-receipt-ledger"].get("volumeMounts"), path, volume, False)
+                    checked_mount(containers["receipt-ledger"].get("volumeMounts"),
+                                  path + "/private", volume, False, private=True)
         require(role in deployment.containers, "unknown renewal Pod workload")
         for name in deployment.containers[role]:
             require(containers.get(name, {}).get("args") ==

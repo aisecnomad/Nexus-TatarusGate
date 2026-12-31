@@ -16,10 +16,12 @@
 //!   record snapshot or expand its 16 MiB recovery bound.
 
 use std::borrow::Cow;
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
+
+use rustix::fs::{OFlags, fstat};
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
@@ -27,6 +29,7 @@ use tatarus_core::{OperationId, PodUid, ResourceUri, Sha256Digest, SpiffeId, Txn
 use tatarus_crypto::sha256;
 
 use super::BackendError;
+use super::directory::StoreDir;
 use crate::record::RecordId;
 
 /// File name of the hash-chained arrival ledger inside `state_dir`.
@@ -158,66 +161,7 @@ impl ChainedArrival {
     }
 }
 
-fn check_private(metadata: &Metadata, owner: u32) -> io::Result<()> {
-    if metadata.mode() & 0o077 != 0 || metadata.uid() != owner {
-        return Err(io::Error::other(
-            "arrival log must be private to the backend owner",
-        ));
-    }
-    Ok(())
-}
-
-fn open_nofollow_read(path: &Path, owner: u32, max_bytes: u64) -> io::Result<Option<(File, u64)>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    check_private(&meta, owner)?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.len() > max_bytes {
-        return Err(io::Error::other("invalid arrival log file or size"));
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc_o_nofollow() | libc_o_nonblock())
-        .open(path)?;
-    let opened = file.metadata()?;
-    if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
-        return Err(io::Error::other("arrival log changed while opening"));
-    }
-    check_private(&opened, owner)?;
-    if !opened.is_file() || opened.nlink() != 1 || opened.len() > max_bytes {
-        return Err(io::Error::other("invalid opened arrival log file or size"));
-    }
-    Ok(Some((file, opened.len())))
-}
-
-// `O_NOFOLLOW` and `O_NONBLOCK` on Linux x86_64/x86/aarch64 without adding a libc dep.
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-const fn libc_o_nofollow() -> i32 {
-    0o400_000
-}
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const fn libc_o_nofollow() -> i32 {
-    0o100_000
-}
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
-))]
-const fn libc_o_nonblock() -> i32 {
-    0o4_000
-}
-
-#[cfg(not(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
-)))]
-compile_error!("O_NOFOLLOW and O_NONBLOCK constants must be explicitly verified for this target");
-
-fn parse_and_verify_stream(file: File, max_bytes: u64) -> io::Result<(Vec<ChainedArrival>, u64)> {
+fn parse_and_verify_stream(file: &File, max_bytes: u64) -> io::Result<(Vec<ChainedArrival>, u64)> {
     let mut reader = BufReader::new(file);
     let mut entries = Vec::new();
     let mut expected_seq: u64 = 1;
@@ -295,16 +239,19 @@ pub fn verify_arrival_log(
     if max_bytes == 0 || max_bytes > MAX_ARRIVAL_BYTES_CEILING {
         return Err(io::Error::other("invalid max arrival log byte bound"));
     }
-    let dir_meta = fs::symlink_metadata(directory)?;
-    check_private(&dir_meta, owner)?;
-    if !dir_meta.is_dir() {
-        return Err(io::Error::other("expected a private state directory"));
-    }
-    let path = directory.join(ARRIVAL_LOG_FILE);
-    let Some((file, _len)) = open_nofollow_read(&path, owner, max_bytes)? else {
+    let directory = StoreDir::open(directory, owner, false)?;
+    read_log(&directory, max_bytes)
+}
+
+fn read_log(directory: &StoreDir, max_bytes: u64) -> io::Result<Vec<ChainedArrival>> {
+    let Some((file, len)) = directory.read_file(ARRIVAL_LOG_FILE, max_bytes)? else {
         return Ok(Vec::new());
     };
-    let (entries, _) = parse_and_verify_stream(file, max_bytes)?;
+    let (entries, verified_bytes) = parse_and_verify_stream(&file, max_bytes)?;
+    if verified_bytes != len || directory.check_file(ARRIVAL_LOG_FILE, &file)? != len {
+        return Err(io::Error::other("arrival log length mismatch"));
+    }
+    directory.check()?;
     Ok(entries)
 }
 
@@ -317,9 +264,7 @@ fn size_after(used: u64, additional: usize, limit: u64) -> Result<u64, BackendEr
 
 #[derive(Debug)]
 struct DurableLog {
-    dir_path: PathBuf,
-    file_path: PathBuf,
-    owner: u32,
+    directory: Arc<StoreDir>,
     file: Option<File>,
     dir_synced: bool,
     poisoned: bool,
@@ -327,18 +272,11 @@ struct DurableLog {
 }
 
 impl DurableLog {
-    fn open(
-        directory: &Path,
-        owner: u32,
-        max_bytes: u64,
-    ) -> io::Result<(Self, Vec<ChainedArrival>)> {
-        let file_path = directory.join(ARRIVAL_LOG_FILE);
-        let Some((read_file, len)) = open_nofollow_read(&file_path, owner, max_bytes)? else {
+    fn open(directory: Arc<StoreDir>, max_bytes: u64) -> io::Result<(Self, Vec<ChainedArrival>)> {
+        let Some((read_file, len)) = directory.read_file(ARRIVAL_LOG_FILE, max_bytes)? else {
             return Ok((
                 Self {
-                    dir_path: directory.to_owned(),
-                    file_path,
-                    owner,
+                    directory,
                     file: None,
                     dir_synced: false,
                     poisoned: false,
@@ -347,30 +285,24 @@ impl DurableLog {
                 Vec::new(),
             ));
         };
-        let read_meta = read_file.metadata()?;
-        let (entries, verified_bytes) = parse_and_verify_stream(read_file, max_bytes)?;
+        let (entries, verified_bytes) = parse_and_verify_stream(&read_file, max_bytes)?;
         if verified_bytes != len {
             return Err(io::Error::other("arrival log length mismatch"));
         }
-        let append_file = OpenOptions::new()
-            .append(true)
-            .custom_flags(libc_o_nofollow())
-            .open(&file_path)?;
-        let opened = append_file.metadata()?;
-        check_private(&opened, owner)?;
-        if opened.dev() != read_meta.dev()
-            || opened.ino() != read_meta.ino()
-            || !opened.is_file()
-            || opened.nlink() != 1
-            || opened.len() != len
+        let append_file = directory.open_file(ARRIVAL_LOG_FILE, OFlags::WRONLY | OFlags::APPEND)?;
+        // Hold the read descriptor until both opens can be compared. A
+        // replaced file cannot reuse a still-open inode.
+        let read_meta = fstat(&read_file)?;
+        let opened = fstat(&append_file)?;
+        if opened.st_dev != read_meta.st_dev
+            || opened.st_ino != read_meta.st_ino
+            || directory.check_file(ARRIVAL_LOG_FILE, &append_file)? != len
         {
             return Err(io::Error::other("arrival log changed while opening writer"));
         }
         Ok((
             Self {
-                dir_path: directory.to_owned(),
-                file_path,
-                owner,
+                directory,
                 file: Some(append_file),
                 dir_synced: true,
                 poisoned: false,
@@ -386,58 +318,37 @@ impl DurableLog {
         if self.poisoned {
             return Err(io::Error::other("arrival log requires recovery"));
         }
-        let path = match fs::symlink_metadata(&self.file_path) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound && self.file.is_none() => {
-                return Ok(());
+        self.directory.check()?;
+        match &self.file {
+            Some(file) if self.directory.check_file(ARRIVAL_LOG_FILE, file)? == self.bytes => {
+                Ok(())
             }
-            result => result?,
-        };
-        check_private(&path, self.owner)?;
-        let file = self
-            .file
-            .as_ref()
-            .ok_or_else(|| io::Error::other("unexpected arrival log"))?;
-        let open = file.metadata()?;
-        if !path.is_file()
-            || path.nlink() != 1
-            || path.len() != self.bytes
-            || path.dev() != open.dev()
-            || path.ino() != open.ino()
-        {
-            return Err(io::Error::other("arrival log changed while open"));
+            None if self.directory.inspect(ARRIVAL_LOG_FILE)?.is_none() => Ok(()),
+            _ => Err(io::Error::other("arrival log changed while open")),
         }
-        Ok(())
     }
 
     fn append(&mut self, line: &[u8], max_bytes: u64) -> Result<(), BackendError> {
         self.check_live().map_err(|_| BackendError::Unavailable)?;
         let new_bytes = size_after(self.bytes, line.len(), max_bytes)?;
         if self.file.is_none() {
-            let file = OpenOptions::new()
-                .create_new(true)
-                .append(true)
-                .mode(0o600)
-                .custom_flags(libc_o_nofollow())
-                .open(&self.file_path)
+            let file = self
+                .directory
+                .open_file(
+                    ARRIVAL_LOG_FILE,
+                    OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::APPEND,
+                )
                 .map_err(|_| BackendError::Unavailable)?;
-            let meta = file.metadata().map_err(|_| BackendError::Unavailable)?;
-            if check_private(&meta, self.owner).is_err() || !meta.is_file() || meta.nlink() != 1 {
-                drop(file);
-                let _removed = fs::remove_file(&self.file_path);
-                self.poisoned = true;
-                return Err(BackendError::Unavailable);
-            }
             self.dir_synced = false;
             self.file = Some(file);
+            self.check_live().map_err(|_| BackendError::Unavailable)?;
         }
         // Sync the directory entry before writing bytes so a directory fsync
         // failure can never leave seq 1 on disk while self.bytes remains 0.
         if !self.dir_synced {
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc_o_nofollow())
-                .open(&self.dir_path)
-                .and_then(|dir| dir.sync_all())
+            self.directory
+                .file
+                .sync_all()
                 .map_err(|_| BackendError::Unavailable)?;
             self.dir_synced = true;
         }
@@ -456,6 +367,10 @@ impl DurableLog {
             return Err(BackendError::Unavailable);
         }
         self.bytes = new_bytes;
+        if self.check_live().is_err() {
+            self.poisoned = true;
+            return Err(BackendError::Unavailable);
+        }
         Ok(())
     }
 }
@@ -504,11 +419,11 @@ impl ArrivalBook {
         }
     }
 
-    pub(super) fn open_durable(directory: &Path, owner: u32, max_bytes: u64) -> io::Result<Self> {
+    pub(super) fn open_durable(directory: Arc<StoreDir>, max_bytes: u64) -> io::Result<Self> {
         if max_bytes == 0 || max_bytes > MAX_ARRIVAL_BYTES_CEILING {
             return Err(io::Error::other("invalid max arrival log byte bound"));
         }
-        let (durable, entries) = DurableLog::open(directory, owner, max_bytes)?;
+        let (durable, entries) = DurableLog::open(directory, max_bytes)?;
         let (next_seq, head_sha256) = continuation(&entries);
         drop(entries);
         Ok(Self {
@@ -604,7 +519,8 @@ impl ArrivalBook {
             return Ok(Cow::Borrowed(&self.entries));
         };
         log.check_live()?;
-        let entries = verify_arrival_log(&log.dir_path, log.owner, self.max_bytes)?;
+        let entries = read_log(&log.directory, self.max_bytes)?;
+        log.check_live()?;
         if continuation(&entries) != (self.next_seq, self.head_sha256) {
             return Err(io::Error::other("arrival log differs from the live head"));
         }

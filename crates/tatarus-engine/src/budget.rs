@@ -325,7 +325,8 @@ const TREE_CALLS_CLOCK_MARGIN: Duration = Duration::from_secs(5 * 60);
 /// still in use (`BudgetLedger::sweep`).
 const SWEEP_PER_RESERVE: usize = 4;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IdentityLedger {
     /// Settled units: always the sum of `consumed`.
     settled_units: u64,
@@ -435,7 +436,8 @@ impl IdentityLedger {
 }
 
 /// Calls counted for one delegation tree (`DEP-246`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TreeCalls {
     /// Calls reserved and not released: live and settled ones.
     calls: u64,
@@ -452,7 +454,8 @@ impl TreeCalls {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ActiveReservation {
     key: BudgetKey,
     txn_key: (String, String),
@@ -460,7 +463,8 @@ struct ActiveReservation {
     reserved_at: UnixMillis,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NodeConsumeWindow {
     seen: BTreeSet<(UnixMillis, Sha256Digest)>,
     evicted_before: Option<UnixMillis>,
@@ -484,6 +488,115 @@ pub struct BudgetLedger {
     enrolled_nodes: BTreeMap<KeyId, PublicKey>,
     revoked_nodes: BTreeSet<KeyId>,
     node_consume_windows: BTreeMap<KeyId, NodeConsumeWindow>,
+}
+
+/// Private on-disk state; trust keys and policy remain supplied by the host.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BudgetSnapshot {
+    policy: BudgetPolicy,
+    overrides: Vec<(BudgetKey, BudgetPolicy)>,
+    identities: Vec<(BudgetKey, IdentityLedger)>,
+    trees: Vec<((String, String), TreeCalls)>,
+    reservations: Vec<(u64, ActiveReservation)>,
+    next_reservation_id: u64,
+    consume_windows: Vec<(KeyId, NodeConsumeWindow)>,
+}
+
+impl BudgetLedger {
+    pub(crate) fn snapshot(&self) -> BudgetSnapshot {
+        BudgetSnapshot {
+            policy: self.default_policy,
+            overrides: self
+                .overrides
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            identities: self
+                .identities
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            trees: self
+                .txn_calls
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            reservations: self
+                .reservations
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .collect(),
+            next_reservation_id: self.next_reservation_id,
+            consume_windows: self
+                .node_consume_windows
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn restore(&mut self, state: BudgetSnapshot) -> Result<(), crate::AccountingError> {
+        if state.policy != self.default_policy {
+            return Err(crate::AccountingError::Configuration);
+        }
+        let overrides = crate::accounting::unique_map(state.overrides)?;
+        if overrides != self.overrides {
+            return Err(crate::AccountingError::Configuration);
+        }
+        self.identities = crate::accounting::unique_map(state.identities)?;
+        self.txn_calls = crate::accounting::unique_map(state.trees)?;
+        self.reservations = crate::accounting::unique_map(state.reservations)?;
+        self.node_consume_windows = crate::accounting::unique_map(state.consume_windows)?;
+        self.next_reservation_id = state.next_reservation_id;
+        // Keep unresolved reservations charged. Recovery must never infer a
+        // refund merely because its caller disappeared in the crash.
+        let mut identity_holds: BTreeMap<BudgetKey, (u64, u64)> = BTreeMap::new();
+        let mut tree_holds: BTreeMap<(String, String), u64> = BTreeMap::new();
+        for hold in self.reservations.values() {
+            // Reservation handles are hashed capabilities, not the nonce
+            // counter used while generating them; their numeric order says
+            // nothing about whether a reservation predates this snapshot.
+            if !self.identities.contains_key(&hold.key)
+                || !self.txn_calls.contains_key(&hold.txn_key)
+                || hold.key.tenant_id != hold.txn_key.0
+            {
+                return Err(crate::AccountingError::Invalid);
+            }
+            let (units, count) = identity_holds.entry(hold.key.clone()).or_default();
+            *units = units
+                .checked_add(hold.reserved_units)
+                .ok_or(crate::AccountingError::Invalid)?;
+            *count = count
+                .checked_add(1)
+                .ok_or(crate::AccountingError::Invalid)?;
+            let count = tree_holds.entry(hold.txn_key.clone()).or_default();
+            *count = count
+                .checked_add(1)
+                .ok_or(crate::AccountingError::Invalid)?;
+        }
+        for (key, ledger) in &self.identities {
+            let (units, count) = identity_holds.get(key).copied().unwrap_or_default();
+            let settled = ledger
+                .consumed
+                .values()
+                .try_fold(0_u64, |sum, amount| sum.checked_add(*amount));
+            if units != ledger.reserved_units
+                || count != ledger.live_reservations
+                || settled != Some(ledger.settled_units)
+            {
+                return Err(crate::AccountingError::Invalid);
+            }
+        }
+        for (key, tree) in &self.txn_calls {
+            if tree.live != tree_holds.get(key).copied().unwrap_or_default()
+                || tree.live > tree.calls
+            {
+                return Err(crate::AccountingError::Invalid);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for BudgetLedger {
@@ -704,6 +817,19 @@ impl BudgetLedger {
         self.reservations
             .get(&reservation.0)
             .map(|active| active.reserved_units)
+    }
+
+    /// Recovery must bind each open operation back to the tenant and tree
+    /// that incurred the reservation before allowing any settlement.
+    pub(crate) fn reservation_matches(
+        &self,
+        reservation: Reservation,
+        tenant_id: &str,
+        txn: &Txn,
+    ) -> bool {
+        self.reservations
+            .get(&reservation.0)
+            .is_some_and(|active| active.txn_key.0 == tenant_id && active.txn_key.1 == txn.as_str())
     }
 
     /// Calls counted so far for `(tenant_id, txn)`.

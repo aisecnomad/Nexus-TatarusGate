@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import time
 from tempfile import TemporaryDirectory
@@ -155,27 +156,71 @@ class ProcessBounds(unittest.TestCase):
 
     def test_exited_parent_cannot_leave_a_descendant_holding_stdout(self):
         log = self.root / "descendant.log"
-        parent = ("import subprocess,sys; "
+        ready = self.root / "descendant.ready"
+        parent = ("import subprocess,sys; from pathlib import Path; "
                   "child=subprocess.Popen([sys.executable,'-I','-c','import time; time.sleep(30)']); "
-                  "print(child.pid,flush=True)")
-        with self.assertRaisesRegex(ValueError, "time budget"):
-            # Give the parent time to start its child on a busy test runner.
-            smoke.execute([sys.executable, "-I", "-c", parent], log, timeout=2)
-        pid = log.read_text().strip()
-        self.assertTrue(pid.isdecimal(), "fixture timed out before reporting the child PID")
-        path = Path("/proc") / pid / "stat"
-        deadline = time.monotonic() + 1
-        while time.monotonic() < deadline:
-            try:
-                state = path.read_text().split()[2]
-            except (FileNotFoundError, ProcessLookupError):
-                # The process was reaped between polls: it did not survive cleanup.
-                break
-            if state == "Z":
-                break
-            time.sleep(0.01)
-        else:
-            self.fail("descendant survived cleanup after its parent exited")
+                  "print(child.pid,flush=True); "
+                  f"Path({str(ready)!r}).write_text(str(child.pid))")
+        real_popen = smoke.subprocess.Popen
+        processes = []
+        child_handle = None
+
+        def start_ready(*args, **kwargs):
+            nonlocal child_handle
+            process = real_popen(*args, **kwargs)
+            processes.append(process)
+            # Synchronize fixture startup before execute starts its deadline.
+            # Do not reap the parent or consume its pipe: execute must handle
+            # a genuinely exited group leader and the descendant's open pipe.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+                if exited is not None:
+                    self.assertEqual(exited.si_code, os.CLD_EXITED)
+                    self.assertEqual(exited.si_status, 0, "fixture parent failed to spawn its descendant")
+                    self.assertTrue(ready.exists(), "fixture parent exited before readiness")
+                    # Hold the live child identity through cleanup. A reaped PID
+                    # can be reused before the test's finally block runs.
+                    child_handle = os.pidfd_open(int(ready.read_text()))
+                    return process
+                time.sleep(0.01)
+            self.fail("fixture parent did not finish spawning its descendant")
+
+        try:
+            with patch.object(smoke.subprocess, "Popen", side_effect=start_ready):
+                with self.assertRaisesRegex(ValueError, "time budget"):
+                    smoke.execute([sys.executable, "-I", "-c", parent], log, timeout=0.2)
+            pid = log.read_text().strip()
+            self.assertTrue(pid.isdecimal(), "fixture did not report the child PID")
+            self.assertEqual(pid, ready.read_text())
+            child = int(pid)
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                path = Path("/proc") / str(child) / "stat"
+                try:
+                    state = path.read_text().split()[2]
+                except (FileNotFoundError, ProcessLookupError):
+                    break
+                if state == "Z":
+                    break
+                time.sleep(0.01)
+            else:
+                self.fail("descendant survived cleanup after its parent exited")
+        finally:
+            # Check execute's cleanup above, before this fallback can hide a
+            # defect. Cleanup also runs if readiness or any assertion fails.
+            for process in processes:
+                if process.returncode is None:
+                    smoke.stop(process)
+                if process.stdout is not None:
+                    process.stdout.close()
+            if child_handle is not None:
+                try:
+                    signal.pidfd_send_signal(child_handle, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                finally:
+                    os.close(child_handle)
 
     def test_ambient_secrets_are_not_forwarded(self):
         with patch.dict(os.environ, {"GH_TOKEN": "fixture-secret-not-a-credential", "DPKG_ROOT": "/wrong"}):

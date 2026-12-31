@@ -81,13 +81,17 @@ fn scoring_endpoint(
 }
 
 fn client(pki: &Pki, fake: &Fake) -> ClassifierClient {
+    with_deadline(pki, fake, common::REPLY_DEADLINE)
+}
+
+fn with_deadline(pki: &Pki, fake: &Fake, deadline: Duration) -> ClassifierClient {
     ClassifierClient::new(local_pin(), pki.clock.clone()).with_remote_deadline(
         pki.gateway_client(),
         ClassifierEndpoint {
             destination: fake.destination(),
             pin: remote_pin(),
         },
-        SHORT,
+        deadline,
     )
 }
 
@@ -259,7 +263,7 @@ async fn a_classifier_timeout_returns_the_deterministic_result_flagged_unavailab
         always(|| Reply::json(&serde_json::json!({})).after(SLOW)),
     )
     .await;
-    let client = client(&pki, &fake);
+    let client = with_deadline(&pki, &fake, SHORT);
 
     let started = tokio::time::Instant::now();
     let outcome = client
@@ -431,7 +435,7 @@ async fn the_request_carries_the_pin_the_zone_and_the_normalised_windows() {
     assert_eq!(body["schema"], "tatarus/classify-request/v1");
     assert_eq!(body["pin"], serde_json::to_value(remote_pin()).unwrap());
     assert_eq!(body["zone"], 3);
-    assert_eq!(body["deadline_ms"], 150);
+    assert_eq!(body["deadline_ms"], 2_150);
     assert_eq!(body["windows"].as_array().unwrap().len(), 1);
     assert_eq!(body["windows"][0]["index"], 0);
     assert_eq!(body["windows"][0]["text"], "hello, world");
@@ -485,7 +489,7 @@ async fn a_server_that_is_not_the_pinned_identity_is_unavailable_and_gets_nothin
             destination: fake.destination_expecting(&common::spiffe("tatarus-system", "other")),
             pin: remote_pin(),
         },
-        SHORT,
+        common::REPLY_DEADLINE,
     );
 
     let outcome = client
@@ -567,7 +571,7 @@ async fn a_loopback_cpu_classifier_scores_the_received_windows() {
             destination: service.destination(),
             pin,
         },
-        SHORT,
+        common::REPLY_DEADLINE,
     );
     for (text, bps, verdict, action) in [
         (

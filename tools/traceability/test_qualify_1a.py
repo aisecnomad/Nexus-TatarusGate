@@ -238,11 +238,12 @@ def set_sources(pods, installed):
                 container["args"] = ["stage-runtime"]
         copies = {}
         armed = bool(installed.get("securityAdaptersConfig"))
+        encrypted = installed.get("securitySidecars", {}).get("enabled", False)
         for mounts in sources.values():
             for consumer, volume, _, _ in mounts:
                 if consumer != role:
                     continue
-                for stage, path, operation in renewal_evidence.source_usage(role, volume, armed=armed):
+                for stage, path, operation in renewal_evidence.source_usage(role, volume, armed=armed, encrypted=encrypted):
                     containers[stage].setdefault("volumeMounts", []).append(
                         {"name": volume, "mountPath": path, "readOnly": True})
                     if operation is not None:
@@ -257,15 +258,20 @@ def set_sources(pods, installed):
             containers[service].setdefault("volumeMounts", []).append(
                 {"name": target, "mountPath": "/run/tatarus", "readOnly": True})
         if role == "processor" and armed:
+            claim = installed.get("existingClaims", {}).get("processor") or "state-gateway-processor-0"
+            item["spec"]["volumes"].append({"name": "state", "persistentVolumeClaim": {"claimName": claim}})
+            containers["stage-inputs"]["volumeMounts"].append({"name": "state", "mountPath": "/var/lib/tatarus"})
+            containers["processor"]["volumeMounts"].append(
+                {"name": "state", "mountPath": "/var/lib/tatarus/private", "subPath": "private"})
             for vol_name, path, init_c, writer, reader in (
                 ("opa-socket", "/run/opa", "stage-opa", "opa", "processor"),
                 ("receipt-ledger-socket", "/run/receipt-ledger", "stage-receipt-ledger", "receipt-ledger", "processor"),
             ):
                 item["spec"]["volumes"].append({"name": vol_name, "emptyDir": {}})
                 containers[init_c].setdefault("volumeMounts", []).append({"name": vol_name, "mountPath": path})
-                containers[writer].setdefault("volumeMounts", []).append({"name": vol_name, "mountPath": path})
-                containers[reader].setdefault("volumeMounts", []).append(
-                    {"name": vol_name, "mountPath": path, "readOnly": True})
+                mount = {"name": vol_name, "mountPath": path + "/private", "subPath": "private"}
+                containers[writer].setdefault("volumeMounts", []).append(mount)
+                containers[reader].setdefault("volumeMounts", []).append(mount | {"readOnly": True})
         for stage, container in containers.items():
             if stage.startswith("stage-"):
                 container["args"] = chart_runtime_args.expected(role, stage, installed, "gateway")
@@ -319,7 +325,9 @@ def pod(workload, on, *, armed=False):
             container["args"] += ["--trust-roots-sha256", ROOTS]
         if container["name"] == "processor":
             container["args"] += ["--wal-access-version", "3", "--wal-access-sha256", ACCESS, *(
-                ["--security-adapters", "/run/tatarus/config/" + ADAPTERS] if armed else ["--evaluation-adapters"])]
+                ["--security-adapters", "/run/tatarus/config/" + ADAPTERS,
+                 "--accounting-dir", "/var/lib/tatarus/private/accounting"]
+                if armed else ["--evaluation-adapters"])]
     staged = [container for container in listed if container["name"].startswith("stage-")]
     served = [container for container in listed if container not in staged]
     # A node reports the image it runs beside the image that was asked for.

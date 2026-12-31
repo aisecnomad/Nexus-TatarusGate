@@ -38,6 +38,7 @@
 //! calls of a gateway wait for the advisor side by side, and are counted one
 //! at a time.
 
+mod accounting;
 pub mod advisor;
 pub mod behaviour;
 pub mod budget;
@@ -53,6 +54,7 @@ pub mod shared;
 pub mod state_verification;
 pub mod task_grant;
 
+pub use accounting::AccountingError;
 pub use advisor::{AdvisorFailure, AdvisorHold, AdvisorVerdict, NoOpAdvisor, PolicyAdvisorPort};
 pub use behaviour::{
     BehaviourMonitor, BehaviourMonitorError, DEFAULT_TREE_IDLE, MAX_TRACKED_TREES, anomaly_reason,

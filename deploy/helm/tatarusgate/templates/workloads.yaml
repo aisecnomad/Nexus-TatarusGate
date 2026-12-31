@@ -118,6 +118,8 @@ spec:
 {{- $ctx := dict "root" $root "component" $roleName "ordinal" $role.ordinal }}
 {{- $args := dict "root" $root "component" $roleName }}
 {{- $armed := and $processor (ne $root.Values.securityAdaptersConfig "") }}
+{{- $sc := $root.Values.securitySidecars }}
+{{- $encrypted := and $armed $sc.enabled }}
 {{- $gid := $role.uid }}
 {{- if $connector }}{{ $gid = 12000 }}{{ else if $armed }}{{ $gid = 12001 }}{{ end }}
 {{- $claim := get $root.Values.existingClaims $suffix }}
@@ -222,6 +224,8 @@ spec:
             {{- if $armed }}
             - --mkdir
             - 0700:/var/lib/tatarus/private/spool
+            - --mkdir
+            - 0700:/var/lib/tatarus/private/accounting
             {{- end }}
             {{- $grantCounter := $root.Values.grantCounter | default dict }}
             {{- if eq ($grantCounter.mode | default "") "dir" }}
@@ -303,6 +307,23 @@ spec:
           command: ["/usr/local/bin/tatarusctl"]
           args:
             - stage-runtime
+            {{- if $encrypted }}
+            - --copy-dir
+            - /source/config:/work/config
+            - --copy-dir
+            - /source/secrets:/work/secrets
+            - --mkdir
+            - 0710:/run/receipt-ledger/private
+            - --mkdir
+            - 0700:/var/lib/ledger/data/private
+            - --mkdir
+            - 0700:/var/lib/ledger/head/private
+          volumeMounts:
+            - {name: ledger-source, mountPath: /source/config, readOnly: true}
+            - {name: ledger-secret, mountPath: /source/secrets, readOnly: true}
+            - {name: ledger-data, mountPath: /var/lib/ledger/data}
+            - {name: ledger-head, mountPath: /var/lib/ledger/head}
+            {{- else }}
             - --copy-file
             - /source/config/trust-roots.json:/work/config/trust-roots.json
             - --copy-file
@@ -313,9 +334,10 @@ spec:
             - 0700:/var/lib/tatarus/receipt-ledger/private
           volumeMounts:
             - {name: config-source, mountPath: /source/config, readOnly: true}
+            - {name: receipt-ledger-state, mountPath: /var/lib/tatarus/receipt-ledger}
+            {{- end }}
             - {name: receipt-ledger-config, mountPath: /work}
             - {name: receipt-ledger-socket, mountPath: /run/receipt-ledger}
-            - {name: receipt-ledger-state, mountPath: /var/lib/tatarus/receipt-ledger}
         {{- end }}
         {{- if $connector }}
         - name: stage-backend
@@ -360,11 +382,13 @@ spec:
           volumeMounts:
             - {name: inputs, mountPath: /run/tatarus, readOnly: true}
             {{- if $armed }}
-            - {name: opa-socket, mountPath: /run/opa, readOnly: true}
-            - {name: receipt-ledger-socket, mountPath: /run/receipt-ledger, readOnly: true}
+            - {name: opa-socket, mountPath: /run/opa/private, subPath: private, readOnly: true}
+            - {name: receipt-ledger-socket, mountPath: /run/receipt-ledger/private, subPath: private, readOnly: true}
             {{- end }}
             {{- if $connector }}
             - {name: socket, mountPath: /run/backend, readOnly: true}
+            {{- else if $processor }}
+            - {name: state, mountPath: /var/lib/tatarus/private, subPath: private}
             {{- else }}
             - {name: state, mountPath: /var/lib/tatarus}
             {{- end }}
@@ -385,11 +409,16 @@ spec:
             {{- include "tg.lockdown" $ctx | nindent 12 }}
           resources: {{ $root.Values.resources | toJson }}
           volumeMounts:
-            - {name: opa-socket, mountPath: /run/opa}
+            - {name: opa-socket, mountPath: /run/opa/private, subPath: private}
             - {name: opa-policy-source, mountPath: /run/opa/policy, readOnly: true}
         - name: receipt-ledger
           image: {{ $root.Values.images.services | quote }}
           imagePullPolicy: {{ $root.Values.imagePullPolicy }}
+          {{- if $encrypted }}
+          command: ["/usr/local/bin/tatarus-extproc-server"]
+          args: ["audit-ledger", "serve", "--config", "/run/tatarus/config/ledger.json"]
+          resources: {{ $sc.ledgerResources | toJson }}
+          {{- else }}
           command: ["/usr/local/bin/tatarusctl"]
           args:
             - receipt-ledger
@@ -410,17 +439,23 @@ spec:
             - /run/tatarus/config/node-chain.json
             - --ledger-identity
             - {{ printf "spiffe://%s/ns/audit/sa/receipt-ledger" $root.Values.trustDomain | quote }}
+          resources: {{ $root.Values.resources | toJson }}
+          {{- end }}
           readinessProbe:
             exec: {command: ["/usr/local/bin/tatarusctl", "check-socket", "--path", "/run/receipt-ledger/private/ledger.sock"]}
             periodSeconds: 5
           securityContext:
             runAsUser: 10019
             {{- include "tg.lockdown" $ctx | nindent 12 }}
-          resources: {{ $root.Values.resources | toJson }}
           volumeMounts:
             - {name: receipt-ledger-config, mountPath: /run/tatarus, readOnly: true}
-            - {name: receipt-ledger-socket, mountPath: /run/receipt-ledger}
+            - {name: receipt-ledger-socket, mountPath: /run/receipt-ledger/private, subPath: private}
+            {{- if $encrypted }}
+            - {name: ledger-data, mountPath: /var/lib/ledger/data/private, subPath: private}
+            - {name: ledger-head, mountPath: /var/lib/ledger/head/private, subPath: private}
+            {{- else }}
             - {name: receipt-ledger-state, mountPath: /var/lib/tatarus/receipt-ledger}
+            {{- end }}
         {{- end }}
         {{- if $connector }}
         - name: backend
@@ -490,7 +525,16 @@ spec:
           emptyDir: {medium: Memory, sizeLimit: 4Mi}
         - name: receipt-ledger-socket
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
-        {{- if $ledgerClaim }}
+        {{- if $encrypted }}
+        - name: ledger-source
+          configMap: {name: {{ $sc.ledgerConfigMap | quote }}, defaultMode: 0400}
+        - name: ledger-secret
+          secret: {secretName: {{ $sc.ledgerSecret | quote }}, defaultMode: 0400}
+        - name: ledger-data
+          persistentVolumeClaim: {claimName: {{ $sc.ledgerDataClaim | quote }}}
+        - name: ledger-head
+          persistentVolumeClaim: {claimName: {{ $sc.ledgerHeadClaim | quote }}}
+        {{- else if $ledgerClaim }}
         - name: receipt-ledger-state
           persistentVolumeClaim: {claimName: {{ $ledgerClaim | quote }}}
         {{- end }}
@@ -530,7 +574,7 @@ spec:
         - name: state
           persistentVolumeClaim: {claimName: {{ $claim | quote }}}
         {{- end }}
-  {{- if or (not $claim) (and $armed (not $ledgerClaim)) }}
+  {{- if or (not $claim) (and $armed (not $encrypted) (not $ledgerClaim)) }}
   volumeClaimTemplates:
     {{- if not $claim }}
     - metadata: {name: state}
@@ -542,7 +586,7 @@ spec:
         resources:
           requests: {storage: {{ $root.Values.storage.size | quote }}}
     {{- end }}
-    {{- if and $armed (not $ledgerClaim) }}
+    {{- if and $armed (not $encrypted) (not $ledgerClaim) }}
     - metadata: {name: receipt-ledger-state}
       spec:
         accessModes: [ReadWriteOnce]

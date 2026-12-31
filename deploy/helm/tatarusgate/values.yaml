@@ -86,6 +86,19 @@ walAccess:
 # When empty, evaluationAdapters must be explicitly set to true for isolated evaluation.
 securityAdaptersConfig: ""
 evaluationAdapters: false
+# Opt into the encrypted audit receiver in the armed processor Pod.
+# Initialize both the accounting and ledger stores explicitly before resuming.
+securitySidecars:
+  enabled: false
+  ledgerConfigMap: ""
+  ledgerSecret: ""
+  ledgerDataClaim: ""
+  ledgerHeadClaim: ""
+  ledgerResources:
+    requests: {cpu: 100m, memory: 3Gi}
+    limits: {cpu: "1", memory: 3Gi}
+# Optional reviewed revocation capacity plan in every consumer ConfigMap.
+revocationJournalBudget: ""
 # Optional processor ConfigMap filename for an Ed25519 WAL hardware signer.
 # Requires an image with the vendor module and a separate owner-only PIN file.
 processorWalPkcs11Config: ""

@@ -126,6 +126,10 @@ enum Event {
     Disconnect(NodeInstanceId, UnixMillis),
     Recover(NodeInstanceId, Vec<SignedReceipt>, UnixMillis),
     Flush(NodeInstanceId),
+    // The first authenticated delivery after a clean close and its reopen
+    // form one durable transition. A rejected delivery cannot reopen a stream.
+    ResumeReceipt(SignedReceipt, UnixMillis),
+    ResumeCheckpoint(SignedCheckpoint, UnixMillis, CheckpointStatus),
     Scan(ScanEvidence, Vec<Sha256Digest>),
     /// Upgrade frame retiring matched legacy `v1` attribution digests once `v2` digests are persisted.
     ScanUpgrade {
@@ -151,6 +155,87 @@ pub struct DurableAuditLedger<'a> {
 }
 
 impl<'a> DurableAuditLedger<'a> {
+    /// Stream original signed enrolments and receipts as the reconciliation JSON array.
+    ///
+    /// Memory is bounded to one encrypted frame and one counter per enrolled stream.
+    /// Checkpoints remain in the journal; this format is the receipt side of WAL joins.
+    /// The caller must keep the output private and publish it only after success: a
+    /// failed read can have written an incomplete prefix. This method does not flush
+    /// or publish the caller's writer.
+    ///
+    /// # Errors
+    /// Refuses unavailable state, journal authentication or head mismatch, sequence
+    /// gaps, and output errors. No record is silently omitted after a failure.
+    pub fn write_receipt_stream(&self, output: &mut impl std::io::Write) -> Result<(), Error> {
+        self.ready()?;
+        #[derive(Serialize)]
+        #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+        enum Item<'b> {
+            Register(&'b NodeChain),
+            Receipt(&'b SignedReceipt),
+        }
+        let mut seen = std::collections::BTreeMap::<NodeInstanceId, u64>::new();
+        let mut first = true;
+        output.write_all(b"[")?;
+        self.storage.visit(|event| {
+            let mut write = |item: Item<'_>| -> Result<(), Error> {
+                if !first {
+                    output.write_all(b",")?;
+                }
+                let bytes =
+                    tatarus_canon::canonical_bytes_of(&item).map_err(|_| Error::Encoding)?;
+                output.write_all(&bytes)?;
+                first = false;
+                Ok(())
+            };
+            let mut receipt = |signed: &SignedReceipt| -> Result<(), Error> {
+                let payload: super::ReceiptEnvelopePayload = tatarus_canon::parse_as(
+                    &signed.envelope.payload,
+                    &tatarus_canon::Limits::new(128 * 1024, 16, 4096),
+                )
+                .map_err(|_| Error::Encoding)?;
+                let instance = payload.body.instance_id();
+                let held = seen.entry(instance).or_default();
+                if payload.body.seq <= *held {
+                    return Ok(());
+                }
+                if held.checked_add(1) != Some(payload.body.seq) {
+                    return Err(Error::Mismatch);
+                }
+                write(Item::Receipt(signed))?;
+                *held = payload.body.seq;
+                Ok(())
+            };
+            match event {
+                Event::Register(chain, _) => write(Item::Register(&chain)),
+                Event::Receipt(signed, _) | Event::ResumeReceipt(signed, _) => receipt(&signed),
+                Event::Recover(_, recovered, _) => {
+                    for signed in &recovered {
+                        receipt(signed)?;
+                    }
+                    Ok(())
+                }
+                Event::Start
+                | Event::Checkpoint(..)
+                | Event::ResumeCheckpoint(..)
+                | Event::Retry { .. }
+                | Event::Quarantine(..)
+                | Event::Disconnect(..)
+                | Event::Flush(..)
+                | Event::Scan(..)
+                | Event::ScanUpgrade { .. } => Ok(()),
+            }
+        })?;
+        for member in self.members {
+            if seen.get(member).copied().unwrap_or(0) != self.ledger.chain_len_for_instance(member)
+            {
+                return Err(Error::Mismatch);
+            }
+        }
+        output.write_all(b"]\n")?;
+        Ok(())
+    }
+
     /// Explicit first boot. Never fall back to this operation after a resume failure.
     ///
     /// # Errors
@@ -262,6 +347,22 @@ impl<'a> DurableAuditLedger<'a> {
         Ok(&self.ledger)
     }
 
+    /// True when `chain` is already the active enrolment and registration would not write.
+    ///
+    /// Comparison uses the stored chain bytes. Callers still verify the chain before
+    /// treating it as authority; this only decides whether a journal frame is required.
+    ///
+    /// # Errors
+    /// Unavailable after ambiguous writes.
+    pub fn records_active_chain(&self, chain: &NodeChain) -> Result<bool, Error> {
+        self.ready()?;
+        Ok(self.ledger.nodes.values().any(|node| {
+            node.chains_by_kid
+                .get(&node.active_key_id)
+                .is_some_and(|entry| entry.chain == *chain)
+        }))
+    }
+
     /// Persist a verified enrolment or key rotation within the partition roster.
     ///
     /// # Errors
@@ -316,6 +417,45 @@ impl<'a> DurableAuditLedger<'a> {
         let link = self.ledger.append_receipt(&receipt, self.roots, at)?;
         self.commit(Event::Receipt(receipt, at))?;
         Ok(link)
+    }
+
+    /// Resume a cleanly closed stream with its next authenticated receipt.
+    /// Ordinary appends still refuse closed streams.
+    ///
+    /// # Errors
+    /// Refuses an open stream, gap, invalid receipt or failed durable write.
+    pub fn resume_with_receipt(
+        &mut self,
+        receipt: SignedReceipt,
+        at: UnixMillis,
+    ) -> Result<(), Error> {
+        self.ready()?;
+        resume_receipt(&mut self.ledger, &receipt, self.roots, at)?;
+        self.commit(Event::ResumeReceipt(receipt, at))
+    }
+
+    /// Resume a cleanly closed stream with its next authenticated checkpoint.
+    ///
+    /// # Errors
+    /// Refuses an open stream, gap, invalid checkpoint or failed durable write.
+    pub fn resume_with_checkpoint(
+        &mut self,
+        checkpoint: SignedCheckpoint,
+        manager: &dyn KeyManager,
+        at: UnixMillis,
+    ) -> Result<(), Error> {
+        self.ready()?;
+        let instance = checkpoint_instance(&checkpoint)?;
+        let result = resume(&mut self.ledger, &instance, |ledger| {
+            ledger.submit_checkpoint(&checkpoint, self.roots, manager, at)
+        })?;
+        self.unavailable = true;
+        self.ledger.verify_stored_checkpoint(
+            &instance,
+            result.payload.checkpoint_seq,
+            self.roots,
+        )?;
+        self.commit(Event::ResumeCheckpoint(checkpoint, at, result.status))
     }
 
     /// Commit a node-signed checkpoint, preserving pending status during a key outage.
@@ -522,6 +662,48 @@ fn verify_member(
     Ok((instance, cert))
 }
 
+// The untrusted payload only selects the stream. Its original signature,
+// continuity and membership are verified by the regular ledger admission path.
+fn resume<T>(
+    ledger: &mut AuditLedger,
+    instance: &NodeInstanceId,
+    admit: impl FnOnce(&mut AuditLedger) -> Result<T, LedgerError>,
+) -> Result<T, Error> {
+    if ledger.stream_state_for_instance(instance) != Some(super::NodeStreamState::FlushedClosed) {
+        return Err(Error::Mismatch);
+    }
+    let undo = ledger
+        .stream_undo_point(instance)
+        .ok_or(Error::Unenrolled)?;
+    ledger.reopen_stream_instance(instance)?;
+    admit(ledger).map_err(|err| {
+        ledger.rollback_stream_to(instance, undo);
+        Error::Rejected(err)
+    })
+}
+
+fn resume_receipt(
+    ledger: &mut AuditLedger,
+    receipt: &SignedReceipt,
+    roots: &TrustRoots,
+    at: UnixMillis,
+) -> Result<(), Error> {
+    let payload: super::ReceiptEnvelopePayload =
+        tatarus_canon::parse_as(&receipt.envelope.payload, &super::JSON_LIMITS)
+            .map_err(|_| LedgerError::NonCanonicalPayload)?;
+    resume(ledger, &payload.body.instance_id(), |ledger| {
+        ledger.append_receipt(receipt, roots, at)
+    })?;
+    Ok(())
+}
+
+fn checkpoint_instance(checkpoint: &SignedCheckpoint) -> Result<NodeInstanceId, Error> {
+    let payload: super::CheckpointPayload =
+        tatarus_canon::parse_as(&checkpoint.envelope.payload, &super::JSON_LIMITS)
+            .map_err(|_| LedgerError::NonCanonicalPayload)?;
+    Ok(payload.instance_id())
+}
+
 impl Event {
     fn replay(
         self,
@@ -544,6 +726,18 @@ impl Event {
             }
             Self::Receipt(receipt, at) => {
                 ledger.append_receipt(&receipt, roots, at)?;
+            }
+            Self::ResumeReceipt(receipt, at) => {
+                resume_receipt(ledger, &receipt, roots, at)?;
+            }
+            Self::ResumeCheckpoint(checkpoint, at, status) => {
+                let instance = checkpoint_instance(&checkpoint)?;
+                let result = resume(ledger, &instance, |ledger| {
+                    ledger.submit_with(&checkpoint, roots, at, |_, _| Ok(status.clone()))
+                })?;
+                if result.status != status {
+                    return Err(Error::Mismatch);
+                }
             }
             Self::Checkpoint(checkpoint, at, status) => {
                 let result =

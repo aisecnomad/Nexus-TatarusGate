@@ -41,6 +41,7 @@ Immutable once accepted. To change a decision, add a new record that supersedes 
 | [0035](0035-pre-release-1a-test-environment-qualification.md) | Pre-Release 1a has a named test-environment qualification profile | Accepted; amends 0027 |
 | [0036](0036-release-1a-requires-a-current-heartbeat.md) | Release 1a refuses all reads at a stale or missing heartbeat | Accepted, amends 0027 |
 | [0040](0040-one-build-and-one-deployment-manifest.md) | One build for every artifact, and one manifest for a deployment | Proposed |
+| [0041](0041-persist-accounting-and-plan-audit-capacity.md) | Persist gateway accounting and make history capacity explicit | Proposed |
 
 ## ADR-M001 — Language follows the plane
 

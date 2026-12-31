@@ -109,6 +109,11 @@ class ExpectedRuntimeArgs(unittest.TestCase):
                  "podLabels": {"app": "notifier"}, "port": 8443,
              }}},
             {"securityAdaptersConfig": "adapters.json", "evaluationAdapters": False},
+            {"securityAdaptersConfig": "adapters.json", "evaluationAdapters": False,
+             "revocationJournalBudget": "capacity.json",
+             "securitySidecars": {"enabled": True, "ledgerConfigMap": "audit-config",
+                                  "ledgerSecret": "audit-secret", "ledgerDataClaim": "audit-data",
+                                  "ledgerHeadClaim": "audit-head"}},
         )
         for variant in variants:
             with self.subTest(variant=variant):

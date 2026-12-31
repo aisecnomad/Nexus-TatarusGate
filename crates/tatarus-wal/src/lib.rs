@@ -59,4 +59,7 @@ pub use record::{
 pub use server::{PublishedAccess, ReplicaConfig, serve};
 pub use statement::{Statement, StatementKind};
 pub use store::{StoreError, StoredRecord, WalStore};
-pub use union::{ReplicaCheckpoint, ReplicaUnion, UnionError, UnionReader};
+pub use union::{
+    ReplicaCheckpoint, ReplicaUnion, SCAN_ALLOCATION_FACTOR, SCAN_FIXED_BYTES, UnionError,
+    UnionReader,
+};

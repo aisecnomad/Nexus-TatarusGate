@@ -51,7 +51,8 @@ def _processor(pod, name, uid, image, roots_sha256):
     return (mounts.keys() == {"inputs", "state"}
             and mounts["inputs"]["readOnly"] is True and mounts["inputs"]["mountPath"] == "/run/tatarus"
             and "subPath" not in mounts["inputs"] and "subPathExpr" not in mounts["inputs"]
-            and mounts["state"]["mountPath"] == "/var/lib/tatarus"
+            and mounts["state"] == {"name": "state", "mountPath": "/var/lib/tatarus/private",
+                                     "subPath": "private"}
             and all(isinstance(arg, str) and "$(" not in arg for arg in args)
             and all(cluster.given(args, option) for option in (
                 ["--trust-domain", DOMAIN], ["--trust-roots", ROOTS],

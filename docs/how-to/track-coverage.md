@@ -1,15 +1,15 @@
 # How to track workspace coverage
 
-The `Coverage` workflow measures the locked default test suite of the
-workspace, on the pinned toolchain, every Wednesday at 03:41 UTC and on
-manual dispatch (`gh workflow run coverage.yml`). It also runs on pull requests
-that change a workspace crate, the Cargo configuration or toolchain, shared
-Rust test fixtures, or the coverage tooling. A new revision cancels the
-previous run for the same pull request. Scheduled and manual runs can finish.
-Review a red result before merging. Coverage is an advisory check.
+Verified CI requires the locked workspace coverage check on pull requests
+and merge groups. The [base selector](../../tools/ci/coverage_changes.py)
+can skip only identical trees or changes confined to four root prose files.
+A new revision cancels the previous run for that pull request. Pushes to
+`main` each receive a measurement. The standalone `Coverage` workflow also
+runs every Wednesday at 03:41 UTC and on manual dispatch
+(`gh workflow run coverage.yml`).
 
-For a pull request, the workflow measures the merge candidate using the
-instrumentation from the pull request's base commit. A separate job reads the
+For a pull request or merge group, the workflow measures the merge candidate
+using the base commit’s instrumentation. A separate job reads the
 JSON exports and applies the base commit's comparator and baseline. For a
 scheduled or manual run, the workflow uses the selected revision for both
 the measurement and the policy. To validate proposed changes to the policy
@@ -42,7 +42,7 @@ While the selected policy's `tools/ci/coverage-baseline.json` has a null
 candidate. The plan must match that reviewed pin in `coverage.yml` and
 `source.commit`. The workflow checks the actual Git revision again before
 running the build.
-It measures both workspaces on the same runner with the same
+Separate runners measure the two workspaces with the same
 toolchain and instrumentation. The first run can therefore detect a drop.
 A missing or mismatched reference fails the comparison. The step recomputes
 each percentage from LLVM's line counts, rounds to two decimal places and

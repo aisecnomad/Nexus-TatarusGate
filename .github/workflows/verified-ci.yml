@@ -66,6 +66,7 @@ jobs:
       has_sidecar: ${{ steps.lanes.outputs.has_sidecar }}
       fork_mode: ${{ steps.fork.outputs.mode }}
       distribution_mode: ${{ steps.distribution.outputs.mode }}
+      coverage_mode: ${{ steps.coverage.outputs.mode }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,6 +96,19 @@ jobs:
         env:
           BEFORE: ${{ github.event_name == 'push' && github.event.before || '' }}
         run: python3 -B tools/ci/distribution_changes.py --base .ci/base --before "$BEFORE" >> "$GITHUB_OUTPUT"
+
+      - name: Select coverage with the trusted base checker
+        id: coverage
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT" = pull_request || "$EVENT" = merge_group ]] && [[ -f .ci/base/tools/ci/coverage_changes.py ]]; then
+            python3 -I .ci/base/tools/ci/coverage_changes.py --head . --base .ci/base >> "$GITHUB_OUTPUT"
+          else
+            # First rollout, push, schedule and dispatch always measure.
+            printf 'mode=measure\n' >> "$GITHUB_OUTPUT"
+          fi
 
       # fetch-depth 2 keeps the tagged commit's first parent. A tag push has no
       # base SHA (github.event.before is forty zeros); fork_rehearsal_mode.sh
@@ -127,6 +141,12 @@ jobs:
     uses: $/.github/workflows/fuzz.yml
     with:
       seconds: 10
+
+  coverage:
+    name: Required workspace coverage
+    needs: inventory
+    if: needs.inventory.outputs.has_cargo == 'true' && needs.inventory.outputs.coverage_mode != 'skip'
+    uses: $/.github/workflows/coverage.yml
 
   fork:
     name: Upstream rebase, patch budget and compatibility
@@ -804,7 +824,7 @@ jobs:
   verified-ci:
     name: Verified CI
     if: always()
-    needs: [inventory, workflows, secrets, reference, rust, fuzz-smoke, deny, msrv, controller, contracts, conformance, traceability, fork, sidecar, middleware, engineering-distribution]
+    needs: [inventory, workflows, secrets, reference, rust, fuzz-smoke, coverage, deny, msrv, controller, contracts, conformance, traceability, fork, sidecar, middleware, engineering-distribution]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

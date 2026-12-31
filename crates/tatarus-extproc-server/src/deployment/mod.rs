@@ -14,9 +14,9 @@
 //! Trust (Registry, trust roots, working certificates) is replaced as a
 //! whole with [`Deployment::replace_trust`]; a call in flight keeps the
 //! trust it started with. The Decision Engine is replaced with
-//! [`Deployment::replace_engine`]; its open operations are closed by the
-//! calls that hold them, so a replaced engine is told about operations it did
-//! not open and ignores them.
+//! [`Deployment::replace_engine`]. With durable accounting, open operations
+//! and usage survive the replacement. In-memory replacements ignore outcomes
+//! for operations they did not open.
 //!
 //! # Vault credential release
 //!
@@ -178,6 +178,9 @@ pub enum WorkingKeyPolicy {
 /// Why a deployment could not be built.
 #[derive(Debug, thiserror::Error)]
 pub enum DeploymentError {
+    /// The gateway's local accounting could not be recovered or fenced.
+    #[error("local accounting: {0}")]
+    Accounting(#[from] tatarus_engine::AccountingError),
     /// The Registry was signed for another trust domain than the roots.
     #[error("the Registry's trust domain is not the trust roots'")]
     TrustDomain,
@@ -369,6 +372,24 @@ impl<X: ExchangeSource> std::fmt::Debug for Deployment<X> {
 }
 
 impl<X: ExchangeSource> Deployment<X> {
+    /// Recover budget, behavior and operation accounting before serving calls.
+    /// `initialize` creates the first snapshot once; ordinary starts resume it.
+    /// A shared persistent directory still permits only one local writer and
+    /// is not a multi-replica state backend.
+    ///
+    /// # Errors
+    /// Missing/corrupt state, unsafe files, another writer or incompatible limits.
+    pub fn with_local_accounting(
+        self,
+        directory: &std::path::Path,
+        initialize: bool,
+    ) -> Result<Self, DeploymentError> {
+        self.shared
+            .engine
+            .enable_local_accounting(directory, initialize)?;
+        Ok(self)
+    }
+
     /// Builds a deployment. `replica` is the revocation replica the
     /// deployment's feed keeps current; `recorder` writes to the
     /// write-ahead log; `runtime` runs the recorder's futures while a call's
@@ -684,12 +705,14 @@ impl<X: ExchangeSource> Deployment<X> {
     }
 
     /// Replaces the Decision Engine, with the policy store it holds.
+    /// Durable accounting is carried forward. If the replacement has
+    /// incompatible limits, the previous engine stays in use.
     pub fn replace_engine(&self, mut engine: DecisionEngine) {
         if let Ok(Some(_)) = self.shared.advisor() {
             engine.set_advisor(true);
         }
-        if let Err(LockPoisoned) = self.shared.with_engine(|current| *current = engine) {
-            tracing::error!("decision engine lock poisoned during engine reload");
+        if let Err(error) = self.shared.engine.replace_engine(engine) {
+            tracing::error!(%error, "decision engine reload failed");
         }
     }
 

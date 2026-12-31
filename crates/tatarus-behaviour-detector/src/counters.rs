@@ -23,7 +23,8 @@ pub struct CallRecord {
 ///
 /// Stored outside this crate — in the state store or in a volatile cache —
 /// and handed in on each call. The detector never reads the store itself.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TreeCounters {
     /// Total calls made by this tree, including denied ones.
     pub total_calls: u64,

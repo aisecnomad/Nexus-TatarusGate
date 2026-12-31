@@ -3401,7 +3401,7 @@ async fn dispatch_refusal_body(
     world: &World,
     token: &str,
     body: &[u8],
-) -> String {
+) -> serde_json::Value {
     let session = open_session(envoy, &world.agent_certificate, ROUTE, token).await;
     let mut headers = World::check_headers(token);
     headers.extend(
@@ -3441,7 +3441,10 @@ async fn dispatch_refusal_body(
             reply.response
         );
     };
-    String::from_utf8_lossy(&imm.body).into_owned()
+    let body: serde_json::Value = serde_json::from_slice(&imm.body).unwrap();
+    assert_eq!(body["error"]["code"], tatarus_core::JSONRPC_REFUSAL);
+    assert_eq!(body["error"]["data"]["stage"], "gate5");
+    body
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3468,12 +3471,7 @@ async fn a_denied_dispatch_does_not_restore_the_staged_approval() {
         &cluster.body,
     )
     .await;
-    assert!(
-        first_body.contains("denied")
-            || first_body.contains("policy")
-            || first_body.contains("-32080"),
-        "expected policy denial on first dispatch, got: {first_body}"
-    );
+    assert_eq!(first_body["error"]["data"]["reason"], "policy_denied");
     cluster
         .deployment
         .replace_engine(hold_engine(&cluster.registry));
@@ -3484,9 +3482,11 @@ async fn a_denied_dispatch_does_not_restore_the_staged_approval() {
         &cluster.body,
     )
     .await;
-    assert!(
-        second_body.contains("approval") || second_body.contains("-32080"),
-        "a denied dispatch must leave the staged approval spent (got: {second_body})"
+    // The gateway supplies no hold ticket. A fresh hold must fail closed
+    // as PolicyError at authorization (EvaluationOutput::into_pep_reply).
+    assert_eq!(
+        second_body["error"]["data"]["reason"], "policy_error",
+        "a denied dispatch must leave the staged approval spent"
     );
     harness.stop().await;
     Box::pin(cluster.stop()).await;

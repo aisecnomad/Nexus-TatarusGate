@@ -29,6 +29,8 @@ pub(crate) const PULL_TIMEOUT: Duration = Duration::from_secs(1);
 struct Subscribe {
     after: u64,
     after_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required_capacity: Option<usize>,
 }
 
 impl From<&Head> for Subscribe {
@@ -36,6 +38,7 @@ impl From<&Head> for Subscribe {
         Self {
             after: head.sequence,
             after_hash: head.hash.clone(),
+            required_capacity: None,
         }
     }
 }
@@ -79,9 +82,17 @@ pub(crate) async fn connect(dir: &Path, endpoint: Endpoint) -> Result<UnixStream
         .context("cannot connect to revocation authority")
 }
 
-pub(crate) async fn subscribe(dir: &Path, head: &Head) -> Result<BufReader<UnixStream>> {
+pub(crate) async fn subscribe(
+    dir: &Path,
+    head: &Head,
+    required_capacity: Option<usize>,
+) -> Result<BufReader<UnixStream>> {
     let mut io = BufReader::new(connect(dir, Endpoint::Push).await?);
-    write(io.get_mut(), &Subscribe::from(head)).await?;
+    let request = Subscribe {
+        required_capacity,
+        ..Subscribe::from(head)
+    };
+    write(io.get_mut(), &request).await?;
     Ok(io)
 }
 
@@ -356,15 +367,19 @@ async fn stream_entries(
     let Subscribe {
         after: mut cursor,
         after_hash,
+        required_capacity,
     } = read(&mut io).await?;
     let can_resume = {
         let state = state.clone();
         tokio::task::spawn_blocking(move || {
             let state = lock_authority(&state);
-            Ok::<_, anyhow::Error>(state.can_resume(&Head {
-                sequence: cursor,
-                hash: after_hash,
-            }))
+            Ok::<_, anyhow::Error>(
+                required_capacity.is_none_or(|expected| state.capacity().max_entries == expected)
+                    && state.can_resume(&Head {
+                        sequence: cursor,
+                        hash: after_hash,
+                    }),
+            )
         })
         .await??
     };

@@ -256,6 +256,9 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
     """Check the program, its mode and the options pinned by this deployment."""
     refusals = []
     binary, first = ("/usr/local/bin/tatarusctl", "stage-runtime") if container.startswith("stage-") else COMMANDS[container]
+    encrypted = container == "receipt-ledger" and deployment.encrypted_ledger
+    if encrypted:
+        binary, first = "/usr/local/bin/tatarus-extproc-server", "audit-ledger"
     args = image["args"]
     # The chart passes literal arguments. Kubelet expands $(VAR) before
     # exec, so an inventory containing it cannot identify the options.
@@ -272,7 +275,10 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
         "/run/opa/policy",
     ]:
         refusals.append(f"{name}/opa passes unexpected arguments")
-    if container == "receipt-ledger":
+    if encrypted:
+        if args != ["audit-ledger", "serve", "--config", "/run/tatarus/config/ledger.json"]:
+            refusals.append(f"{name}/receipt-ledger passes unexpected arguments")
+    elif container == "receipt-ledger":
         expected_flags = {
             "--socket",
             "--processor-uid",
@@ -292,6 +298,8 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
         ):
             refusals.append(f"{name}/receipt-ledger passes unexpected arguments")
     flags = {arg.partition("=")[0] for arg in args}
+    if "--initialize-accounting" in flags:
+        refusals.append("accounting initialization must finish before collecting deployment evidence")
     if flags & TEST_OPTIONS and not (qualification == profile.TEST_ENVIRONMENT
                                      and container == "processor" and deployment.adapters and PILOT in flags):
         refusals.append(f"{name}/{container} uses approval pilot options outside an armed test environment")
@@ -326,7 +334,8 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
             refusals.append(f"{name}/{container} declares write authority outside the manifest")
     if "--expected-desk-port" in flags and not any(opt[0] == "--expected-desk-port" for opt in options):
         refusals.append(f"{name}/{container} declares an approval Desk outside the manifest")
-    for sensitive in ("--write-authority-listen", "--grant-counter-dir", "--grant-counter-postgres"):
+    for sensitive in ("--write-authority-listen", "--grant-counter-dir", "--grant-counter-postgres",
+                      "--accounting-dir", "--revocation-journal-budget", "--journal-budget"):
         if sensitive in flags and not any(opt[0] == sensitive for opt in options):
             refusals.append(f"{name}/{container} declares {sensitive} outside the manifest")
     refusals += [f"{name} is not started with the manifest's {option[0]}"

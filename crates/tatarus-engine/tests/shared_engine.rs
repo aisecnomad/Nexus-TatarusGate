@@ -84,6 +84,602 @@ fn used(engine: &SharedEngine) -> u64 {
     engine.with(|e| e.budgets().total_used(&key)).unwrap()
 }
 
+#[cfg(unix)]
+fn private_accounting_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn private_accounting_subdir(parent: &std::path::Path, name: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let directory = parent.join(name);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    directory
+}
+
+#[cfg(unix)]
+#[test]
+fn local_accounting_rechecks_writable_ancestors_and_recovers_when_protection_returns() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = private_accounting_dir();
+    let directory = private_accounting_subdir(parent.path(), "accounting");
+    for mode in [0o770, 0o707] {
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        let exposed = SharedEngine::new(engine(BudgetPolicy::default()));
+        assert!(matches!(
+            exposed.enable_local_accounting(&directory, true),
+            Err(tatarus_engine::AccountingError::Permissions)
+        ));
+        assert!(std::fs::read_dir(&directory).unwrap().next().is_none());
+    }
+    std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+    shared.enable_local_accounting(&directory, true).unwrap();
+    assert_eq!(
+        shared
+            .evaluate_call(
+                &Call::new(1, 1).request(),
+                &mut NoOpAdvisor,
+                &ManualClock::new(T0)
+            )
+            .unwrap()
+            .record
+            .outcome,
+        RecordedOutcome::Allow
+    );
+    let committed = std::fs::read(directory.join("accounting.json")).unwrap();
+    std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(
+        shared
+            .evaluate_call(
+                &Call::new(1, 2).request(),
+                &mut NoOpAdvisor,
+                &ManualClock::new(T0)
+            )
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(directory.join("accounting.json")).unwrap(),
+        committed
+    );
+    std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(shared.with(|_| ()).is_err(), "failure must stay latched");
+    drop(shared);
+    let recovered = SharedEngine::new(engine(BudgetPolicy::default()));
+    recovered
+        .enable_local_accounting(&directory, false)
+        .unwrap();
+    assert_eq!(used(&recovered), UNITS);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_accounting_refuses_symlinked_ancestors_and_parent_traversal() {
+    use std::os::unix::fs::symlink;
+
+    let parent = private_accounting_dir();
+    let real = private_accounting_subdir(parent.path(), "real");
+    let directory = private_accounting_subdir(&real, "accounting");
+    let alias = parent.path().join("alias");
+    symlink(&real, &alias).unwrap();
+    let traversal = real.join("..").join("real").join("accounting");
+    for initialize in [true, false] {
+        let through_link = SharedEngine::new(engine(BudgetPolicy::default()));
+        assert!(
+            through_link
+                .enable_local_accounting(&alias.join("accounting"), initialize)
+                .is_err()
+        );
+        let through_parent = SharedEngine::new(engine(BudgetPolicy::default()));
+        assert!(matches!(
+            through_parent.enable_local_accounting(&traversal, initialize),
+            Err(tatarus_engine::AccountingError::Permissions)
+        ));
+        if initialize {
+            assert!(std::fs::read_dir(&directory).unwrap().next().is_none());
+            let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+            shared.enable_local_accounting(&directory, true).unwrap();
+            assert_eq!(
+                shared
+                    .evaluate_call(
+                        &Call::new(1, 1).request(),
+                        &mut NoOpAdvisor,
+                        &ManualClock::new(T0)
+                    )
+                    .unwrap()
+                    .record
+                    .outcome,
+                RecordedOutcome::Allow
+            );
+        }
+    }
+    let recovered = SharedEngine::new(engine(BudgetPolicy::default()));
+    recovered
+        .enable_local_accounting(&directory, false)
+        .unwrap();
+    assert_eq!(used(&recovered), UNITS);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_accounting_directory_and_state_replacement_fence_the_held_writer() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let parent = private_accounting_dir();
+    let directory = private_accounting_subdir(parent.path(), "accounting");
+    let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+    shared.enable_local_accounting(&directory, true).unwrap();
+    assert_eq!(
+        shared
+            .evaluate_call(
+                &Call::new(1, 1).request(),
+                &mut NoOpAdvisor,
+                &ManualClock::new(T0)
+            )
+            .unwrap()
+            .record
+            .outcome,
+        RecordedOutcome::Allow
+    );
+    let committed = std::fs::read(directory.join("accounting.json")).unwrap();
+    let moved = parent.path().join("moved");
+    std::fs::rename(&directory, &moved).unwrap();
+    private_accounting_subdir(parent.path(), "accounting");
+    assert!(shared.with(|_| ()).is_err());
+    assert!(std::fs::read_dir(&directory).unwrap().next().is_none());
+    assert_eq!(
+        std::fs::read(moved.join("accounting.json")).unwrap(),
+        committed
+    );
+    drop(shared);
+
+    let recovered = SharedEngine::new(engine(BudgetPolicy::default()));
+    recovered.enable_local_accounting(&moved, false).unwrap();
+    assert_eq!(used(&recovered), UNITS);
+    let replacement = moved.join("replacement.json");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&replacement)
+        .unwrap();
+    file.write_all(&committed).unwrap();
+    drop(file);
+    std::fs::rename(replacement, moved.join("accounting.json")).unwrap();
+    assert!(recovered.with(|_| ()).is_err());
+    drop(recovered);
+    let recovered = SharedEngine::new(engine(BudgetPolicy::default()));
+    recovered.enable_local_accounting(&moved, false).unwrap();
+    assert_eq!(used(&recovered), UNITS);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_accounting_refuses_exposed_directories_before_initializing_or_recovering() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = private_accounting_dir();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let exposed = SharedEngine::new(engine(BudgetPolicy::default()));
+    assert!(matches!(
+        exposed.enable_local_accounting(directory.path(), true),
+        Err(tatarus_engine::AccountingError::Permissions)
+    ));
+    assert!(exposed.with(|_| ()).is_err());
+    assert!(
+        std::fs::read_dir(directory.path())
+            .unwrap()
+            .next()
+            .is_none()
+    );
+
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+    shared
+        .enable_local_accounting(directory.path(), true)
+        .unwrap();
+    assert_eq!(
+        shared
+            .evaluate_call(
+                &Call::new(1, 1).request(),
+                &mut NoOpAdvisor,
+                &ManualClock::new(T0)
+            )
+            .unwrap()
+            .record
+            .outcome,
+        RecordedOutcome::Allow
+    );
+    drop(shared);
+    let state = directory.path().join("accounting.json");
+    let committed = std::fs::read(&state).unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let exposed = SharedEngine::new(engine(BudgetPolicy::default()));
+    assert!(matches!(
+        exposed.enable_local_accounting(directory.path(), false),
+        Err(tatarus_engine::AccountingError::Permissions)
+    ));
+    assert!(exposed.with(|_| ()).is_err());
+    assert_eq!(std::fs::read(state).unwrap(), committed);
+
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let recovered = SharedEngine::new(engine(BudgetPolicy::default()));
+    recovered
+        .enable_local_accounting(directory.path(), false)
+        .unwrap();
+    assert_eq!(used(&recovered), UNITS);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_accounting_keeps_history_uncertain_reservations_and_tombstones_after_restart() {
+    let directory = private_accounting_dir();
+    let first = Call::new(1, 1);
+    let pending = Call::new(1, 2);
+    {
+        let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+        shared
+            .enable_local_accounting(directory.path(), true)
+            .unwrap();
+        for call in [&first, &pending] {
+            let result = shared
+                .evaluate_call(&call.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+                .unwrap();
+            assert_eq!(result.record.outcome, RecordedOutcome::Allow);
+        }
+        assert!(
+            shared
+                .with(|e| e.close_operation(&first.operation, Outcome::Committed, Some(UNITS)))
+                .unwrap()
+        );
+        assert_eq!(used(&shared), 2 * UNITS);
+    }
+    let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+    shared
+        .enable_local_accounting(directory.path(), false)
+        .unwrap();
+    assert_eq!(used(&shared), 2 * UNITS);
+    assert_eq!(counted(&shared, &first.tree), (2, 1));
+    let replay = shared
+        .evaluate_call(&first.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+        .unwrap();
+    assert_ne!(replay.record.outcome, RecordedOutcome::Allow);
+    let third = Call::new(1, 3);
+    assert_eq!(
+        shared
+            .evaluate_call(&third.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+            .unwrap()
+            .record
+            .outcome,
+        RecordedOutcome::Allow
+    );
+    let fourth = Call::new(1, 4);
+    let denied = shared
+        .evaluate_call(&fourth.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+        .unwrap();
+    assert_eq!(
+        denied.record.anomaly.unwrap().kind,
+        AnomalyKind::LoopDetected
+    );
+    assert_eq!(used(&shared), 3 * UNITS);
+    assert!(
+        shared
+            .with(|e| e.close_operation(&pending.operation, Outcome::Rejected, None))
+            .unwrap()
+    );
+    assert_eq!(used(&shared), 2 * UNITS);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_accounting_survives_engine_reload_and_refuses_unchecked_replacement() {
+    let directory = private_accounting_dir();
+    let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+    shared
+        .enable_local_accounting(directory.path(), true)
+        .unwrap();
+    let first = Call::new(1, 1);
+    let pending = Call::new(1, 2);
+    for call in [&first, &pending] {
+        assert_eq!(
+            shared
+                .evaluate_call(&call.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+                .unwrap()
+                .record
+                .outcome,
+            RecordedOutcome::Allow
+        );
+    }
+    assert!(
+        shared
+            .with(|e| e.close_operation(&first.operation, Outcome::Committed, Some(UNITS)))
+            .unwrap()
+    );
+    let incompatible = engine(BudgetPolicy {
+        txn_call_cap: 1,
+        ..BudgetPolicy::default()
+    });
+    assert!(matches!(
+        shared.replace_engine(incompatible),
+        Err(tatarus_engine::AccountingError::Configuration)
+    ));
+    assert_eq!(used(&shared), 2 * UNITS);
+    shared
+        .replace_engine(engine(BudgetPolicy::default()))
+        .unwrap();
+    assert_eq!(used(&shared), 2 * UNITS);
+    assert_eq!(counted(&shared, &first.tree), (2, 1));
+    assert_ne!(
+        shared
+            .evaluate_call(&first.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+            .unwrap()
+            .record
+            .outcome,
+        RecordedOutcome::Allow
+    );
+    assert!(
+        shared
+            .with(|e| e.close_operation(&pending.operation, Outcome::Rejected, None))
+            .unwrap()
+    );
+    assert_eq!(used(&shared), UNITS);
+
+    assert!(
+        shared
+            .with(|e| *e = engine(BudgetPolicy::default()))
+            .is_err()
+    );
+    assert!(shared.with(|_| ()).is_err());
+    drop(shared);
+    let recovered = SharedEngine::new(engine(BudgetPolicy::default()));
+    recovered
+        .enable_local_accounting(directory.path(), false)
+        .unwrap();
+    assert_eq!(used(&recovered), UNITS);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_accounting_rejects_misbound_or_reused_reservations_on_restart() {
+    let directory = private_accounting_dir();
+    {
+        let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+        shared
+            .enable_local_accounting(directory.path(), true)
+            .unwrap();
+        for call in [Call::new(1, 1), Call::new(1, 2)] {
+            let output = shared
+                .evaluate_call(&call.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+                .unwrap();
+            assert_eq!(output.record.outcome, RecordedOutcome::Allow);
+        }
+    }
+
+    let path = directory.path().join("accounting.json");
+    let committed = std::fs::read(&path).unwrap();
+    let (_, payload) = committed.split_at_checked(65).unwrap();
+    let snapshot: serde_json::Value = serde_json::from_slice(payload).unwrap();
+    let mut wrong_tenant = snapshot.clone();
+    wrong_tenant["open"][0][0][0] = serde_json::json!("tenant-b");
+    let mut wrong_tree = snapshot.clone();
+    wrong_tree["open"][0][1] = serde_json::json!(Txn::from_random([2; 16]));
+    let mut duplicate = snapshot.clone();
+    duplicate["open"][1][2] = snapshot["open"][0][2].clone();
+
+    for invalid in [wrong_tenant, wrong_tree, duplicate] {
+        // A valid checksum is insufficient proof of internal consistency.
+        let payload = serde_json::to_string(&invalid).unwrap();
+        let digest = tatarus_crypto::sha256(payload.as_bytes()).to_hex();
+        std::fs::write(&path, format!("{digest}\n{payload}")).unwrap();
+        let recovered = SharedEngine::new(engine(BudgetPolicy::default()));
+        assert!(matches!(
+            recovered.enable_local_accounting(directory.path(), false),
+            Err(tatarus_engine::AccountingError::Invalid)
+        ));
+        assert!(recovered.with(|_| ()).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn local_accounting_does_not_restore_a_spent_tree_budget_on_restart() {
+    let directory = private_accounting_dir();
+    let policy = BudgetPolicy {
+        txn_call_cap: 1,
+        ..BudgetPolicy::default()
+    };
+    let first = Call::new(1, 1);
+    {
+        let shared = SharedEngine::new(engine(policy));
+        shared
+            .enable_local_accounting(directory.path(), true)
+            .unwrap();
+        assert_eq!(
+            shared
+                .evaluate_call(&first.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+                .unwrap()
+                .record
+                .outcome,
+            RecordedOutcome::Allow
+        );
+        assert!(
+            shared
+                .with(|e| e.close_operation(&first.operation, Outcome::Committed, Some(UNITS)))
+                .unwrap()
+        );
+    }
+    let shared = SharedEngine::new(engine(policy));
+    shared
+        .enable_local_accounting(directory.path(), false)
+        .unwrap();
+    let second = Call::new(1, 2);
+    let result = shared
+        .evaluate_call(&second.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+        .unwrap();
+    assert!(matches!(
+        result.decision,
+        EngineDecision::BudgetDenied { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn local_accounting_fences_other_writers_and_refuses_deleted_or_corrupt_state() {
+    let directory = private_accounting_dir();
+    let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+    shared
+        .enable_local_accounting(directory.path(), true)
+        .unwrap();
+    let other = SharedEngine::new(engine(BudgetPolicy::default()));
+    assert!(
+        other
+            .enable_local_accounting(directory.path(), false)
+            .is_err()
+    );
+    drop(shared);
+    let state = directory.path().join("accounting.json");
+    std::fs::write(&state, b"partial write").unwrap();
+    let broken = SharedEngine::new(engine(BudgetPolicy::default()));
+    assert!(
+        broken
+            .enable_local_accounting(directory.path(), false)
+            .is_err()
+    );
+    assert!(broken.with(|_| ()).is_err());
+    std::fs::remove_file(state).unwrap();
+    let missing = SharedEngine::new(engine(BudgetPolicy::default()));
+    assert!(
+        missing
+            .enable_local_accounting(directory.path(), false)
+            .is_err()
+    );
+    let reset = SharedEngine::new(engine(BudgetPolicy::default()));
+    assert!(
+        reset
+            .enable_local_accounting(directory.path(), true)
+            .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_accounting_refuses_oversized_state_and_a_replaced_lock() {
+    let directory = private_accounting_dir();
+    let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+    shared
+        .enable_local_accounting(directory.path(), true)
+        .unwrap();
+    let lock = directory.path().join("accounting.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::File::create(&lock).unwrap();
+    assert!(shared.with(|_| ()).is_err());
+    drop(shared);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(directory.path().join("accounting.json"))
+        .unwrap();
+    file.set_len(64 * 1024 * 1024 + 1).unwrap();
+    let oversized = SharedEngine::new(engine(BudgetPolicy::default()));
+    assert!(matches!(
+        oversized.enable_local_accounting(directory.path(), false),
+        Err(tatarus_engine::AccountingError::Size)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn local_accounting_storage_failure_withholds_decisions_and_latches_failure() {
+    let directory = private_accounting_dir();
+    let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+    shared
+        .enable_local_accounting(directory.path(), true)
+        .unwrap();
+    let temporary = directory.path().join("accounting.next");
+    std::fs::create_dir(&temporary).unwrap();
+    let first = Call::new(1, 1);
+    assert!(
+        shared
+            .evaluate_call(&first.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+            .is_err()
+    );
+    std::fs::remove_dir(temporary).unwrap();
+    assert!(
+        shared
+            .evaluate_call(&first.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+            .is_err()
+    );
+    drop(shared);
+    let resumed = SharedEngine::new(engine(BudgetPolicy::default()));
+    resumed
+        .enable_local_accounting(directory.path(), false)
+        .unwrap();
+    assert_eq!(used(&resumed), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_accounting_recovers_a_committed_reservation_after_abrupt_process_exit() {
+    const CHILD: &str = "TATARUS_ACCOUNTING_TEST_DIRECTORY";
+    if let Some(directory) = std::env::var_os(CHILD) {
+        let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+        shared
+            .enable_local_accounting(std::path::Path::new(&directory), true)
+            .unwrap();
+        let first = Call::new(1, 1);
+        assert_eq!(
+            shared
+                .evaluate_call(&first.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+                .unwrap()
+                .record
+                .outcome,
+            RecordedOutcome::Allow
+        );
+        std::process::exit(17);
+    }
+    let directory = private_accounting_dir();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "local_accounting_recovers_a_committed_reservation_after_abrupt_process_exit",
+        ])
+        .env(CHILD, directory.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(17));
+    std::fs::write(directory.path().join("accounting.next"), b"unfinished").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            directory.path().join("accounting.next"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+    shared
+        .enable_local_accounting(directory.path(), false)
+        .unwrap();
+    assert_eq!(used(&shared), UNITS);
+    assert_eq!(counted(&shared, &Call::new(1, 1).tree), (1, 1));
+}
+
 /// How many attempts and open calls the detector has on record for `tree`.
 fn counted(engine: &SharedEngine, tree: &Txn) -> (u64, u32) {
     engine
@@ -176,6 +772,43 @@ fn concurrent_calls_cannot_together_pass_a_budget() {
     assert_eq!(how_many(&outputs, RecordedOutcome::Allow), 3);
     assert_eq!(how_many(&outputs, RecordedOutcome::BudgetExhausted), 5);
     assert_eq!(used(&engine), 3 * UNITS);
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_durable_calls_keep_the_same_budget_after_recovery() {
+    let directory = private_accounting_dir();
+    let policy = BudgetPolicy {
+        unit_cap: 3 * UNITS,
+        ..BudgetPolicy::default()
+    };
+    {
+        let shared = SharedEngine::new(engine(policy));
+        shared
+            .enable_local_accounting(directory.path(), true)
+            .unwrap();
+        let calls: Vec<_> = (1..=8).map(|n| Call::new(n, n)).collect();
+        let outputs = all_at_once(&shared, &calls);
+        assert_eq!(how_many(&outputs, RecordedOutcome::Allow), 3);
+        assert_eq!(how_many(&outputs, RecordedOutcome::BudgetExhausted), 5);
+    }
+    let resumed = SharedEngine::new(engine(policy));
+    resumed
+        .enable_local_accounting(directory.path(), false)
+        .unwrap();
+    assert_eq!(used(&resumed), 3 * UNITS);
+    assert_eq!(
+        resumed
+            .evaluate_call(
+                &Call::new(9, 9).request(),
+                &mut NoOpAdvisor,
+                &ManualClock::new(T0)
+            )
+            .unwrap()
+            .record
+            .outcome,
+        RecordedOutcome::BudgetExhausted
+    );
 }
 
 #[test]

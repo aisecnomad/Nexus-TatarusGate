@@ -57,6 +57,23 @@ install uses an explicit claim. A prior install's PVC can outlive the release. *
 {{- if and $owner (ne $owner "receipt-ledger") }}{{ fail (printf "existingClaims.receipt-ledger cannot adopt PVC %s generated for %s" . $owner) }}{{ end -}}
 {{- $allClaims = append $allClaims . -}}
 {{- end -}}
+{{- if not (regexMatch "^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$" .Values.revocationJournalBudget) }}{{ fail "revocationJournalBudget must be a non-hidden regular file name" }}{{ end -}}
+{{- if hasSuffix (repeat 64 "0") .Values.images.opa }}{{ fail "images.opa cannot use the placeholder digest" }}{{ end -}}
+{{- $sc := .Values.securitySidecars -}}
+{{- if $sc.enabled -}}
+{{- if or .Values.evaluationAdapters (empty .Values.securityAdaptersConfig) }}{{ fail "securitySidecars requires armed securityAdaptersConfig and evaluationAdapters=false" }}{{ end -}}
+{{- if get .Values.existingClaims "receipt-ledger" }}{{ fail "encrypted and standard ledger claims cannot be combined" }}{{ end -}}
+{{- range $key := list "ledgerConfigMap" "ledgerSecret" "ledgerDataClaim" "ledgerHeadClaim" -}}
+{{- $name := get $sc $key | default "" -}}
+{{- if or (gt (len $name) 253) (not (regexMatch "^[a-z0-9]([a-z0-9-]*[a-z0-9])?([.][a-z0-9]([a-z0-9-]*[a-z0-9])?)*$" $name)) }}{{ fail (printf "securitySidecars.%s must name a staged Kubernetes input" $key) }}{{ end -}}
+{{- end -}}
+{{- range $claim := list $sc.ledgerDataClaim $sc.ledgerHeadClaim -}}
+{{- if hasKey $claimOwners $claim }}{{ fail "ledger claims must not reuse retained workload volumes" }}{{ end -}}
+{{- $allClaims = append $allClaims $claim -}}
+{{- end -}}
+{{- $allConfigMaps = append $allConfigMaps $sc.ledgerConfigMap -}}
+{{- $allSecrets = append $allSecrets $sc.ledgerSecret -}}
+{{- end -}}
 {{- if ne (len (uniq $allSecrets)) (len $allSecrets) }}{{ fail "set distinct Secrets across all roles, backend credential, and token key store" }}{{ end -}}
 {{- if ne (len (uniq $allConfigMaps)) (len $allConfigMaps) }}{{ fail "set distinct ConfigMaps across all roles" }}{{ end -}}
 {{- if ne (len (uniq $allClaims)) (len $allClaims) }}{{ fail "set distinct existingClaims PVCs across all roles" }}{{ end -}}
@@ -316,12 +333,15 @@ capabilities: {drop: ["ALL"]}
 {{- $args = append $args "--refresh-working-certificates" -}}
 {{- end -}}
 {{- if ne $v.securityAdaptersConfig "" -}}
-{{- $args = concat $args (list "--security-adapters" (printf "%s/%s" $c $v.securityAdaptersConfig)) -}}
+{{- $args = concat $args (list "--security-adapters" (printf "%s/%s" $c $v.securityAdaptersConfig) "--accounting-dir" "/var/lib/tatarus/private/accounting") -}}
 {{- else -}}
 {{- $args = concat $args (list "--evaluation-adapters") -}}
 {{- if $v.testEnvironmentPublicationCheck -}}
 {{- $args = append $args "--test-environment-publication-check" -}}
 {{- end -}}
+{{- end -}}
+{{- if ne ($v.revocationJournalBudget | default "") "" -}}
+{{- $args = concat $args (list "--revocation-journal-budget" (printf "%s/%s" $c $v.revocationJournalBudget)) -}}
 {{- end -}}
 {{- $gc := $v.grantCounter | default dict -}}
 {{- if eq ($gc.mode | default "") "dir" -}}
@@ -382,6 +402,9 @@ capabilities: {drop: ["ALL"]}
 {{ toJson $args }}
 {{- else if eq .component "revocation" -}}
 {{- $args := list "serve" "--dir" "/var/lib/tatarus/private/operator" "--journal" "/var/lib/tatarus/private/journal" "--cluster" $v.revocationCluster "--key" (printf "%s/entry.key" $i) "--freshness-key" (printf "%s/freshness.key" $i) "--network-config" (printf "%s/network.json" $c) -}}
+{{- if ne ($v.revocationJournalBudget | default "") "" -}}
+{{- $args = concat $args (list "--journal-budget" (printf "%s/%s" $c $v.revocationJournalBudget)) -}}
+{{- end -}}
 {{- if eq $v.revocationDrillTiming true -}}
 {{- $args = append $args "--drill-timing" -}}
 {{- end -}}
