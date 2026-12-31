@@ -20,6 +20,7 @@ class SecurityPolicy(unittest.TestCase):
             "Debian package",
             "single-host evaluation bundle",
             "disposable evaluation key",
+            "they carry no deployment qualification",
             "They are not a production release",
             "no production-signed container image",
         ):
@@ -33,6 +34,13 @@ class SecurityPolicy(unittest.TestCase):
         release = body.partition("\n## What a release has to meet\n")[2].split("\n## ", 1)[0]
         self.assertIn("before the first production release", release)
         self.assertIn("SLSA source-archive provenance", release)
+        for requirement, status in (
+            ("Independent second builder", "Open"),
+            ("Two-maintainer release publication", "Open"),
+            ("Keyless Sigstore image & binary signing", "Open"),
+            ("Signed CycloneDX SBOM", "Partial"),
+        ):
+            self.assertIn(f"| **{requirement}** | **{status}** |", release)
         publication = body.partition("\n## What publication still requires\n")[2]
         publication = publication.split("\n---\n", 1)[0]
         self.assertIn("remain open for production publication", publication)
