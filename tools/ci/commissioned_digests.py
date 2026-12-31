@@ -10,15 +10,13 @@ import stat
 import sys
 
 MAX_FILE_BYTES = 32 << 20
-NAME_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+DIR_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
+FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 
 
-def _hash_regular(path: Path) -> str:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as error:
-        raise SystemExit(f"commissioned scan or recovery file unreadable: {error.strerror}") from error
+def _hash_regular(parent: int, name: str) -> str:
+    fd = os.open(name, FILE_FLAGS, dir_fd=parent)
     try:
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_FILE_BYTES:
@@ -31,49 +29,57 @@ def _hash_regular(path: Path) -> str:
                 if total > MAX_FILE_BYTES:
                     raise SystemExit("commissioned scan or recovery file exceeds size limit")
                 digest.update(chunk)
-        if total != before.st_size:
+        after = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if (not os.path.samestat(before, after) or total != before.st_size
+                or after.st_size != before.st_size or after.st_mtime_ns != before.st_mtime_ns
+                or after.st_ctime_ns != before.st_ctime_ns):
             raise SystemExit("commissioned scan or recovery file changed while hashing")
         return digest.hexdigest()
     finally:
         os.close(fd)
 
 
-def _walk_sorted(directory: Path, root: Path, out: list[Path]) -> None:
-    if os.path.islink(directory):
-        raise SystemExit("commissioned scan or recovery file is not a regular file")
-    with os.scandir(directory) as entries:
-        children = sorted(entries, key=lambda entry: entry.name)
-    for entry in children:
-        if entry.name in (".", "..") or entry.is_symlink():
-            raise SystemExit("commissioned scan or recovery file is not a regular file")
-        child = Path(entry.path)
-        rel = child.relative_to(root).as_posix()
-        if not NAME_RE.fullmatch(rel) or any(part in (".", "..") for part in rel.split("/")):
-            raise SystemExit("commissioned scan or recovery file has an invalid name")
-        st = entry.stat(follow_symlinks=False)
-        if stat.S_ISDIR(st.st_mode):
-            _walk_sorted(child, root, out)
-        elif stat.S_ISREG(st.st_mode):
-            out.append(child)
-        else:
-            raise SystemExit("commissioned scan or recovery file is not a regular file")
+def _scan(parent: int, name: str, prefix: str, found: dict[str, str]) -> None:
+    # Open each component relative to its pinned parent. O_NOFOLLOW on a
+    # full path alone would still follow a replaced intermediate directory.
+    directory = os.open(name, DIR_FLAGS, dir_fd=parent)
+    try:
+        before = os.fstat(directory)
+        for child in os.listdir(directory):
+            if not NAME_RE.fullmatch(child):
+                raise SystemExit("commissioned scan or recovery file has an invalid name")
+            relative = f"{prefix}/{child}"
+            mode = os.stat(child, dir_fd=directory, follow_symlinks=False).st_mode
+            if stat.S_ISDIR(mode):
+                _scan(directory, child, relative, found)
+            elif stat.S_ISREG(mode):
+                found[relative] = _hash_regular(directory, child)
+            else:
+                raise SystemExit("commissioned scan or recovery file is not a regular file")
+        after = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+            raise SystemExit("commissioned scan directory changed while hashing")
+    finally:
+        os.close(directory)
 
 
 def digests(root: Path) -> dict[str, str]:
-    recovery = root / "backend-recovery.json"
-    scans = root / "commissioned-scans"
-    if os.path.islink(root) or os.path.islink(recovery) or os.path.islink(scans):
-        raise SystemExit("commissioned scan or recovery file is not a regular file")
-    if not recovery.is_file() or not scans.is_dir():
-        raise SystemExit("commissioned scan or recovery file is missing")
-    paths = [recovery]
-    _walk_sorted(scans, root, paths)
-    found: dict[str, str] = {}
-    for path in sorted(paths, key=lambda p: p.relative_to(root).as_posix()):
-        found[path.relative_to(root).as_posix()] = _hash_regular(path)
+    recovery = "backend-recovery.json"
+    scans = "commissioned-scans"
+    try:
+        parent = os.open(root, DIR_FLAGS)
+        try:
+            if not stat.S_ISREG(os.stat(recovery, dir_fd=parent, follow_symlinks=False).st_mode):
+                raise SystemExit("commissioned recovery file is not a regular file")
+            found = {recovery: _hash_regular(parent, recovery)}
+            _scan(parent, scans, scans, found)
+        finally:
+            os.close(parent)
+    except OSError as error:
+        raise SystemExit(f"commissioned scan or recovery file unreadable: {error.strerror}") from error
     if "commissioned-scans/summary.json" not in found:
         raise SystemExit("commissioned scan or recovery file is missing")
-    return found
+    return dict(sorted(found.items()))
 
 
 def main() -> None:

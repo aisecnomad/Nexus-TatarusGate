@@ -79,6 +79,63 @@ class CommissionedDigestsTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             commissioned_digests.digests(self.root)
 
+    def test_refuses_symlinked_recovery_or_scans_root(self):
+        for name in ("backend-recovery.json", "commissioned-scans"):
+            with self.subTest(name=name):
+                original = self.root / name
+                moved = original.rename(self.root / "moved")
+                original.symlink_to(moved)
+                with self.assertRaises(SystemExit):
+                    commissioned_digests.digests(self.root)
+                original.unlink()
+                moved.rename(original)
+
+    def test_refuses_oversized_file(self):
+        with (self.root / "commissioned-scans" / "summary.json").open("wb") as scan:
+            scan.truncate(commissioned_digests.MAX_FILE_BYTES + 1)
+        with self.assertRaisesRegex(SystemExit, "bounded regular file"):
+            commissioned_digests.digests(self.root)
+
+    def test_refuses_hidden_or_option_like_names_before_signing(self):
+        for name in (".hidden", "-option"):
+            with self.subTest(name=name):
+                scan = self.root / "commissioned-scans" / name
+                scan.write_bytes(b"{}")
+                with self.assertRaisesRegex(SystemExit, "invalid name"):
+                    commissioned_digests.digests(self.root)
+                scan.unlink()
+
+    def test_refuses_replaced_parent_while_reading_nested_scan(self):
+        nested = self.root / "commissioned-scans" / "nested"
+        other = self.root / "other"
+        other.mkdir()
+        (other / "a-scan.json").write_bytes(b"wrong file")
+        open_file = os.open
+
+        def replace_before_open(path, flags, **kwargs):
+            if Path(path).name == "a-scan.json":
+                nested.rename(self.root / "previous")
+                nested.symlink_to(other)
+            return open_file(path, flags, **kwargs)
+
+        with mock.patch("os.open", side_effect=replace_before_open):
+            with self.assertRaisesRegex(SystemExit, "directory changed"):
+                commissioned_digests.digests(self.root)
+
+    def test_refuses_same_size_replacement_while_hashing(self):
+        recovery = self.root / "backend-recovery.json"
+        replacement = self.root / "other.json"
+        replacement.write_bytes(b"x" * recovery.stat().st_size)
+        fdopen = os.fdopen
+
+        def replace_after_open(*args, **kwargs):
+            replacement.replace(recovery)
+            return fdopen(*args, **kwargs)
+
+        with mock.patch("os.fdopen", side_effect=replace_after_open):
+            with self.assertRaisesRegex(SystemExit, "file changed"):
+                commissioned_digests.digests(self.root)
+
 
 if __name__ == "__main__":
     unittest.main()
