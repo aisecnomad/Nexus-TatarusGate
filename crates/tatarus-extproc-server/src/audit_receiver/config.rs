@@ -548,8 +548,11 @@ impl Loaded {
         );
         for entry in &self.file.enrolments {
             self.directories.check()?;
+            // An identical active chain is a no-op write. Reserving another
+            // frame for it would refuse restart while pending retries still fit.
+            let writes = !journal.records_active_chain(&entry.chain)?;
             let frames = super::pending_checkpoint_count(journal, &self.members)?
-                .checked_add(1)
+                .checked_add(usize::from(writes))
                 .context("audit enrolment frame count overflow")?;
             super::ensure_journal_frame_capacity(journal, self.file.max_journal_bytes, frames)
                 .context(

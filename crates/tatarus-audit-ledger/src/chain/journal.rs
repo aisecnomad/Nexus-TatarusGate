@@ -342,6 +342,22 @@ impl<'a> DurableAuditLedger<'a> {
         Ok(&self.ledger)
     }
 
+    /// True when `chain` is already the active enrolment and registration would not write.
+    ///
+    /// Comparison uses the stored chain bytes. Callers still verify the chain before
+    /// treating it as authority; this only decides whether a journal frame is required.
+    ///
+    /// # Errors
+    /// Unavailable after ambiguous writes.
+    pub fn records_active_chain(&self, chain: &NodeChain) -> Result<bool, Error> {
+        self.ready()?;
+        Ok(self.ledger.nodes.values().any(|node| {
+            node.chains_by_kid
+                .get(&node.active_key_id)
+                .is_some_and(|entry| entry.chain == *chain)
+        }))
+    }
+
     /// Persist a verified enrolment or key rotation within the partition roster.
     ///
     /// # Errors
