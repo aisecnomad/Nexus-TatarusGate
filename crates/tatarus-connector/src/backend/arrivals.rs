@@ -192,22 +192,32 @@ fn open_nofollow_read(path: &Path, owner: u32, max_bytes: u64) -> io::Result<Opt
     Ok(Some((file, opened.len())))
 }
 
-// `O_NOFOLLOW` and `O_NONBLOCK` on Linux x86_64/x86/aarch64 without adding a libc dep.
+// `O_NOFOLLOW`, `O_DIRECTORY`, and `O_NONBLOCK` on Linux x86_64/x86/aarch64 without adding a libc dep.
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-const fn libc_o_nofollow() -> i32 {
+pub(super) const fn libc_o_nofollow() -> i32 {
     0o400_000
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const fn libc_o_nofollow() -> i32 {
+pub(super) const fn libc_o_nofollow() -> i32 {
     0o100_000
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+pub(super) const fn libc_o_directory() -> i32 {
+    0o200_000
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) const fn libc_o_directory() -> i32 {
+    0o40_000
 }
 
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
 ))]
-const fn libc_o_nonblock() -> i32 {
+pub(super) const fn libc_o_nonblock() -> i32 {
     0o4_000
 }
 
@@ -215,7 +225,9 @@ const fn libc_o_nonblock() -> i32 {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
 )))]
-compile_error!("O_NOFOLLOW and O_NONBLOCK constants must be explicitly verified for this target");
+compile_error!(
+    "O_NOFOLLOW, O_DIRECTORY, and O_NONBLOCK constants must be explicitly verified for this target"
+);
 
 fn parse_and_verify_stream(file: File, max_bytes: u64) -> io::Result<(Vec<ChainedArrival>, u64)> {
     let mut reader = BufReader::new(file);
@@ -354,7 +366,7 @@ impl DurableLog {
         }
         let append_file = OpenOptions::new()
             .append(true)
-            .custom_flags(libc_o_nofollow())
+            .custom_flags(libc_o_nofollow() | libc_o_nonblock())
             .open(&file_path)?;
         let opened = append_file.metadata()?;
         check_private(&opened, owner)?;
@@ -385,6 +397,11 @@ impl DurableLog {
     fn check_live(&self) -> io::Result<()> {
         if self.poisoned {
             return Err(io::Error::other("arrival log requires recovery"));
+        }
+        let dir_meta = fs::symlink_metadata(&self.dir_path)?;
+        check_private(&dir_meta, self.owner)?;
+        if !dir_meta.is_dir() {
+            return Err(io::Error::other("arrival log directory changed while open"));
         }
         let path = match fs::symlink_metadata(&self.file_path) {
             Err(err) if err.kind() == io::ErrorKind::NotFound && self.file.is_none() => {
@@ -433,12 +450,16 @@ impl DurableLog {
         // Sync the directory entry before writing bytes so a directory fsync
         // failure can never leave seq 1 on disk while self.bytes remains 0.
         if !self.dir_synced {
-            OpenOptions::new()
+            let dir = OpenOptions::new()
                 .read(true)
-                .custom_flags(libc_o_nofollow())
+                .custom_flags(libc_o_directory() | libc_o_nofollow() | libc_o_nonblock())
                 .open(&self.dir_path)
-                .and_then(|dir| dir.sync_all())
                 .map_err(|_| BackendError::Unavailable)?;
+            let dir_meta = dir.metadata().map_err(|_| BackendError::Unavailable)?;
+            if check_private(&dir_meta, self.owner).is_err() || !dir_meta.is_dir() {
+                return Err(BackendError::Unavailable);
+            }
+            dir.sync_all().map_err(|_| BackendError::Unavailable)?;
             self.dir_synced = true;
         }
         let Some(file) = self.file.as_mut() else {

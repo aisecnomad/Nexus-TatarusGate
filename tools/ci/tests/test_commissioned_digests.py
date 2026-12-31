@@ -79,6 +79,37 @@ class CommissionedDigestsTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             commissioned_digests.digests(self.root)
 
+    def test_refuses_symlinked_root_and_hardlinked_files(self):
+        root_link = self.root.parent / (self.root.name + "-link")
+        root_link.symlink_to(self.root)
+        self.addCleanup(root_link.unlink, missing_ok=True)
+        with self.assertRaises(SystemExit):
+            commissioned_digests.digests(root_link)
+
+        alias = self.root / "alias.json"
+        os.link(self.root / "commissioned-scans" / "summary.json", alias)
+        with self.assertRaises(SystemExit):
+            commissioned_digests.digests(self.root)
+
+    def test_refuses_excessive_nesting_and_file_count(self):
+        deep = self.root / "commissioned-scans"
+        for i in range(commissioned_digests.MAX_SCAN_DEPTH + 2):
+            deep = deep / f"d{i}"
+        deep.mkdir(parents=True)
+        (deep / "leaf.json").write_bytes(b"{}")
+        with self.assertRaises(SystemExit):
+            commissioned_digests.digests(self.root)
+
+        with mock.patch.object(commissioned_digests, "MAX_SCAN_FILES", 2):
+            # Remove deep subtree first so file count cap is what triggers.
+            (deep / "leaf.json").unlink()
+            cur = deep
+            while cur != self.root / "commissioned-scans":
+                cur.rmdir()
+                cur = cur.parent
+            with self.assertRaises(SystemExit):
+                commissioned_digests.digests(self.root)
+
 
 if __name__ == "__main__":
     unittest.main()

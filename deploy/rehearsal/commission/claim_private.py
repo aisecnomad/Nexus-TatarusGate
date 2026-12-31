@@ -7,6 +7,8 @@ authority, signatures on the original WAL, or the independence of a reviewer.
 import argparse
 from contextlib import contextmanager
 import hashlib
+import hmac
+import json
 import os
 from pathlib import Path
 import re
@@ -139,6 +141,7 @@ def _installation(files, candidate):
 def _observations(files, review):
     """The WAL listing carries a transaction ID. Keep it off stdout and out of the index."""
     controls = parse(files["policy-controls.json"])
+    require(files["policy-controls.json"] == encode(controls))
     require(set(controls) == {"read", "installed_policy", "transaction_sha256",
                               "evaluation_error_refused", "classified_annotation_refused"})
     require(commission.read_observation(controls["read"]) == controls["read"])
@@ -158,7 +161,9 @@ def _observations(files, review):
         "floor_sha256": floor, "processors": 1, "version": 1, "verified_distinct_signers": 2}))
     receipt = {**controls, "audit_export": audit, "success": True, "release_authorized": False}
     policy = claim_policy.policy_observations(receipt, controls)
-    delegation = claim_delegation.replay(parse(files["delegation.json"]), records)
+    delegation_doc = parse(files["delegation.json"])
+    require(files["delegation.json"] == encode(delegation_doc))
+    delegation = claim_delegation.replay(delegation_doc, records)
     return policy, delegation
 
 
@@ -206,7 +211,11 @@ def _check(files, commit, producer):
     require(encode(expected) == files["policy-review.json"])
     publication = review["publication_rehearsal"]
     recording = parse(files["publication-recording.json"])
-    require(recording.pop("txn_sha256") == parse(files["policy-controls.json"])["transaction_sha256"])
+    txn_pin = parse(files["policy-controls.json"])["transaction_sha256"]
+    require(recording.pop("txn_sha256") == txn_pin)
+    require(files["publication-recording.json"] == json.dumps(
+        {**recording, "txn_sha256": txn_pin}, separators=(",", ":"), sort_keys=True, allow_nan=False
+    ).encode("ascii"))
     require(encode(recording) == encode(publication["corpus"]))
     require(publication["review"]["floor_sha256"] == expected["checks"][0]["observations"]["floor_sha256"])
     claim_publication.check_material({name: files[name] for name in claim_publication.PRIVATE_FILES},
@@ -214,10 +223,16 @@ def _check(files, commit, producer):
 
 
 @contextmanager
-def _directory(path, *, create=False, preflight=False):
+def _directory(path, *, create=False, preflight=False, forbidden=()):
     """Pin each component, including the private parent, before creating anything."""
     require(path.is_absolute() and path.anchor == "/" and ".." not in path.parts and len(path.parts) >= 3)
     require(not path.is_relative_to(commission.REPO))
+    forbidden_stats = []
+    for blocked in (commission.REPO, *forbidden):
+        try:
+            forbidden_stats.append(os.stat(blocked))
+        except FileNotFoundError:
+            pass
     flags = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open("/", flags)
     try:
@@ -227,6 +242,7 @@ def _directory(path, *, create=False, preflight=False):
             os.close(fd)
             fd = next_fd
             info = os.fstat(fd)
+            require(not any(os.path.samestat(info, blocked) for blocked in forbidden_stats))
             # A user namespace can map both / and sticky /tmp to an unmapped uid.
             system_tmp = (index == 0 and part == "tmp" and info.st_uid == root_owner
                           and stat.S_IMODE(info.st_mode) == 0o1777)
@@ -257,6 +273,7 @@ def _directory(path, *, create=False, preflight=False):
         folder = os.open(path.name, flags, dir_fd=fd)
         try:
             info = os.fstat(folder)
+            require(not any(os.path.samestat(info, blocked) for blocked in forbidden_stats))
             require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700)
             yield folder
         finally:
@@ -268,8 +285,9 @@ def _directory(path, *, create=False, preflight=False):
 def preflight(path, distribution, report):
     try:
         require("CI" not in os.environ and "GITHUB_ACTIONS" not in os.environ)
-        require(not path.is_relative_to(distribution.resolve()) and not report.resolve().is_relative_to(path))
-        with _directory(path, preflight=True):
+        resolved_dist = distribution.resolve()
+        require(not path.is_relative_to(resolved_dist) and not report.resolve().is_relative_to(path))
+        with _directory(path, preflight=True, forbidden=(resolved_dist,)):
             pass
     except ERRORS:
         raise ValueError(REFUSED) from None
@@ -320,6 +338,8 @@ def save(path, files, commit, *, rehearsal=False):
             os.fsync(folder)
             _write(folder, MARKER, marker)
             os.fsync(folder)
+            require(_read(folder, MARKER) == marker)
+            _contents(folder, (*FILES, MARKER))
         return digest(marker)
     except ERRORS:
         raise ValueError(REFUSED) from None
@@ -328,10 +348,11 @@ def save(path, files, commit, *, rehearsal=False):
 def verify(path, commit, pin, *, rehearsal=False):
     """Use the independently supplied digest, never one read from the directory."""
     try:
+        require(isinstance(pin, str) and re.fullmatch("[a-f0-9]{64}", pin))
         with _directory(path) as folder:
             _contents(folder, (*FILES, MARKER))
             marker = _read(folder, MARKER)
-            require(digest(marker) == pin)
+            require(hmac.compare_digest(digest(marker), pin))
             files = {name: _read(folder, name) for name in FILES}
         producer = "ci-collector" if rehearsal else "operator-collector"
         require(_manifest(files, commit, producer) == marker)

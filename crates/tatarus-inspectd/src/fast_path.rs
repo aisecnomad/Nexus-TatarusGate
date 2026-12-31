@@ -749,6 +749,14 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+fn unescaped_secret_char(ch: char) -> char {
+    if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_') {
+        ch.to_ascii_lowercase()
+    } else {
+        ' '
+    }
+}
+
 fn unescape_json_and_url_delimiters(text: &str) -> Option<String> {
     if !text.as_bytes().iter().any(|&b| b == b'\\' || b == b'%') {
         return None;
@@ -785,11 +793,7 @@ fn unescape_json_and_url_delimiters(text: &str) -> Option<String> {
                     && let (Some(hi), Some(lo)) = (hex_nibble(h2), hex_nibble(h3))
                 {
                     let ch = char::from((hi << 4) | lo);
-                    buf.push(if ch.is_ascii_alphanumeric() {
-                        ch.to_ascii_lowercase()
-                    } else {
-                        ' '
-                    });
+                    buf.push(unescaped_secret_char(ch));
                     i = i.saturating_add(6);
                     continue;
                 }
@@ -813,11 +817,7 @@ fn unescape_json_and_url_delimiters(text: &str) -> Option<String> {
                     s
                 });
                 let ch = char::from(decoded);
-                buf.push(if ch.is_ascii_alphanumeric() {
-                    ch.to_ascii_lowercase()
-                } else {
-                    ' '
-                });
+                buf.push(unescaped_secret_char(ch));
                 i = i.saturating_add(3);
                 continue;
             }
@@ -1183,6 +1183,23 @@ mod tests {
         assert!(contains_normalized_secret(
             "-----Begin RSA Private Key----- body -----End RSA Private Key-----"
         ));
+        let pct_dash = "%2d".repeat(5);
+        assert!(contains_normalized_secret(&format!(
+            "{pct_dash}BEGIN%20PRIVATE%20KEY{pct_dash}"
+        )));
+        let uni_dash = r"\u002d".repeat(5);
+        assert!(contains_normalized_secret(&format!(
+            r"{uni_dash}BEGIN\u0020RSA\u0020PRIVATE\u0020KEY{uni_dash}"
+        )));
+        let jwt_head = concat!("eyJhb", "GciOiJIUzI1NiIs");
+        let jwt_body = concat!("eyJzd", "WIiOiIxMjM0NTY3ODkwIn0");
+        let jwt_sig = concat!("c2lnb", "mF0dXJl");
+        assert!(contains_normalized_secret(&format!(
+            "tok%3d{jwt_head}%2e{jwt_body}%2e{jwt_sig}%2d%5f12345"
+        )));
+        assert!(contains_normalized_secret(&format!(
+            r#"{{"t":"{jwt_head}\u002e{jwt_body}\u002e{jwt_sig}\u002d\u005f12345"}}"#
+        )));
         assert!(contains_normalized_secret("AkIaIOSFODNN7EXAMPLE"));
         assert!(!contains_normalized_secret(
             "asiatic trade policy and routine quarterly review notes"

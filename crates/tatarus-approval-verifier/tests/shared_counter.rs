@@ -965,3 +965,168 @@ async fn desk_api_handoff_moves_approved_ticket_and_fails_closed_on_refusal() {
     stop2.send(()).unwrap();
     task2.await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn void_hides_foreign_handoff_and_undelivered_intake_reservations() {
+    struct VoidInspectHandoff {
+        owner: Client,
+        foreign: Client,
+        destination: Destination,
+    }
+
+    impl ApprovalHandoff for VoidInspectHandoff {
+        fn accept(&self, ticket: Ticket) -> Result<(), HandoffRefused> {
+            let path = format!("/v1/tickets/{}/void", ticket.ticket_id().as_str());
+            tokio::task::block_in_place(|| {
+                let handle = tokio::runtime::Handle::current();
+                let (foreign_status, _) = handle.block_on(send_mtls(
+                    &self.foreign,
+                    &self.destination,
+                    Method::POST,
+                    &path,
+                    None,
+                ));
+                assert_eq!(
+                    foreign_status,
+                    StatusCode::NOT_FOUND,
+                    "foreign caller must not see in-flight handoff reservation"
+                );
+                let (owner_status, _) = handle.block_on(send_mtls(
+                    &self.owner,
+                    &self.destination,
+                    Method::POST,
+                    &path,
+                    None,
+                ));
+                assert_eq!(
+                    owner_status,
+                    StatusCode::CONFLICT,
+                    "creator sees non-pending conflict during handoff"
+                );
+            });
+            Ok(())
+        }
+    }
+
+    struct LazyNotifier {
+        owner: Client,
+        foreign: Client,
+        dest: Arc<std::sync::OnceLock<Destination>>,
+    }
+
+    impl Notifier for LazyNotifier {
+        fn notify(
+            &self,
+            notices: &[Notice],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), NotifyError>> + Send>>
+        {
+            let id = notices[0].notice.ticket_id.clone();
+            let owner = self.owner.clone();
+            let foreign = self.foreign.clone();
+            let dest = self.dest.get().unwrap().clone();
+            Box::pin(async move {
+                let path = format!("/v1/tickets/{id}/void");
+                let (owner_status, _) = send_mtls(&owner, &dest, Method::POST, &path, None).await;
+                assert_eq!(
+                    owner_status,
+                    StatusCode::NOT_FOUND,
+                    "undelivered intake reservation must remain invisible to creator on void"
+                );
+                let (foreign_status, _) =
+                    send_mtls(&foreign, &dest, Method::POST, &path, None).await;
+                assert_eq!(
+                    foreign_status,
+                    StatusCode::NOT_FOUND,
+                    "undelivered intake reservation must remain invisible to foreign callers on void"
+                );
+                Ok(())
+            })
+        }
+    }
+
+    let world = TestWorld::new();
+    let transport = Transport::new();
+    let clock = transport.clock.clone();
+    let desk = Arc::new(new_desk(
+        &world,
+        &clock,
+        DeskLimits::default(),
+        Arc::new(SharedCounterFixture::default()),
+    ));
+    let owner_client = Client::new(transport.source("engine"));
+    let foreign_client = Client::new(transport.source("other-engine"));
+    let notifier_dest: Arc<std::sync::OnceLock<Destination>> = Arc::new(std::sync::OnceLock::new());
+
+    let api = Arc::new(DeskApi::new(
+        Arc::clone(&desk),
+        Arc::new(LazyNotifier {
+            owner: owner_client.clone(),
+            foreign: foreign_client.clone(),
+            dest: Arc::clone(&notifier_dest),
+        }),
+        BTreeSet::from([transport.spiffe("engine"), transport.spiffe("other-engine")]),
+        BTreeSet::from([transport.spiffe("approval-verifier")]),
+    ));
+    let (destination, stop, server) = start_api_server(&transport, Arc::clone(&api)).await;
+    notifier_dest.set(destination.clone()).unwrap();
+    assert!(api.attach_handoff(Arc::new(VoidInspectHandoff {
+        owner: owner_client.clone(),
+        foreign: foreign_client.clone(),
+        destination: destination.clone(),
+    })));
+
+    let intake_body = serde_json::to_vec(&single_approval(&world, TICKET_ID)).unwrap();
+    let (created, body) = send_mtls(
+        &owner_client,
+        &destination,
+        Method::POST,
+        "/v1/tickets",
+        Some(intake_body),
+    )
+    .await;
+    assert_eq!(created, StatusCode::CREATED);
+    let receipt: tatarus_approval_verifier::IntakeReceipt = serde_json::from_slice(&body).unwrap();
+    let tid = TicketId::parse(TICKET_ID).unwrap();
+    let void_path = format!("/v1/tickets/{TICKET_ID}/void");
+
+    // Pending ticket: foreign caller gets 404.
+    let (pending_foreign, _) = send_mtls(
+        &foreign_client,
+        &destination,
+        Method::POST,
+        &void_path,
+        None,
+    )
+    .await;
+    assert_eq!(pending_foreign, StatusCode::NOT_FOUND);
+
+    // Approve & hand off (triggers VoidInspectHandoff mid-handoff assertions).
+    submit_once(
+        &desk,
+        &clock,
+        &world,
+        &tid,
+        "person:alice",
+        Some(&receipt.notice.code),
+        1,
+    )
+    .await
+    .unwrap();
+
+    // Post-handoff: foreign caller still gets 404 (no oracle), creator gets 409.
+    let (post_foreign, _) = send_mtls(
+        &foreign_client,
+        &destination,
+        Method::POST,
+        &void_path,
+        None,
+    )
+    .await;
+    assert_eq!(post_foreign, StatusCode::NOT_FOUND);
+    let (post_owner, _) =
+        send_mtls(&owner_client, &destination, Method::POST, &void_path, None).await;
+    assert_eq!(post_owner, StatusCode::CONFLICT);
+
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}

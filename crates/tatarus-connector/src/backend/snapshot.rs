@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tatarus_core::{Clock, UnixMillis};
 use tatarus_crypto::sha256;
 
+use super::arrivals::{libc_o_directory, libc_o_nofollow, libc_o_nonblock};
 use super::{BackendError, State};
 
 const COMMITTED: &str = "records.v1";
@@ -37,6 +38,13 @@ fn private(metadata: &Metadata, owner: u32) -> io::Result<()> {
     }
 }
 
+fn open_dir_nofollow(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc_o_directory() | libc_o_nofollow() | libc_o_nonblock())
+        .open(path)
+}
+
 impl Snapshot {
     pub(super) fn open(path: &Path, create: bool, owner: u32) -> io::Result<Self> {
         if create {
@@ -45,16 +53,17 @@ impl Snapshot {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            File::open(parent)?.sync_all()?;
+            open_dir_nofollow(parent)?.sync_all()?;
         }
         let metadata = fs::symlink_metadata(path)?;
         private(&metadata, owner)?;
         if !metadata.is_dir() {
             return Err(io::Error::other("expected a private store directory"));
         }
-        let directory = File::open(path)?;
+        let directory = open_dir_nofollow(path)?;
         let opened = directory.metadata()?;
-        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
+        private(&opened, owner)?;
+        if !opened.is_dir() || opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
             return Err(io::Error::other("store changed while opening"));
         }
         directory.try_lock().map_err(io::Error::other)?;
@@ -77,16 +86,29 @@ impl Snapshot {
         if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_BYTES {
             return Err(io::Error::other("invalid store file or size"));
         }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc_o_nofollow() | libc_o_nonblock())
+            .open(&path)?;
+        let opened = file.metadata()?;
+        private(&opened, self.owner)?;
+        if !opened.is_file()
+            || opened.nlink() != 1
+            || opened.len() > MAX_BYTES
+            || opened.dev() != metadata.dev()
+            || opened.ino() != metadata.ino()
+        {
+            return Err(io::Error::other("store file changed while opening"));
+        }
         let mut bytes = Vec::new();
-        File::open(path)?
-            .take(MAX_BYTES.saturating_add(1))
+        file.take(MAX_BYTES.saturating_add(1))
             .read_to_end(&mut bytes)?;
         let Some((checksum, payload)) = bytes.split_at_checked(32) else {
             return Err(io::Error::other("truncated record store"));
         };
         // This detects storage corruption. Directory ownership and the
         // operator's storage controls are the integrity boundary.
-        if u64::try_from(bytes.len()).ok() != Some(metadata.len())
+        if u64::try_from(bytes.len()).ok() != Some(opened.len())
             || sha256(payload).as_bytes() != checksum
         {
             return Err(io::Error::other("corrupt record store"));
@@ -145,6 +167,7 @@ impl Snapshot {
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(libc_o_nofollow())
             .open(&temporary)
             .map_err(|_| BackendError::Unavailable)?;
         let publish = || {
