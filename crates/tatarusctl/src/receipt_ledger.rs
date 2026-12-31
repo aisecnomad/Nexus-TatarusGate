@@ -20,9 +20,9 @@
 //!   by `tatarusctl reconcile-wal` for RC-9) and `verify` subcommands.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, File, Metadata};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,7 +33,7 @@ use http::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
-use rustix::fs::{Mode, OFlags, open};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, open, openat, statat, unlinkat};
 use serde::{Deserialize, Serialize};
 use tatarus_audit_ledger::{
     AuditLedger, CheckpointPayload, NodeInstanceId, NodeRegistrationUndo, NodeStreamState,
@@ -328,8 +328,7 @@ struct StoreState {
     head_sha256: Sha256Digest,
     bytes: u64,
     max_bytes: u64,
-    dir_path: PathBuf,
-    journal_path: PathBuf,
+    state_dir: File,
     owner: u32,
     journal_file: Option<File>,
     dir_synced: bool,
@@ -437,8 +436,28 @@ struct LoadedJournal {
     file_ino: u64,
 }
 
+// Keep the same directory open across validation, locking, journal replay,
+// the first append and fsync. Reopening a path can cross a renamed parent.
+fn open_directory(path: &Path) -> Result<File> {
+    // Strip trailing slashes and "." that would otherwise defeat O_NOFOLLOW.
+    let path: PathBuf = path.components().collect();
+    open(
+        &path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .with_context(|| format!("open directory {}", path.display()))
+}
+
+fn open_state_dir(path: &Path, owner: u32) -> Result<File> {
+    let dir = open_directory(path)?;
+    check_private_meta(&dir.metadata()?, owner, "state directory")?;
+    Ok(dir)
+}
+
 fn open_and_fold_journal(
-    dir_path: &Path,
+    state_dir: &File,
     owner: u32,
     max_bytes: u64,
     ledger_identity: SpiffeId,
@@ -450,24 +469,14 @@ fn open_and_fold_journal(
         max_bytes > 0 && max_bytes <= MAX_LEDGER_BYTES_CEILING,
         "--max-bytes must be between 1 and {MAX_LEDGER_BYTES_CEILING}"
     );
-    let dir_meta = fs::symlink_metadata(dir_path)
-        .with_context(|| format!("inspect state dir {}", dir_path.display()))?;
-    ensure!(
-        !dir_meta.file_type().is_symlink() && dir_meta.is_dir(),
-        "state dir {} must be a real directory",
-        dir_path.display()
-    );
-    check_private_meta(&dir_meta, owner, "state directory")?;
-
-    let journal_path = dir_path.join(JOURNAL_FILE);
     let mut ledger = AuditLedger::new(ledger_identity);
     let mut enrolled = BTreeSet::new();
     let mut chains = Vec::new();
     let zero_hash = Sha256Digest::from_bytes([0u8; 32]);
 
-    let meta = match fs::symlink_metadata(&journal_path) {
+    let meta = match statat(state_dir, JOURNAL_FILE, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        Err(rustix::io::Errno::NOENT) => {
             return Ok(LoadedJournal {
                 ledger,
                 enrolled,
@@ -481,31 +490,29 @@ fn open_and_fold_journal(
                 file_ino: 0,
             });
         }
-        Err(err) => return Err(err).with_context(|| format!("inspect {}", journal_path.display())),
+        Err(err) => return Err(err).context("inspect ledger journal"),
     };
     ensure!(
-        !meta.file_type().is_symlink()
-            && meta.is_file()
-            && meta.nlink() == 1
-            && meta.len() <= max_bytes,
-        "invalid ledger journal file or size at {}",
-        journal_path.display()
+        FileType::from_raw_mode(meta.st_mode) == FileType::RegularFile && meta.st_nlink == 1,
+        "invalid ledger journal file"
     );
-    check_private_meta(&meta, owner, "ledger journal")?;
-    let fd = open(
-        &journal_path,
-        OFlags::RDONLY | OFlags::NOFOLLOW,
+    let fd = openat(
+        state_dir,
+        JOURNAL_FILE,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .with_context(|| format!("open {}", journal_path.display()))?;
+    .context("open ledger journal")?;
     let file = File::from(fd);
+    let actual = fstat(&file)?;
     let opened = file.metadata()?;
     ensure!(
-        opened.dev() == meta.dev()
-            && opened.ino() == meta.ino()
+        actual.st_dev == meta.st_dev
+            && actual.st_ino == meta.st_ino
+            && opened.is_file()
             && opened.nlink() == 1
             && opened.len() <= max_bytes,
-        "ledger journal changed while opening"
+        "invalid ledger journal or file changed while opening"
     );
     check_private_meta(&opened, owner, "opened ledger journal")?;
 
@@ -658,22 +665,14 @@ impl StoreState {
         roots: &TrustRoots,
         now: UnixMillis,
     ) -> Result<Self> {
-        let dir_meta = fs::symlink_metadata(dir_path)
-            .with_context(|| format!("inspect state dir {}", dir_path.display()))?;
-        ensure!(
-            !dir_meta.file_type().is_symlink() && dir_meta.is_dir(),
-            "state dir {} must be a real directory",
-            dir_path.display()
-        );
-        check_private_meta(&dir_meta, owner, "state directory")?;
-
-        let lock_path = dir_path.join(LOCK_FILE);
-        let lock_fd = open(
-            &lock_path,
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW,
-            Mode::from_bits_truncate(0o600),
+        let state_dir = open_state_dir(dir_path, owner)?;
+        let lock_fd = openat(
+            &state_dir,
+            LOCK_FILE,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
         )
-        .with_context(|| format!("open lock {}", lock_path.display()))?;
+        .context("open ledger lock")?;
         let lock_file = File::from(lock_fd);
         let lock_meta = lock_file.metadata()?;
         check_private_meta(&lock_meta, owner, "ledger lock")?;
@@ -697,7 +696,7 @@ impl StoreState {
             file_dev,
             file_ino,
         } = open_and_fold_journal(
-            dir_path,
+            &state_dir,
             owner,
             max_bytes,
             ledger_identity,
@@ -705,14 +704,18 @@ impl StoreState {
             now,
             |_| Ok(()),
         )?;
-        let journal_path = dir_path.join(JOURNAL_FILE);
         let (journal_file, dir_synced) = if exists {
-            let fd = open(
-                &journal_path,
-                OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW,
+            let fd = openat(
+                &state_dir,
+                JOURNAL_FILE,
+                OFlags::WRONLY
+                    | OFlags::APPEND
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::CLOEXEC,
                 Mode::empty(),
             )
-            .with_context(|| format!("open journal writer {}", journal_path.display()))?;
+            .context("open journal writer")?;
             let file = File::from(fd);
             let meta = file.metadata()?;
             check_private_meta(&meta, owner, "ledger journal writer")?;
@@ -737,8 +740,7 @@ impl StoreState {
             head_sha256,
             bytes,
             max_bytes,
-            dir_path: dir_path.to_owned(),
-            journal_path,
+            state_dir,
             owner,
             journal_file,
             dir_synced,
@@ -785,30 +787,26 @@ impl StoreState {
         }
 
         if self.journal_file.is_none() {
-            let nofollow = i32::try_from(OFlags::NOFOLLOW.bits())
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            let file = OpenOptions::new()
-                .create_new(true)
-                .append(true)
-                .mode(0o600)
-                .custom_flags(nofollow)
-                .open(&self.journal_path)
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            let meta = match file.metadata() {
-                Ok(meta) => meta,
-                Err(_) => {
-                    drop(file);
-                    let _removed = fs::remove_file(&self.journal_path);
-                    self.poisoned = true;
-                    return Err(StatusCode::SERVICE_UNAVAILABLE);
-                }
-            };
-            if check_private_meta(&meta, self.owner, "ledger journal").is_err()
-                || !meta.is_file()
-                || meta.nlink() != 1
-            {
+            let fd = openat(
+                &self.state_dir,
+                JOURNAL_FILE,
+                OFlags::WRONLY
+                    | OFlags::CREATE
+                    | OFlags::EXCL
+                    | OFlags::APPEND
+                    | OFlags::NOFOLLOW
+                    | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let file = File::from(fd);
+            if !file.metadata().is_ok_and(|meta| {
+                check_private_meta(&meta, self.owner, "ledger journal").is_ok()
+                    && meta.is_file()
+                    && meta.nlink() == 1
+            }) {
                 drop(file);
-                let _removed = fs::remove_file(&self.journal_path);
+                let _removed = unlinkat(&self.state_dir, JOURNAL_FILE, AtFlags::empty());
                 self.poisoned = true;
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
@@ -818,8 +816,8 @@ impl StoreState {
         // Sync the directory entry before writing bytes so a directory fsync
         // failure can never leave seq 1 on disk while self.bytes remains 0.
         if !self.dir_synced {
-            File::open(&self.dir_path)
-                .and_then(|dir| dir.sync_all())
+            self.state_dir
+                .sync_all()
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             self.dir_synced = true;
         }
@@ -1274,14 +1272,32 @@ fn run_export(args: ExportArgs) -> Result<()> {
     let own_uid = PeerCredPolicy::current_process()?.uid;
     let roots = load_pinned_trust_roots(&args.trust_roots, &args.trust_roots_sha256)?;
     let now = SystemClock.now();
-    let nofollow = i32::try_from(OFlags::NOFOLLOW.bits())?;
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(nofollow)
-        .open(&args.output)
-        .with_context(|| format!("create {}", args.output.display()))?;
+    let state_dir = open_state_dir(&args.state_dir, own_uid)?;
+    let name = args
+        .output
+        .file_name()
+        .context("export needs a file name")?;
+    ensure!(
+        args.output
+            .as_os_str()
+            .as_encoded_bytes()
+            .ends_with(name.as_encoded_bytes()),
+        "export destination must end with a file name"
+    );
+    let parent = args
+        .output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = open_directory(parent)?;
+    let fd = openat(
+        &parent,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .with_context(|| format!("create {}", args.output.display()))?;
+    let file = File::from(fd);
 
     let outcome = (|| -> Result<u64> {
         let mut writer = BoundedWriter {
@@ -1292,7 +1308,7 @@ fn run_export(args: ExportArgs) -> Result<()> {
         writer.write_all(b"[")?;
         let mut exported: u64 = 0;
         open_and_fold_journal(
-            &args.state_dir,
+            &state_dir,
             own_uid,
             args.max_bytes,
             args.ledger_identity,
@@ -1328,9 +1344,7 @@ fn run_export(args: ExportArgs) -> Result<()> {
             .into_inner()
             .map_err(|err| anyhow::anyhow!("flush export writer: {}", err.error()))?;
         file.sync_all()?;
-        if let Some(parent) = args.output.parent().filter(|p| !p.as_os_str().is_empty()) {
-            File::open(parent)?.sync_all()?;
-        }
+        parent.sync_all()?;
         Ok(exported)
     })();
 
@@ -1343,7 +1357,7 @@ fn run_export(args: ExportArgs) -> Result<()> {
             Ok(())
         }
         Err(err) => {
-            let _removed = fs::remove_file(&args.output);
+            let _removed = unlinkat(&parent, name, AtFlags::empty());
             Err(err)
         }
     }
@@ -1353,8 +1367,9 @@ fn run_verify(args: VerifyArgs) -> Result<()> {
     let own_uid = PeerCredPolicy::current_process()?.uid;
     let roots = load_pinned_trust_roots(&args.trust_roots, &args.trust_roots_sha256)?;
     let now = SystemClock.now();
+    let state_dir = open_state_dir(&args.state_dir, own_uid)?;
     let loaded = open_and_fold_journal(
-        &args.state_dir,
+        &state_dir,
         own_uid,
         args.max_bytes,
         args.ledger_identity,
@@ -1582,6 +1597,70 @@ mod tests {
     ) -> (SignedReceipt, Sha256Digest) {
         let body = receipt_body(fix, seq, op_byte);
         SignedReceipt::sign(body, prev_hash, &fix.node_key).unwrap()
+    }
+
+    #[test]
+    fn first_append_uses_the_locked_directory_even_if_its_path_changes() {
+        let fix = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let locked = dir.path().join("locked");
+        let other = dir.path().join("other");
+        for path in [&state, &other] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        let owner = PeerCredPolicy::current_process().unwrap().uid;
+        let mut store = StoreState::open(
+            &state,
+            owner,
+            DEFAULT_MAX_LEDGER_BYTES,
+            fix.ledger_id,
+            &fix.roots,
+            fix.now,
+        )
+        .unwrap();
+        fs::rename(&state, &locked).unwrap();
+        std::os::unix::fs::symlink(&other, &state).unwrap();
+        store
+            .register_chains(vec![fix.node_chain], &fix.roots, fix.now)
+            .unwrap();
+        assert!(locked.join(JOURNAL_FILE).is_file());
+        assert!(!other.join(JOURNAL_FILE).exists());
+        assert!(open_state_dir(&state.join("."), owner).is_err());
+    }
+
+    #[test]
+    fn export_refuses_symlink_parents_and_never_replaces_existing_files() {
+        let fix = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        let roots = dir.path().join("roots.json");
+        fs::write(&roots, &fix.roots_bytes).unwrap();
+        let export = |output| {
+            run_export(ExportArgs {
+                state_dir: state.clone(),
+                trust_roots: roots.clone(),
+                trust_roots_sha256: sha256(&fix.roots_bytes).to_hex(),
+                ledger_identity: fix.ledger_id.clone(),
+                output,
+                max_bytes: DEFAULT_MAX_LEDGER_BYTES,
+                max_events: DEFAULT_MAX_EXPORT_EVENTS,
+                max_export_bytes: DEFAULT_MAX_EXPORT_BYTES,
+            })
+        };
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&state, &alias).unwrap();
+        let existing = state.join("stream.json");
+        assert!(export(alias.join("stream.json")).is_err());
+        assert!(!existing.exists());
+        assert!(export(state.join("stream.json/")).is_err());
+        assert!(!existing.exists());
+        export(existing.clone()).unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), b"[]\n");
+        fs::write(&existing, b"untouched").unwrap();
+        assert!(export(existing.clone()).is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"untouched");
     }
 
     #[tokio::test]
