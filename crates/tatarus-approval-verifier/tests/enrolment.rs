@@ -1488,12 +1488,39 @@ async fn an_identity_listed_to_enrol_is_served_in_no_other_role_on_the_desk_api(
         .unwrap();
     assert_eq!(served_page.status(), StatusCode::OK);
     let idp = Client::new(transport.source("idp-bridge"));
+    for bad_path in [
+        "/v1/enrolments?extra=1",
+        "//v1/enrolments",
+        "/v1/enrolments/",
+    ] {
+        let refused = idp
+            .send(&destination, post_bytes(bad_path, grant()), timeout)
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND, "{bad_path}");
+    }
     let opened = idp
         .send(&destination, post_bytes("/v1/enrolments", grant()), timeout)
         .await
         .unwrap();
     assert_eq!(opened.status(), StatusCode::CREATED);
+    let opened_body: tatarus_approval_verifier::EnrolmentOpened =
+        serde_json::from_slice(&opened.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(enrolment.held(), 1);
+
+    let smuggled_get = idp
+        .send(
+            &destination,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/enrolments/{}", opened_body.session))
+                .body(Full::new(Bytes::from_static(b"smuggled")))
+                .unwrap(),
+            timeout,
+        )
+        .await
+        .unwrap();
+    assert_eq!(smuggled_get.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
     stop.send(()).ok();
     task.await.unwrap();

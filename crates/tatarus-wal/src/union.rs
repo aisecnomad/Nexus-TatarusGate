@@ -58,8 +58,8 @@ pub enum UnionError {
     /// A previously witnessed log prefix was truncated or rewritten.
     #[error("Receipt WAL history changed at {0}")]
     History(SpiffeId),
-    /// The budget covers all copies, before deduplication.
-    #[error("Receipt WAL scan exceeds its record budget")]
+    /// Both budgets cover every copy before verification and deduplication.
+    #[error("Receipt WAL scan exceeds its record budget or byte budget")]
     Limit,
     /// One absolute deadline bounds the entire scan.
     #[error("Receipt WAL scan deadline elapsed")]
@@ -122,6 +122,7 @@ pub struct UnionReader<'a> {
     grants: &'a WalAccess,
     required_access: Option<(u64, Sha256Digest)>,
     max_copies: u64,
+    max_bytes: u64,
 }
 
 impl<'a> UnionReader<'a> {
@@ -141,8 +142,19 @@ impl<'a> UnionReader<'a> {
             grants,
             required_access: None,
             max_copies,
+            max_bytes: u64::MAX,
             profile: WalProfile::PRODUCTION,
         }
+    }
+
+    /// Bound the total canonical storage bytes across all pages and replicas.
+    /// The limit includes each copy's envelope and node chain, even for a
+    /// duplicate or invalid record. It is independent of the per-page limit.
+    /// This bounds input volume, not the heap footprint of decoded objects.
+    #[must_use]
+    pub const fn with_byte_limit(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = max_bytes;
+        self
     }
 
     /// Pin this reader to an independent custody profile for the complete scan.
@@ -217,6 +229,7 @@ impl<'a> UnionReader<'a> {
     ) -> Result<ReplicaUnion, UnionError> {
         let mut heads = BTreeMap::new();
         let mut remaining = self.max_copies;
+        let mut bytes_left = self.max_bytes;
         for replica in self.replication.replicas() {
             check_time(deadline)?;
             let head = transport
@@ -281,6 +294,8 @@ impl<'a> UnionReader<'a> {
                         .map_err(|_| inconsistent())?
                         .len();
                     remaining_bytes = remaining_bytes.checked_sub(size).ok_or_else(inconsistent)?;
+                    let cost = u64::try_from(size).map_err(|_| UnionError::Limit)?;
+                    bytes_left = bytes_left.checked_sub(cost).ok_or(UnionError::Limit)?;
                     prefix.extend(&wire)?;
                     prefix.check(prior, &replica.identity)?;
                     let record = wire.into_stored().map_err(|_| inconsistent())?.record;

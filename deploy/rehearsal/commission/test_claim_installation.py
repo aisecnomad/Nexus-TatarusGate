@@ -27,6 +27,7 @@ class InstalledChart(unittest.TestCase):
                                      drill_timing=True)
         fixtures.write(self.root / "values.json", settings)
         self.values = {**fixtures.values(), **settings, "processorWalPkcs11Config": ""}
+        self.values["images"] = {**fixtures.values()["images"], **settings["images"]}
         self.values["storage"]["className"] = ""
         (self.fixture / "trust-root-sha256.txt").write_text(fixtures.ROOTS)
         (self.fixture / "wal-access-sha256.txt").write_text(fixtures.ACCESS)
@@ -43,7 +44,6 @@ class InstalledChart(unittest.TestCase):
             if role == "processor":
                 args = pod["spec"]["containers"][0]["args"]
                 args[args.index("--wal-access-version") + 1] = str(settings["walAccess"]["version"])
-                args += ["--node-key", "/run/tatarus/identity/node.key"]
             if role == "revocation":
                 pod["spec"]["containers"][0]["args"].append("--drill-timing")
         fixtures.write(self.fixture / "pod-uids.json", self.uids)
@@ -58,24 +58,88 @@ class InstalledChart(unittest.TestCase):
             self.read = read
             return installation.run(self.kube, self.fixture, self.root, self.receipt, **kwargs)
 
-    def test_same_pod_uid_with_a_restarted_process_cannot_supply_first_attempt_evidence(self):
+    def capture(self, source):
         build = {key: self.receipt[key] for key in ("source_commit", "distribution_sha256", "chart_sha256")}
         build["service_image"] = fixtures.distribution()["oci_image"]
         for pod in self.pods["items"]:
-            for status in pod["status"]["containerStatuses"]:
-                status["restartCount"] = 0
+            for status in commission.container_statuses(pod).values():
+                status.setdefault("restartCount", 0)
+        output = [(0, json.dumps(d).encode()) for d in (self.values, self.nodes, self.pods)]
+        with patch.object(commission, "bounded_output", side_effect=output):
+            return installation.snapshot(self.kube, self.fixture, self.root, build, source=source)
 
-        def snapshot():
-            docs = [self.values, self.nodes, self.pods]
-            output = [(0, json.dumps(d).encode()) for d in docs]
-            with patch.object(commission, "bounded_output", side_effect=output):
-                return installation.snapshot(self.kube, self.fixture, self.root, build)
+    def test_replay_verifies_the_exact_private_inventory_offline(self):
+        source = {}
+        result, deployment = self.capture(source)
+        encode = installation.manifest.encode
+        inventory = (self.root / "distribution.json").read_bytes()
+        self.assertEqual(source, {
+            "distribution.json": inventory,
+            "deployment.json": installation.manifest.describe(inventory, self.values, self.nodes,
+                                                                commission.RELEASE, commission.NAMESPACE),
+            "values.json": encode(self.values), "nodes.json": encode(self.nodes), "pods.json": encode(self.pods),
+        })
+        self.assertNotIn("private-uid", json.dumps(result))
+        self.assertNotIn(b"private-client", b"".join(source.values()))
+        with patch.object(commission, "bounded_output", side_effect=AssertionError("live lookup")):
+            self.assertEqual(installation.replay(source), (result, deployment))
+        original = source.copy()
+        with self.assertRaises(RuntimeError):
+            self.capture(source)
+        self.assertEqual(source, original)
 
-        self.assertEqual(snapshot()[0]["workloads"], 8)
+    def test_failed_installation_never_fills_the_retained_inventory(self):
+        source = {}
+        for target, update in (
+            (self.values, {"trustRootsSha256": "1" * 64}),
+            (self.pods["items"][0]["metadata"], {"uid": "substitution"}),
+            (self.pods["items"][0]["status"]["initContainerStatuses"][0], {"restartCount": 1}),
+        ):
+            with self.subTest(field=next(iter(update))), patch.dict(target, update), self.assertRaises(RuntimeError):
+                self.capture(source)
+            self.assertEqual(source, {})
+
+    def test_replay_rejects_drift_in_the_pins_manifest_or_live_inventory(self):
+        source = {}
+        self.capture(source)
+        ready = next(c for c in self.nodes["items"][0]["status"]["conditions"] if c["type"] == "Ready")
+        for filename, target, update in (
+            ("values.json", self.values, {"trustRootsSha256": "1" * 64}),
+            ("values.json", self.values["walAccess"], {"sha256": "2" * 64}),
+            ("values.json", self.values["storage"], {"size": "2Gi"}),
+            ("nodes.json", ready, {"status": "False"}),
+            ("pods.json", self.pods["items"][0]["status"]["conditions"][0], {"status": "False"}),
+            ("pods.json", self.pods["items"][0]["metadata"], {"uid": self.pods["items"][1]["metadata"]["uid"]}),
+            ("pods.json", self.pods["items"][0]["status"]["containerStatuses"][0], {"ready": False}),
+            ("pods.json", self.pods["items"][0]["status"]["containerStatuses"][0], {"restartCount": False}),
+            ("pods.json", self.pods["items"][0]["status"]["initContainerStatuses"][0], {"ready": False}),
+            ("pods.json", self.pods["items"][0]["status"]["initContainerStatuses"][0], {"restartCount": 1}),
+            ("pods.json", self.pods["items"][1]["status"]["containerStatuses"][0], {"imageID": fixtures.ENVOY}),
+        ):
+            with self.subTest(filename=filename, field=next(iter(update))), patch.dict(target, update):
+                changed = {"values.json": self.values, "nodes.json": self.nodes, "pods.json": self.pods}[filename]
+                with self.assertRaises(RuntimeError):
+                    installation.replay({**source, filename: installation.manifest.encode(changed)})
+
+    def test_replay_refuses_partial_malformed_or_extra_sources_without_echoing_them(self):
+        source = {}
+        self.capture(source)
+        for bad in (None, {}, {**source, "private": b"contents"}, {**source, "nodes.json": "private"},
+                    {**source, "distribution.json": b" " * ((1 << 20) + 1)},
+                    {**source, "pods.json": b'{"private": 0, "private": 1}'},
+                    {**source, "values.json": source["values.json"] + b" "},
+                    {**source, "deployment.json": source["deployment.json"] + b" "},
+                    {**source, "distribution.json": source["distribution.json"] + b" "}):
+            with self.assertRaisesRegex(RuntimeError, "^" + installation.REFUSED + "$") as error:
+                installation.replay(bad)
+            self.assertIsNone(error.exception.__context__)
+
+    def test_same_pod_uid_with_a_restarted_process_cannot_supply_first_attempt_evidence(self):
+        self.assertEqual(self.capture(None)[0]["workloads"], 8)
         for count in (False, 1, None):
             self.pods["items"][0]["status"]["containerStatuses"][0]["restartCount"] = count
             with self.assertRaises(RuntimeError):
-                snapshot()
+                self.capture(None)
 
     def test_all_eight_workloads_and_eighteen_containers_from_unfiltered_live_inventories(self):
         result = self.exercise()

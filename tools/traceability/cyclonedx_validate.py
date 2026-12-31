@@ -180,16 +180,24 @@ def _validate_licenses(licenses: object, label: str) -> None:
     for entry in licenses:
         if not isinstance(entry, dict):
             raise ValueError(f"{label}.licenses entry must be an object")
-        if "expression" in entry:
+        has_expr = "expression" in entry
+        has_lic = "license" in entry
+        if has_expr == has_lic:
+            raise ValueError(f"{label}.licenses entry must set exactly one of expression or license")
+        if has_expr:
             _nonempty_text(entry["expression"], f"{label}.licenses[].expression")
-        elif "license" in entry and isinstance(entry["license"], dict):
-            lic = entry["license"]
-            has_id = "id" in lic and isinstance(lic["id"], str) and bool(lic["id"].strip())
-            has_name = "name" in lic and isinstance(lic["name"], str) and bool(lic["name"].strip())
-            if not (has_id or has_name):
-                raise ValueError(f"{label}.licenses[].license must set id or name")
         else:
-            raise ValueError(f"{label}.licenses entry must set expression or license")
+            lic = entry["license"]
+            if not isinstance(lic, dict):
+                raise ValueError(f"{label}.licenses[].license must be an object")
+            has_id = "id" in lic
+            has_name = "name" in lic
+            if has_id == has_name:
+                raise ValueError(f"{label}.licenses[].license must set exactly one of id or name")
+            if has_id:
+                _nonempty_text(lic["id"], f"{label}.licenses[].license.id")
+            else:
+                _nonempty_text(lic["name"], f"{label}.licenses[].license.name")
 
 
 def _validate_component(comp: object, label: str, bom_refs: set[str]) -> tuple[str, str, str | None]:
@@ -227,17 +235,40 @@ def _sha256_of(comp: dict) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def _load_cargo_lock(path: Path) -> dict[tuple[str, str], str]:
+CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+
+
+def _load_cargo_lock(path: Path) -> tuple[dict[tuple[str, str], str], set[tuple[str, str]]]:
     raw, _ = read_bounded_regular(path, MAX_SBOM_BYTES)
     lock = tomllib.loads(raw.decode("utf-8"))
     packages = lock.get("package")
     if not isinstance(packages, list):
         raise ValueError("Cargo.lock missing [[package]] entries")
     registry: dict[tuple[str, str], str] = {}
-    for pkg in packages:
-        if isinstance(pkg, dict) and pkg.get("source") and isinstance(pkg.get("checksum"), str):
-            registry[(pkg["name"], pkg["version"])] = pkg["checksum"]
-    return registry
+    workspace: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str]] = set()
+    for idx, pkg in enumerate(packages):
+        if not isinstance(pkg, dict):
+            raise ValueError(f"Cargo.lock package[{idx}] must be a table")
+        name = _nonempty_text(pkg.get("name"), f"Cargo.lock package[{idx}].name")
+        version = _nonempty_text(pkg.get("version"), f"Cargo.lock package[{idx}].version")
+        key = (name, version)
+        if key in seen:
+            raise ValueError(f"Cargo.lock has duplicate package entry {name}@{version}")
+        seen.add(key)
+        source = pkg.get("source")
+        checksum = pkg.get("checksum")
+        if source is not None:
+            if source != CRATES_IO_SOURCE:
+                raise ValueError(f"Cargo.lock package {name}@{version} has unsupported source {source!r}")
+            if not isinstance(checksum, str) or len(checksum) != 64 or not HEX_RE.fullmatch(checksum):
+                raise ValueError(f"Cargo.lock package {name}@{version} missing valid SHA-256 checksum")
+            registry[key] = checksum
+        else:
+            if checksum is not None:
+                raise ValueError(f"Cargo.lock workspace package {name}@{version} must not set checksum")
+            workspace.add(key)
+    return registry, workspace
 
 
 def validate_bom(
@@ -279,11 +310,11 @@ def validate_bom(
     components = bom.get("components")
     if not isinstance(components, list) or not components:
         raise ValueError("components must be a non-empty list")
-    seen_identities: set[tuple[str, str, str | None]] = set()
+    seen_identities: set[tuple[str, str, str]] = set()
     for idx, comp in enumerate(components):
-        _, cname, purl = _validate_component(comp, f"components[{idx}]", bom_refs)
+        ctype, cname, _ = _validate_component(comp, f"components[{idx}]", bom_refs)
         cver = comp.get("version") if isinstance(comp.get("version"), str) else ""
-        identity = (cname, cver, purl)
+        identity = (ctype, cname, cver)
         if identity in seen_identities:
             raise ValueError(f"duplicate component entry: {cname}@{cver}")
         seen_identities.add(identity)
@@ -369,7 +400,9 @@ def validate_bom(
         raise ValueError(f"unknown validation mode: {mode!r}")
 
     if mode in ("service", "container"):
-        locked = _load_cargo_lock(cargo_lock) if cargo_lock is not None else None
+        locked_registry, locked_workspace = (
+            _load_cargo_lock(cargo_lock) if cargo_lock is not None else (None, None)
+        )
         for idx, comp in enumerate(components):
             purl = comp.get("purl", "")
             if mode == "container" and (comp["type"] == "application" or purl.startswith("pkg:deb/debian/")):
@@ -377,21 +410,38 @@ def validate_bom(
             if comp["type"] != "library":
                 raise ValueError("expected a Cargo library")
             props = _validate_properties(comp.get("properties", []), f"components[{idx}]")
-            if props.get("tatarus:cargo:workspace") == ["true"] and "purl" not in comp:
+            if props.get("tatarus:cargo:workspace") == ["true"]:
+                if "purl" in comp or "hashes" in comp:
+                    raise ValueError("workspace component must not carry registry purl or hashes")
                 if comp.get("bom-ref") != f"workspace:{comp['name']}@{comp.get('version', '')}":
                     raise ValueError("invalid workspace component identity")
+                if locked_workspace is not None:
+                    key = (comp["name"], comp.get("version", ""))
+                    if key not in locked_workspace or (locked_registry is not None and key in locked_registry):
+                        raise ValueError(
+                            f"workspace crate {key[0]}@{key[1]} is not a workspace member in Cargo.lock"
+                        )
                 continue
+            if "tatarus:cargo:workspace" in props:
+                raise ValueError("invalid tatarus:cargo:workspace property")
             if purl != f"pkg:cargo/{comp['name']}@{comp.get('version', '')}":
                 raise ValueError("registry crate purl differs from package identity")
             digest = _sha256_of(comp)
             if digest is None:
                 raise ValueError(f"registry crate {comp['name']} missing SHA-256 checksum")
-            has_license = "licenses" in comp or "tatarus:cargo:license" in props
+            license_props = (
+                props.get("tatarus:cargo:license", [])
+                + props.get("tatarus:cargo:license-file", [])
+            )
+            has_license = "licenses" in comp or any(
+                isinstance(val, str) and bool(val.strip()) and val.isprintable()
+                for val in license_props
+            )
             if require_license and not has_license:
                 raise ValueError(f"registry crate {comp['name']} missing license declaration")
-            if locked is not None:
+            if locked_registry is not None:
                 key = (comp["name"], comp.get("version", ""))
-                if locked.get(key) != digest:
+                if locked_registry.get(key) != digest:
                     raise ValueError(f"registry crate {key[0]}@{key[1]} checksum disagrees with Cargo.lock")
         if len(bom_refs) != len(components) + 1 or subject.get("bom-ref") not in edges:
             raise ValueError("release inventory needs a bom-ref for every component and a subject dependency graph")

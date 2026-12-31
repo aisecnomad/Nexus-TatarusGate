@@ -1,13 +1,16 @@
-//! Exercise the same journal and receipt signing paths as a gateway. The
-//! transport to the ledger is local and the ledger is in memory. This does
-//! not test loss of the gateway's host or an independent checkpoint store.
+//! Reconcile signed receipts from a reopened encrypted journal against the
+//! exact resource commitment and the recovered outcome. The link is local.
+//! The test retains a minimum head in process and simulates checkpoint
+//! acknowledgements. It cannot establish independent custody or host recovery.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tatarus_audit_ledger::chain::journal::{DurableAuditLedger, JournalConfig, JournalHead};
 use tatarus_audit_ledger::reconcile_bridge::reconcile_verified_records;
-use tatarus_audit_ledger::{AuditLedger, NodeInstanceId};
-use tatarus_core::{OperationId, UnixMillis};
+use tatarus_audit_ledger::{AuditLedger, NodeInstanceId, ReplicaLimits};
+use tatarus_core::{Namespace, OperationId, UnixMillis};
 use tatarus_crypto::Secret;
 use tatarus_crypto::aead::SealingKey;
 use tatarus_crypto::dsse::Envelope;
@@ -24,31 +27,65 @@ use tempfile::TempDir;
 
 use super::{NOW, World, common, engine};
 
-struct LocalLink {
-    ledger: Arc<Mutex<AuditLedger>>,
+struct ReceiptJournal {
+    data: TempDir,
+    heads: TempDir,
+    key: Secret<32>,
     roots: Arc<TrustRoots>,
+    members: BTreeSet<NodeInstanceId>,
+}
+
+impl ReceiptJournal {
+    fn config(&self) -> JournalConfig<'_> {
+        JournalConfig {
+            data_dir: self.data.path(),
+            head_dir: self.heads.path(),
+            identity: common::spiffe("audit", "ledger"),
+            partition: Namespace::parse("pilot").unwrap(),
+            key: &self.key,
+            roots: &self.roots,
+            members: &self.members,
+            limits: ReplicaLimits::default(),
+        }
+    }
+}
+
+struct LocalLink {
+    journal: Arc<ReceiptJournal>,
+    pin: Arc<Mutex<JournalHead>>,
+    stream: NodeInstanceId,
     checkpoints: u64,
 }
 
+fn refused(error: impl std::fmt::Display) -> LinkError {
+    LinkError::Refused(error.to_string())
+}
+
+// Reopen on each call. Only bytes committed to disk can satisfy position()
+// or the subsequent audit. The spool owns the only active writer.
 impl LedgerLink for LocalLink {
     fn position(&mut self) -> Result<Position, LinkError> {
+        let pin = *self.pin.lock().unwrap();
+        let durable = DurableAuditLedger::open(self.journal.config(), pin).map_err(refused)?;
+        let ledger = durable.ledger().map_err(refused)?;
         Ok(Position {
-            receipts: self.ledger.lock().unwrap().chain_len(&engine()),
+            receipts: ledger.chain_len_for_instance(&self.stream),
             checkpoints: self.checkpoints,
         })
     }
 
     fn deliver(&mut self, entries: &[Spooled]) -> Result<(), LinkError> {
-        let mut ledger = self.ledger.lock().unwrap();
+        let mut pin = self.pin.lock().unwrap();
+        let mut durable = DurableAuditLedger::open(self.journal.config(), *pin).map_err(refused)?;
         for entry in entries {
             match entry {
                 Spooled::Receipt(receipt) => {
-                    ledger
-                        .append_receipt(receipt, &self.roots, NOW)
-                        .map_err(|e| LinkError::Refused(e.to_string()))?;
+                    durable
+                        .append_receipt(receipt.clone(), NOW)
+                        .map_err(refused)?;
+                    *pin = durable.head().map_err(refused)?;
                 }
-                // This pilot tests receipt signatures and the operation join,
-                // not independent checkpoint signing or witnessing.
+                // Checkpoint custody remains outside this pilot.
                 Spooled::Checkpoint(_) => self.checkpoints = self.checkpoints.saturating_add(1),
             }
         }
@@ -56,18 +93,21 @@ impl LedgerLink for LocalLink {
     }
 
     fn close_flushed(&mut self) -> Result<(), LinkError> {
-        self.ledger
-            .lock()
-            .unwrap()
-            .close_stream_flushed(&engine())
-            .map_err(|e| LinkError::Refused(e.to_string()))
+        let mut pin = self.pin.lock().unwrap();
+        let mut durable = DurableAuditLedger::open(self.journal.config(), *pin).map_err(refused)?;
+        durable
+            .close_stream_flushed(&self.stream)
+            .map_err(refused)?;
+        *pin = durable.head().map_err(refused)?;
+        Ok(())
     }
 }
 
 pub(super) struct Trial {
     dir: TempDir,
     writer: Writer,
-    ledger: Arc<Mutex<AuditLedger>>,
+    receipts: Arc<ReceiptJournal>,
+    pin: Arc<Mutex<JournalHead>>,
     spool: Spool,
 }
 
@@ -99,14 +139,22 @@ impl Trial {
             node_id: engine(),
             pod_uid: None,
         };
-        let mut ledger = AuditLedger::new(common::spiffe("audit", "ledger"));
-        ledger
-            .register_node_chain(node.chain, &world.pki.roots, NOW)
-            .unwrap();
-        let ledger = Arc::new(Mutex::new(ledger));
-        let link = LocalLink {
-            ledger: ledger.clone(),
+        let receipts = Arc::new(ReceiptJournal {
+            data: super::private_dir(),
+            heads: super::private_dir(),
+            key: Secret::<32>::random().unwrap(),
             roots: world.pki.roots.clone(),
+            members: BTreeSet::from([stream.clone()]),
+        });
+        let pin = {
+            let mut durable = DurableAuditLedger::create(receipts.config()).unwrap();
+            durable.register_node_chain(node.chain, NOW).unwrap();
+            Arc::new(Mutex::new(durable.head().unwrap()))
+        };
+        let link = LocalLink {
+            journal: receipts.clone(),
+            pin: pin.clone(),
+            stream: stream.clone(),
             checkpoints: 0,
         };
         let spool = Spool::open(
@@ -127,7 +175,8 @@ impl Trial {
             Self {
                 dir,
                 writer,
-                ledger,
+                receipts,
+                pin,
                 spool,
             },
         )
@@ -144,6 +193,16 @@ impl Trial {
             flushed.flushed && flushed.receipts > 0 && flushed.lost == 0,
             "{flushed:?}"
         );
+        // A different externally retained head must stop replay. Then
+        // recover using the exact head retained on successful delivery.
+        let pin = *self.pin.lock().unwrap();
+        let mut wrong = pin;
+        wrong.digest = tatarus_crypto::sha256(b"another trial");
+        assert!(DurableAuditLedger::open(self.receipts.config(), wrong).is_err());
+        let reopened = DurableAuditLedger::open(self.receipts.config(), pin).unwrap();
+        assert_eq!(reopened.head().unwrap(), pin);
+        let ledger = reopened.ledger().unwrap();
+        assert_eq!(ledger.chain_len(&engine()), flushed.receipts);
         let replicas = &world.replicas;
         let failed = replicas.refused_outcome().await;
         assert_eq!(replicas.holders(&failed), 0);
@@ -163,8 +222,8 @@ impl Trial {
         let effect = &commit.evidence;
         assert!(!commit.retracted);
         assert_eq!(
-            self.ledger.lock().unwrap().recorded_operation_ids(),
-            std::collections::BTreeSet::from([effect.operation.clone()])
+            ledger.recorded_operation_ids(),
+            BTreeSet::from([effect.operation.clone()])
         );
         assert_eq!(intent.operation_id, effect.operation);
         assert_eq!(intent.request_digest, effect.request_digest);
@@ -187,7 +246,7 @@ impl Trial {
         // Evaluate the report past both grace periods. Do not move the
         // gateway's own clock or change any signed statement.
         let later = intent.call_deadline.plus(common::HOUR);
-        let open = reconcile_verified_records(&self.ledger.lock().unwrap(), &records, &[], later);
+        let open = reconcile_verified_records(ledger, &records, &[], later);
         assert_eq!(open.wal_findings.len(), 2, "{open:?}");
         for kind in [
             FindingKind::IntentWithoutOutcome,
@@ -229,12 +288,7 @@ impl Trial {
                 intent.operation_id
             );
             assert_eq!(durable.outcomes[0].writer(), &self.writer);
-            check_reconciliation(
-                &self.ledger.lock().unwrap(),
-                &durable,
-                &intent.operation_id,
-                later,
-            );
+            check_reconciliation(ledger, &durable, &intent.operation_id, later);
         }
     }
 }
@@ -275,4 +329,69 @@ fn check_reconciliation(
     without(FindingKind::IntentWithoutOutcome, |r| r.outcomes.clear());
     let empty = AuditLedger::new(common::spiffe("audit", "ledger"));
     expect_missing(FindingKind::CommittedWithoutReceipt, &empty, records);
+}
+
+/// The gateway still sees a fresh list. Only the minting service has lost
+/// its proof or learned of the transaction kill after the owner approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approved_write_needs_current_clearance_at_the_token_service() {
+    use super::{EnvoyResponse, Harness, Pilot, submit_body};
+    use tatarus_core::Clock as _;
+    use tatarus_revocation_state::revocation::{Kill, Kind, Selector};
+
+    for revoked in [false, true] {
+        let pilot = Box::pin(Pilot::new()).await;
+        let world = &pilot.world;
+        let harness = Harness::start_gateway_as(
+            pilot.deployment,
+            pilot.ca,
+            world.clock.clone(),
+            pilot.source,
+            |settings| settings,
+        )
+        .await;
+        let mut envoy = harness.envoy().await;
+        world.renew_heartbeat();
+        assert!(world.mint_view.is_current());
+        if revoked {
+            let selector = Selector {
+                tenant: "finance".to_owned(),
+                kind: Kind::Transaction,
+                value: pilot.root.claims.txn.as_str().to_owned(),
+            };
+            let mut authority = world.authority.lock().unwrap();
+            let kill = Kill::operator(selector, "operator-1", "drill");
+            let record = authority.kill(kill).unwrap();
+            world.mint_view.apply_entry(&record).unwrap();
+            assert!(!world.mint_view.is_current());
+            world.clock.advance(Duration::from_millis(1));
+            let tick = u64::try_from(world.clock.now().0).unwrap();
+            let proof = authority.heartbeat(tick).unwrap();
+            world
+                .mint_view
+                .apply_heartbeat(&proof, tick, std::time::Instant::now())
+                .unwrap();
+            assert!(world.mint_view.is_current());
+        } else {
+            world.mint_view.require_fresh_heartbeat();
+            assert!(!world.mint_view.is_current());
+        }
+        let (stream, reply) =
+            submit_body(&mut envoy, world, &pilot.root.compact_jws, &pilot.body).await;
+        assert!(matches!(
+            reply.response,
+            Some(EnvoyResponse::ImmediateResponse(_))
+        ));
+        assert_eq!(stream.finish().await, 0);
+        drop(envoy);
+        harness.stop().await;
+        let records = world.replicas.sorted(&world.pki.roots);
+        // A gateway refusal before exchange cannot satisfy this test.
+        assert_eq!(records.intents.len(), 1);
+        assert!(records.mints.is_empty());
+        assert!(pilot.tokens.records().is_empty());
+        pilot.tokens.stop().await;
+        drop(pilot.connector);
+        assert!(pilot.store.stop().await.reopen().await.journal().is_empty());
+    }
 }

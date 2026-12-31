@@ -48,10 +48,10 @@ fn capacity_preflight_uses_verified_head_and_leaves_the_journal_unchanged() -> R
         command.output()
     };
 
-    let impossible = checkpoint(Some("43200"))?;
+    let impossible = checkpoint(Some("63201"))?;
     assert!(!impossible.status.success());
     assert!(impossible.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&impossible.stderr).contains("holds at most 10000 records"));
+    assert!(String::from_utf8_lossy(&impossible.stderr).contains("holds at most 63200 records"));
 
     for (key, pin) in [
         ("entry.key", "entry.pub"),
@@ -106,7 +106,7 @@ fn capacity_preflight_uses_verified_head_and_leaves_the_journal_unchanged() -> R
     assert!(
         String::from_utf8_lossy(&legacy_empty.stderr).contains("journal has no revocation entries")
     );
-    let empty_preflight = checkpoint(Some("10000"))?;
+    let empty_preflight = checkpoint(Some("63200"))?;
     assert!(
         empty_preflight.status.success(),
         "{}",
@@ -116,9 +116,12 @@ fn capacity_preflight_uses_verified_head_and_leaves_the_journal_unchanged() -> R
         serde_json::from_slice::<Value>(&empty_preflight.stdout)?,
         json!({
             "head": Head::default(),
-            "capacity": 10_000,
-            "free_slots": 10_000,
-            "required_free_slots": 10_000,
+            "capacity": 63_200,
+            "free_slots": 63_200,
+            "required_free_slots": 63_200,
+            "automated_pool": 8_000,
+            "emergency_reserve": 2_000,
+            "conservative_drill_slots": 53_200,
         })
     );
     assert!(fs::read(work.path().join("journal"))?.is_empty());
@@ -150,14 +153,14 @@ fn capacity_preflight_uses_verified_head_and_leaves_the_journal_unchanged() -> R
         String::from_utf8_lossy(&kill.stderr)
     );
     let journal = fs::read(work.path().join("journal"))?;
-    let too_full = checkpoint(Some("10000"))?;
+    let too_full = checkpoint(Some("63200"))?;
     assert!(!too_full.status.success());
     assert!(too_full.stdout.is_empty());
     assert!(
         String::from_utf8_lossy(&too_full.stderr)
-            .contains("only 9999 remain at verified sequence 1")
+            .contains("only 63199 remain at verified sequence 1")
     );
-    let exact = checkpoint(Some("9999"))?;
+    let exact = checkpoint(Some("63199"))?;
     let legacy = checkpoint(None)?;
     assert!(
         exact.status.success(),
@@ -171,9 +174,12 @@ fn capacity_preflight_uses_verified_head_and_leaves_the_journal_unchanged() -> R
         serde_json::from_slice::<Value>(&exact.stdout)?,
         json!({
             "head": head,
-            "capacity": 10_000,
-            "free_slots": 9_999,
-            "required_free_slots": 9_999,
+            "capacity": 63_200,
+            "free_slots": 63_199,
+            "required_free_slots": 63_199,
+            "automated_pool": 8_000,
+            "emergency_reserve": 2_000,
+            "conservative_drill_slots": 53_199,
         })
     );
     assert_eq!(fs::read(work.path().join("journal"))?, journal);

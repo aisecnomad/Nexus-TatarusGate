@@ -630,6 +630,39 @@ pub enum NodeStreamState {
     DisconnectedWithGap,
 }
 
+/// O(1) rollback token for one [`AuditLedger::register_node_chain_undoable`] call.
+#[derive(Debug)]
+pub enum NodeRegistrationUndo {
+    /// Exact retry of the active chain; nothing mutated.
+    NoChange,
+    /// A new replica instance was inserted.
+    Inserted(NodeInstanceId),
+    /// An existing replica rotated to a new active key.
+    Rotated {
+        /// Replica identity whose key rotated.
+        instance: NodeInstanceId,
+        /// Active key ID before rotation.
+        prev_active_key_id: KeyId,
+        /// Active key issue timestamp before rotation.
+        prev_active_issued_at: UnixMillis,
+        /// Prior `retired_at` timestamp of `prev_active_key_id`.
+        prev_retired_at: Option<UnixMillis>,
+        /// Stream state before rotation.
+        prev_stream_state: NodeStreamState,
+        /// Newly inserted active key ID.
+        inserted_key_id: KeyId,
+    },
+}
+
+/// O(1) rollback snapshot for one replica's stream state, avoiding full-ledger clones.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamUndoPoint {
+    receipts_len: usize,
+    checkpoints_len: usize,
+    quarantined_len: usize,
+    stream_state: NodeStreamState,
+}
+
 /// Whether a recorded gap in a node's chain is still open or closed by verified spool recovery (`OBS-065..067`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1379,6 +1412,21 @@ impl AuditLedger {
         roots: &TrustRoots,
         as_of: UnixMillis,
     ) -> Result<CertifiedKey, LedgerError> {
+        let (certified, _undo) = self.register_node_chain_undoable(chain, roots, as_of)?;
+        Ok(certified)
+    }
+
+    /// Like [`Self::register_node_chain`], returning an O(1) rollback token so callers can undo
+    /// uncommitted registrations without cloning the entire ledger.
+    ///
+    /// # Errors
+    /// Returns [`LedgerError`] if `chain` fails verification or rotation checks.
+    pub fn register_node_chain_undoable(
+        &mut self,
+        chain: NodeChain,
+        roots: &TrustRoots,
+        as_of: UnixMillis,
+    ) -> Result<(CertifiedKey, NodeRegistrationUndo), LedgerError> {
         let certified = verify_node_chain(&chain, roots, as_of)?;
         if certified.class() != WorkingKeyClass::NodeAudit
             || certified.public_key().algorithm() != SignatureAlgorithm::Ed25519
@@ -1391,26 +1439,35 @@ impl AuditLedger {
         };
         let kid = certified.key_id();
 
-        match self.nodes.get_mut(&instance) {
+        let undo = match self.nodes.get_mut(&instance) {
             Some(existing) => {
                 if let Some(previous) = existing.chains_by_kid.get(&kid) {
                     if kid == existing.active_key_id && previous.chain == chain {
-                        return Ok(certified);
+                        return Ok((certified, NodeRegistrationUndo::NoChange));
                     }
                     return Err(LedgerError::InvalidKeyRotation);
                 }
                 if certified.issued_at() <= existing.active_issued_at {
                     return Err(LedgerError::InvalidKeyRotation);
                 }
+                let prev_active_key_id = existing.active_key_id.clone();
+                let prev_active_issued_at = existing.active_issued_at;
+                let prev_stream_state = existing.stream_state;
                 let rotation_at = certified.issued_at();
                 let activated_at = rotation_at.max(certified.not_before());
-                if let Some(prev_entry) = existing.chains_by_kid.get_mut(&existing.active_key_id) {
-                    prev_entry.retired_at = Some(rotation_at);
-                }
+                let prev_retired_at = existing
+                    .chains_by_kid
+                    .get_mut(&existing.active_key_id)
+                    .map(|prev_entry| {
+                        let old = prev_entry.retired_at;
+                        prev_entry.retired_at = Some(rotation_at);
+                        old
+                    })
+                    .unwrap_or(None);
                 existing.active_issued_at = rotation_at;
                 existing.active_key_id = kid.clone();
                 existing.chains_by_kid.insert(
-                    kid,
+                    kid.clone(),
                     EnrolledKeyEntry {
                         chain,
                         activated_at,
@@ -1419,6 +1476,14 @@ impl AuditLedger {
                 );
                 if existing.stream_state == NodeStreamState::FlushedClosed {
                     existing.stream_state = NodeStreamState::Connected;
+                }
+                NodeRegistrationUndo::Rotated {
+                    instance,
+                    prev_active_key_id,
+                    prev_active_issued_at,
+                    prev_retired_at,
+                    prev_stream_state,
+                    inserted_key_id: kid,
                 }
             }
             None => {
@@ -1432,7 +1497,7 @@ impl AuditLedger {
                     },
                 );
                 self.nodes.insert(
-                    instance,
+                    instance.clone(),
                     NodeLedgerState {
                         enrolled_at: as_of,
                         active_key_id: kid,
@@ -1446,9 +1511,38 @@ impl AuditLedger {
                         gaps: Vec::new(),
                     },
                 );
+                NodeRegistrationUndo::Inserted(instance)
+            }
+        };
+        Ok((certified, undo))
+    }
+
+    /// Reverts a single [`Self::register_node_chain_undoable`] mutation in reverse order.
+    pub fn rollback_node_registration(&mut self, undo: NodeRegistrationUndo) {
+        match undo {
+            NodeRegistrationUndo::NoChange => {}
+            NodeRegistrationUndo::Inserted(instance) => {
+                self.nodes.remove(&instance);
+            }
+            NodeRegistrationUndo::Rotated {
+                instance,
+                prev_active_key_id,
+                prev_active_issued_at,
+                prev_retired_at,
+                prev_stream_state,
+                inserted_key_id,
+            } => {
+                if let Some(existing) = self.nodes.get_mut(&instance) {
+                    existing.chains_by_kid.remove(&inserted_key_id);
+                    if let Some(prev_entry) = existing.chains_by_kid.get_mut(&prev_active_key_id) {
+                        prev_entry.retired_at = prev_retired_at;
+                    }
+                    existing.active_key_id = prev_active_key_id;
+                    existing.active_issued_at = prev_active_issued_at;
+                    existing.stream_state = prev_stream_state;
+                }
             }
         }
-        Ok(certified)
     }
 
     /// Registers a [`NodeChain`] from a recorded receipt stream during offline/historical
@@ -2215,6 +2309,72 @@ impl AuditLedger {
         }
         state.stream_state = NodeStreamState::FlushedClosed;
         Ok(())
+    }
+
+    /// Returns the current [`NodeStreamState`] for an enrolled replica, if present.
+    #[must_use]
+    pub fn stream_state_for_instance(&self, instance: &NodeInstanceId) -> Option<NodeStreamState> {
+        self.nodes.get(instance).map(|state| state.stream_state)
+    }
+
+    /// Returns `true` if `instance` is enrolled and has an open [`ChainGap`].
+    #[must_use]
+    pub fn has_open_gap_for_instance(&self, instance: &NodeInstanceId) -> bool {
+        self.nodes.get(instance).is_some_and(|state| {
+            state
+                .gaps
+                .iter()
+                .any(|gap| matches!(gap.status, GapStatus::Open))
+        })
+    }
+
+    /// Reopens a cleanly flushed-closed replica stream upon authenticated restart with the same
+    /// enrolled audit key. Refuses unknown nodes and streams with an open gap.
+    ///
+    /// # Errors
+    /// Returns [`LedgerError::UnenrolledNode`] if `instance` is unknown, or
+    /// [`LedgerError::OpenGapBlocksLiveAppend`] if an open gap exists.
+    pub fn reopen_stream_instance(&mut self, instance: &NodeInstanceId) -> Result<(), LedgerError> {
+        let state = self
+            .nodes
+            .get_mut(instance)
+            .ok_or_else(|| LedgerError::UnenrolledNode(instance.node_id.clone()))?;
+        if state
+            .gaps
+            .iter()
+            .any(|g| matches!(g.status, GapStatus::Open))
+        {
+            return Err(LedgerError::OpenGapBlocksLiveAppend(
+                instance.node_id.clone(),
+            ));
+        }
+        state.stream_state = NodeStreamState::Connected;
+        Ok(())
+    }
+
+    /// Captures an O(1) rollback snapshot for `instance` before applying a delivery batch.
+    #[must_use]
+    pub fn stream_undo_point(&self, instance: &NodeInstanceId) -> Option<StreamUndoPoint> {
+        self.nodes.get(instance).map(|state| StreamUndoPoint {
+            receipts_len: state.receipts.len(),
+            checkpoints_len: state.checkpoints.len(),
+            quarantined_len: state.quarantined_checkpoints.len(),
+            stream_state: state.stream_state,
+        })
+    }
+
+    /// Reverts uncommitted receipt, checkpoint, Merkle-leaf, and stream-state mutations back to
+    /// `point` in O(batch_size) without cloning the ledger.
+    pub fn rollback_stream_to(&mut self, instance: &NodeInstanceId, point: StreamUndoPoint) {
+        if let Some(state) = self.nodes.get_mut(instance) {
+            state.receipts.truncate(point.receipts_len);
+            state.merkle.truncate(point.receipts_len);
+            state.checkpoints.truncate(point.checkpoints_len);
+            state
+                .quarantined_checkpoints
+                .truncate(point.quarantined_len);
+            state.stream_state = point.stream_state;
+        }
     }
 
     /// Convenience wrapper for [`Self::close_stream_flushed_instance`] when a single replica of

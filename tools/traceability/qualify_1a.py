@@ -18,6 +18,7 @@ import deployment_manifest  # noqa: E402
 import qualification_profile as profile  # noqa: E402
 import release_drills  # noqa: E402
 import release_rebuild  # noqa: E402
+import renewal_evidence  # noqa: E402
 import route_latency  # noqa: E402
 from reference_rig import MAX_REPORT_BYTES, hex_value, require  # noqa: E402
 from route_latency import count, fields, identifier  # noqa: E402
@@ -253,7 +254,8 @@ def outages(runs, adapters):
                 f"RC-10 shows too few calls served without {name}")
 
 
-def observations(claim, data, candidate, proofs, series, qualification):
+def observations(claim, data, candidate, proofs, series, qualification,
+                 deployment=None, image_inventory=None, final_nodes=None, final_pods=None):
     if claim == "RC-1":
         cases(data, allowed=("connector_read", "connector_annotation"),
               refused=("workload", "proxy", "workload_with_credential", "proxy_with_credential"))
@@ -279,8 +281,24 @@ def observations(claim, data, candidate, proofs, series, qualification):
     elif claim == "RC-6":
         def day(index, pin):
             return document(proofs / f"RC-6.{index:02d}", pin)[0]
-        return release_drills.evaluate(data, candidate, day, include_series=series,
-                                       qualification=qualification)
+        result = release_drills.evaluate(data, candidate, day, include_series=series,
+                                         qualification=qualification)
+        if qualification == profile.PRODUCTION:
+            require(deployment is not None and isinstance(image_inventory, bytes),
+                    "production renewal review needs the candidate build")
+            try:
+                raw, _ = read(proofs / "RC-6.renewals", data["renewals_sha256"])
+            except OSError as error:
+                raise ValueError("missing or unreadable renewal evidence") from error
+            bundle = cluster_record.parse(raw)
+            require(raw == renewal_evidence.encode(bundle),
+                    "renewal evidence must use canonical JSON bytes")
+            days, minutes = profile.drill_window(qualification)
+            result["renewal_evidence"] = renewal_evidence.verify(
+                bundle, candidate, deployment, image_inventory, data["start_ms"],
+                data["start_ms"] + days * minutes * release_drills.MINUTE_MS,
+                final_nodes, final_pods)
+        return result
     elif claim == "RC-7":
         recovery(data)
         return {"operation": data["operation"]}
@@ -299,6 +317,19 @@ def observations(claim, data, candidate, proofs, series, qualification):
         report = route_latency.compare(plan, data, pin)
         require(all(not run["budget_failures"] for run in report["runs"].values()),
                 "route observations exceed the reviewed budgets")
+        require(data["schema"] == route_latency.WITNESSED_CAPTURE, "qualification needs the observed route sources")
+        sources_pin = data["sources_sha256"]
+        sources_path = proofs / "RC-10.sources"
+        sources, _ = document(sources_path, sources_pin)
+        require(isinstance(sources, dict), "missing route inventory")
+        if sources.get("schema") == "tatarus.route-arms.v2":
+            import collect_route_latency
+            rebuilt = collect_route_latency.assemble(plan, pin, sources_path, sources_pin)
+        else:
+            # The caller recorder uses the caller's monotonic clock domain.
+            from route_capture import assemble
+            rebuilt, _ = assemble(plan, pin, sources, proofs, windows_sha256=sources_pin)
+        require(rebuilt == data, "route capture differs from the monitored arm records")
         return report["runs"]
     else:
         raise ValueError("unknown claim")
@@ -306,7 +337,8 @@ def observations(claim, data, candidate, proofs, series, qualification):
 
 
 def inspect(proofs, claim, candidate, expected=None, series=False,
-            qualification=profile.PRODUCTION):
+            qualification=profile.PRODUCTION, deployment=None, image_inventory=None,
+            final_nodes=None, final_pods=None):
     """Read a claim index and the exact capture it commits to. No URL is fetched."""
     require(claim in acceptance.RELEASE_1A, "unknown claim")
     index, pin = document(proofs / claim)
@@ -325,11 +357,12 @@ def inspect(proofs, claim, candidate, expected=None, series=False,
                 and data["profile"] == qualification,
                 "capture differs from the selected deployment")
         data = data["observations"]
-    return result, pin, observations(claim, data, candidate, proofs, series, qualification)
+    return result, pin, observations(claim, data, candidate, proofs, series, qualification,
+                                     deployment, image_inventory, final_nodes, final_pods)
 
 
 def collect(proofs, candidate, deployment, claims=None, *, series=False, selected=acceptance.RELEASE_1A,
-            qualification=profile.PRODUCTION):
+            qualification=profile.PRODUCTION, image_inventory=None):
     """Check the captures of one candidate. `deployment` is its loaded deployment manifest."""
     qualification = profile.require_profile(qualification)
     expected = {row["id"]: row["result"] for row in claims} if claims is not None else {}
@@ -341,6 +374,11 @@ def collect(proofs, candidate, deployment, claims=None, *, series=False, selecte
     # before reading any observation, for one claim as for all ten.
     try:
         cluster = cluster_record.inspect(proofs, candidate, deployment, document, qualification)
+        final_nodes = final_pods = None
+        if qualification == profile.PRODUCTION and "RC-6" in selected:
+            index, _ = document(proofs / "cluster", cluster["record_sha256"])
+            final_nodes, _ = document(proofs / "cluster.nodes", index["nodes_sha256"])
+            final_pods, _ = document(proofs / "cluster.pods", index["pods_sha256"])
     except (ValueError, RecursionError, OverflowError) as error:
         raise ValueError(f"cluster inventory refused: {error}") from error
     results, pins, computed = {}, {}, {}
@@ -348,7 +386,8 @@ def collect(proofs, candidate, deployment, claims=None, *, series=False, selecte
         require_receipt_adapters(claim, deployment)
         try:
             results[claim], pins[claim], computed[claim] = inspect(
-                proofs, claim, candidate, expected.get(claim), series, qualification)
+                proofs, claim, candidate, expected.get(claim), series, qualification,
+                deployment, image_inventory, final_nodes, final_pods)
         except (ValueError, RecursionError, OverflowError) as error:
             raise ValueError(f"{claim} observation check failed") from error
     if "RC-10" in computed:
@@ -380,12 +419,13 @@ def main(argv=None):
     parser.add_argument("--profile", choices=profile.PROFILES, required=True)
     args = parser.parse_args(argv)
     try:
-        deployment = deployment_manifest.load(args.deployment, args.image_inventory)
+        image_inventory = cluster_record.read(args.image_inventory)
+        deployment = deployment_manifest.check(cluster_record.read(args.deployment), image_inventory)
         candidate = {"commit": args.commit, "environment": args.environment,
                      "deployment_sha256": deployment.sha256}
         report = collect(args.proofs, candidate, deployment, series=args.include_series,
                          selected=(args.claim,) if args.claim else acceptance.RELEASE_1A,
-                         qualification=args.profile)
+                         qualification=args.profile, image_inventory=image_inventory)
     except (ValueError, OSError, RecursionError) as error:
         message = str(error) if isinstance(error, ValueError) else "missing or unreadable input"
         if isinstance(error, OSError) and error.filename:

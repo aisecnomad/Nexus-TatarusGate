@@ -5,7 +5,7 @@
 | Trigger | The sustained-partition page, at 30 seconds of revocation staleness (`REV-067`) |
 | Owner | Platform on-call (`OPS-058`) |
 | Target | A decision within 15 minutes, one of three: repair, fail over, or ask two administrators for partition mode, which needs an integration that this repository does not ship (step 2) |
-| What stops while it runs | From 5 seconds of staleness the affected cluster's enforcement points refuse every write, every high-impact call and every new delegation, and start no new tree. A read on a tree that was live before the last heartbeat continues (`OPS-059`, the [release contract](../release-contract.md), [deviation D16](../kernel/deviations.md)). The Token Service mints nothing once its heartbeat is 5 seconds old, so those reads stop when their current token expires, at most 60 seconds later ([TD11](../kernel/known-limits.md#tatarus-tokend)). Other clusters are not affected |
+| What stops while it runs | Release 1a refuses all calls, including reads on existing sessions, when the last verified heartbeat is missing or at least 5 seconds old. The Token Service also stops minting. See [RC-6](../release-contract.md) and [D16](../kernel/deviations.md). Other clusters are unaffected. |
 
 The cluster has been Restricted since 5 seconds of staleness and is in the
 Sustained partition state when the page fires at 30 seconds. The two states

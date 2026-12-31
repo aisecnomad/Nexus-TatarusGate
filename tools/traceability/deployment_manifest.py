@@ -38,6 +38,7 @@ FIELDS = {"schema", "release", "namespace", "kubernetes_version", "chart_sha256"
 # inputRevision to restart the Pods that read them.
 RENEWED = frozenset({
     "identitySecrets", "configMaps", "backendCredentialSecret", "backendSeedConfigMap",
+    "opaPolicyConfigMap",
     "tokenKeyStoreSecret", "envoyClientSecret", "inputRevision",
     "tokend.approvalDesk.codeMasterSecret",
     "approvalVerifier.identitySecret", "approvalVerifier.originSecret",
@@ -90,19 +91,23 @@ def lasting(values, parent=()):
     return result
 
 
-def read_images(inventory: bytes) -> tuple[str, str, dict, dict]:
-    """Return the commit, the chart digest, the image of every container and the programs of a build."""
+def read_images(inventory: bytes) -> tuple[str, str, dict, dict, dict]:
+    """Return the commit, chart digest, base containers, adapter containers, and programs of a build."""
     record = cluster_record.parse(inventory)
     try:
         commits = {record["binary_source_commit"], record["packaging_source_commit"]}
         chart = record["files"][f"tatarusgate-{record['version']}.tgz"]["sha256"]
         containers = {workload: {name: cluster_record.image_digest(image) for name, image in images.items()}
                       for workload, images in record["containers"].items()}
+        adapters = {name: cluster_record.image_digest(image)
+                    for name, image in record["security_adapter_containers"].items()}
         programs = record["programs"]
         binaries = {path[4:]: entry["sha256"] for path, entry in record["files"].items()
                     if path.startswith("bin/")}
         services = cluster_record.image_digest(record["oci_image"])
         index = cluster_record.image_digest(record["envoy_index"])
+        opa_index = cluster_record.image_digest(record["opa_index"])
+        opa_image = cluster_record.image_digest(record["opa_image"])
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError("the image inventory is not the distribution.json of a build") from error
     require(len(commits) == 1 and all(hex_value(commit, 40) for commit in commits),
@@ -113,15 +118,22 @@ def read_images(inventory: bytes) -> tuple[str, str, dict, dict]:
     require(programs == binaries, "the programs in the image inventory differ from the build's binaries")
     require(containers and all(images and None not in images.values() for images in containers.values()),
             "the image inventory lists a container without an image digest")
+    require(adapters and None not in adapters.values(),
+            "the image inventory lists a security adapter container without an image digest")
     # Both the manifest and the Pod inventory could omit the same workload. Check
     # against the build recipe, independently of anything the collector supplied.
     envoy = containers.get("gateway", {}).get("gateway")
-    require(services and envoy and services != envoy and containers == build_record.containers(services, envoy),
+    require(services and envoy and opa_image and len({services, envoy, opa_image}) == 3
+            and containers == build_record.containers(services, envoy)
+            and adapters == build_record.adapter_containers(services, opa_image),
             "the image inventory does not list the chart's exact containers and image roles")
-    require(index and index not in (services, envoy)
+    require(index and index not in (services, envoy, opa_image)
             and record["envoy_index"].partition("@")[0] == record["containers"]["gateway"]["gateway"].partition("@")[0],
             "the image inventory needs distinct Envoy index and platform image digests from the same repository")
-    return commits.pop(), chart, containers, programs
+    require(opa_index and opa_index not in (services, envoy, opa_image, index)
+            and record["opa_index"].partition("@")[0] == record["opa_image"].partition("@")[0],
+            "the image inventory needs distinct OPA index and platform image digests from the same repository")
+    return commits.pop(), chart, containers, adapters, programs
 
 
 def describe(inventory: bytes, values, nodes, release: str, namespace: str) -> bytes:
@@ -226,7 +238,7 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
             "expected the exact file that deployment_manifest.py writes")
     require(record["image_inventory_sha256"] == hashlib.sha256(inventory).hexdigest(),
             "the manifest names another image inventory")
-    commit, chart, containers, programs = read_images(inventory)
+    commit, chart, containers, adapter_containers, programs = read_images(inventory)
     require(record["chart_sha256"] == chart, "the manifest names another chart than the image inventory")
     values = record["values"]
     require(lasting(values) == values, "the values hold a null or a name that a renewal replaces")
@@ -242,7 +254,12 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError("the values are incomplete; save them with helm get values --all") from error
     require(not switched_on, f"a qualified deployment keeps {' and '.join(switched_on)} off")
-    require(images == {"services": containers["processor"]["processor"], "envoy": containers["gateway"]["gateway"]},
+    opa_index = cluster_record.image_digest(cluster_record.parse(inventory)["opa_index"])
+    allowed_opa = {adapter_containers["opa"]} if adapters else {adapter_containers["opa"], opa_index}
+    require(images.keys() == {"services", "envoy", "opa"}
+            and images["services"] == containers["processor"]["processor"]
+            and images["envoy"] == containers["gateway"]["gateway"]
+            and images["opa"] in allowed_opa,
             "the values name other images than the image inventory")
     require(hex_value(roots, 64) and hex_value(pin, 64) and positive_integer(version)
             and "0" * 64 not in (roots, pin),
@@ -260,7 +277,7 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
             "revocation drill timing requires an isolated evaluation deployment")
     require(isinstance(enabled, bool) and type(port) is int and 1024 <= port <= 65535 and port != 8443,
             "the approval Desk needs a boolean switch and a valid port distinct from the token port")
-    # What tg.roleArgs in the chart makes of these values.
+    # What tg.roleArgs and workloads.yaml in the chart make of these values.
     trusted = ["--trust-roots-sha256", roots]
     options = {
         "processor": [
@@ -268,14 +285,69 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
             ["--security-adapters", "/run/tatarus/config/" + adapters] if adapters else ["--evaluation-adapters"],
         ],
         "connector": [trusted],
+        "backend": [["--require-attribution"]],
         "tokend": [["--expected-token-port", "8443"]],
     }
+    if adapters:
+        containers = {workload: dict(roles) for workload, roles in containers.items()}
+        containers["processor"].update(adapter_containers)
+        options["opa"] = [
+            ["--server"],
+            ["--addr=unix:///run/opa/private/opa.sock"],
+            ["--unix-socket-perm=660"],
+            ["--skip-version-check"],
+            ["/run/opa/policy"],
+        ]
+        domain = values.get("trustDomain")
+        require(
+            isinstance(domain, str)
+            and 1 <= len(domain) <= 255
+            and bool(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*", domain)),
+            "invalid trustDomain for armed receipt-ledger",
+        )
+        options["receipt-ledger"] = [
+            ["serve"],
+            ["--socket", "/run/receipt-ledger/private/ledger.sock"],
+            ["--processor-uid", "10011"],
+            ["--socket-group", "12001"],
+            ["--state-dir", "/var/lib/tatarus/receipt-ledger/private"],
+            ["--trust-roots", "/run/tatarus/config/trust-roots.json"],
+            trusted,
+            ["--node-chain", "/run/tatarus/config/node-chain.json"],
+            ["--ledger-identity", f"spiffe://{domain}/ns/audit/sa/receipt-ledger"],
+        ]
     if "processorWalPkcs11Config" in values:
         signer = values["processorWalPkcs11Config"]
         require(isinstance(signer, str) and (not signer or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}", signer)),
                 "invalid processor WAL signing configuration name")
         options["processor"].append(["--node-pkcs11", "/run/tatarus/config/" + signer] if signer
                                     else ["--node-key", "/run/tatarus/identity/node.key"])
+    gc_mode = ""
+    if "grantCounter" in values:
+        gc = values["grantCounter"]
+        require(isinstance(gc, dict), "invalid grantCounter configuration")
+        gc_mode = gc.get("mode", "")
+        require(isinstance(gc_mode, str) and gc_mode in ("", "dir", "postgres"),
+                "grantCounter.mode must be empty, dir or postgres")
+        if gc_mode == "dir":
+            options["processor"].append(["--grant-counter-dir", "/var/lib/tatarus/private/grant-counters"])
+        elif gc_mode == "postgres":
+            pg_cfg = gc.get("postgresConfig", "")
+            require(isinstance(pg_cfg, str) and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", pg_cfg)),
+                    "grantCounter.postgresConfig must be a non-hidden regular file name")
+            options["processor"].append(["--grant-counter-postgres", "/run/tatarus/config/" + pg_cfg])
+    proc_cfg = values.get("processor")
+    if proc_cfg is not None:
+        require(isinstance(proc_cfg, dict), "invalid processor configuration")
+        wa = proc_cfg.get("writeAuthority")
+        if wa is not None:
+            require(isinstance(wa, dict), "invalid processor.writeAuthority configuration")
+            wa_enabled = wa.get("enabled", False)
+            require(isinstance(wa_enabled, bool), "processor.writeAuthority.enabled must be boolean")
+            if wa_enabled and not evaluation:
+                require(bool(adapters), "processor.writeAuthority requires armed security adapters")
+                require(gc_mode in ("dir", "postgres"),
+                        "processor.writeAuthority requires a durable grantCounter.mode (dir or postgres)")
     if enabled:
         options["tokend"].append(["--expected-desk-port", str(port)])
     try:
@@ -305,6 +377,8 @@ def main(argv=None) -> int:
                         help="helm get values RELEASE --namespace NAMESPACE --all -o json")
     parser.add_argument("--nodes", type=Path, required=True, help="kubectl get nodes -o json")
     parser.add_argument("--pods", type=Path, required=True, help="kubectl get pods --namespace NAMESPACE -o json")
+    parser.add_argument("--expected-manifest", type=Path,
+                        help="refuse if the installed deployment is no longer the pinned candidate")
     parser.add_argument("--release", required=True)
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--profile", choices=profile.PROFILES, default=profile.PRODUCTION,
@@ -318,6 +392,9 @@ def main(argv=None) -> int:
         # Do not describe a cluster that runs something else.
         refusals, _ = cluster_record.check_deployment(nodes, pods, check(manifest, inventory), args.profile)
         require(not refusals, "; ".join(refusals))
+        if args.expected_manifest is not None:
+            require(manifest == cluster_record.read(args.expected_manifest),
+                    "deployment candidate changed since the pinned manifest")
     except (ValueError, OSError, RecursionError) as error:
         message = str(error) if isinstance(error, ValueError) else "missing or unreadable input"
         print("Deployment manifest refused:", message, file=sys.stderr)

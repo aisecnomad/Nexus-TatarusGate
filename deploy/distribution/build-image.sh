@@ -10,11 +10,11 @@ fi
     echo "invalid source commit or timestamp" >&2
     exit 2
 }
-recipe=$(realpath "$(dirname "$0")")
-repo=$(realpath "$recipe/../..")
-bin=$(realpath "$1")
+recipe=$(realpath -- "$(dirname "$0")")
+repo=$(realpath -- "$recipe/../..")
+bin=$(realpath -- "$1")
 mkdir -p -- "$2"
-out=$(realpath "$2")
+out=$(realpath -- "$2")
 version=0.1.0-pre.1a.1
 base_image="gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd"
 tag="ghcr.io/aisecnomad/tatarusgate:$version"
@@ -136,10 +136,21 @@ with tarfile.open(sys.argv[2], "r") as outer:
     payload_layer = manifest[0]["Layers"][-1]
     actual = {}
     with tarfile.open(fileobj=outer.extractfile(payload_layer), mode="r:*") as layer:
+        import posixpath
         for member in layer.getmembers():
-            if member.isfile():
-                name = member.name.lstrip("./")
-                actual[name] = hashlib.sha256(layer.extractfile(member).read()).hexdigest()
+            raw_name = member.name
+            if raw_name.startswith("/") or ".." in raw_name.split("/"):
+                raise SystemExit(f"unsafe path in image payload layer: {raw_name!r}")
+            name = posixpath.normpath(raw_name)
+            if any(part.startswith(".wh.") for part in name.split("/")):
+                raise SystemExit(f"unexpected whiteout in image payload layer: {raw_name!r}")
+            if member.isdir():
+                continue
+            if not member.isfile():
+                raise SystemExit(f"non-regular member in image payload layer: {raw_name!r}")
+            if name in actual:
+                raise SystemExit(f"duplicate member in image payload layer: {name!r}")
+            actual[name] = hashlib.sha256(layer.extractfile(member).read()).hexdigest()
 
 if actual != expected:
     raise SystemExit(f"image payload layer mismatch: expected {sorted(expected)}, got {sorted(actual)}")

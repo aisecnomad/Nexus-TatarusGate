@@ -193,6 +193,183 @@ def decode_envelope(raw: bytes, refusals: list[str]) -> dict[str, Any] | None:
     return statement
 
 
+FULCIO_OID_RUNNER_ENV = "1.3.6.1.4.1.57264.1.11"
+FULCIO_OID_REPO_ID = "1.3.6.1.4.1.57264.1.15"
+FULCIO_OID_OWNER_ID = "1.3.6.1.4.1.57264.1.17"
+
+
+def _der_read(buf: bytes, offset: int) -> tuple[int, bytes, int]:
+    if offset + 2 > len(buf):
+        raise ValueError("truncated ASN.1 DER element")
+    tag = buf[offset]
+    first = buf[offset + 1]
+    pos = offset + 2
+    if first < 0x80:
+        length = first
+    else:
+        num = first & 0x7F
+        if not 1 <= num <= 4 or pos + num > len(buf):
+            raise ValueError("invalid ASN.1 DER length")
+        if buf[pos] == 0:
+            raise ValueError("non-minimal ASN.1 DER length")
+        length = int.from_bytes(buf[pos : pos + num], "big")
+        if length < 0x80:
+            raise ValueError("non-minimal ASN.1 DER length")
+        pos += num
+    end = pos + length
+    if end > len(buf):
+        raise ValueError("ASN.1 DER element overflows buffer")
+    return tag, buf[pos:end], end
+
+
+def _der_decode_oid(raw: bytes) -> str:
+    if not raw:
+        raise ValueError("empty ASN.1 OID")
+    first = raw[0]
+    if first < 80:
+        arcs = [first // 40, first % 40]
+    else:
+        arcs = [2, first - 80]
+    pos = 1
+    while pos < len(raw):
+        if raw[pos] == 0x80:
+            raise ValueError("non-minimal ASN.1 OID arc")
+        arc = 0
+        while True:
+            if pos >= len(raw):
+                raise ValueError("truncated ASN.1 OID arc")
+            byte = raw[pos]
+            pos += 1
+            arc = (arc << 7) | (byte & 0x7F)
+            if not (byte & 0x80):
+                break
+        arcs.append(arc)
+    return ".".join(str(a) for a in arcs)
+
+
+def extract_x509_extensions(der: bytes) -> dict[str, bytes]:
+    """Parse X.509v3 extensions from a DER-encoded certificate without external dependencies."""
+    tag, cert_body, end = _der_read(der, 0)
+    if tag != 0x30 or end != len(der):
+        raise ValueError("certificate must be a single DER SEQUENCE")
+    tag, tbs, _ = _der_read(cert_body, 0)
+    if tag != 0x30:
+        raise ValueError("tbsCertificate must be a DER SEQUENCE")
+    pos = 0
+    tag, _, next_pos = _der_read(tbs, pos)
+    if tag == 0xA0:
+        pos = next_pos
+    # serialNumber (INTEGER), signature (SEQ), issuer (SEQ), validity (SEQ), subject (SEQ), spki (SEQ)
+    for expected_tag in (0x02, 0x30, 0x30, 0x30, 0x30, 0x30):
+        tag, _, pos = _der_read(tbs, pos)
+        if tag != expected_tag:
+            raise ValueError("unexpected tbsCertificate field structure")
+    extensions: dict[str, bytes] = {}
+    while pos < len(tbs):
+        tag, body, pos = _der_read(tbs, pos)
+        if tag in (0x81, 0x82):
+            continue
+        if tag != 0xA3:
+            raise ValueError("unexpected trailing tbsCertificate tag")
+        seq_tag, ext_seq, seq_end = _der_read(body, 0)
+        if seq_tag != 0x30 or seq_end != len(body):
+            raise ValueError("malformed X.509 extensions sequence")
+        epos = 0
+        while epos < len(ext_seq):
+            etag, ebody, epos = _der_read(ext_seq, epos)
+            if etag != 0x30:
+                raise ValueError("malformed X.509 extension entry")
+            otag, oraw, inner = _der_read(ebody, 0)
+            if otag != 0x06:
+                raise ValueError("X.509 extension missing OID")
+            oid = _der_decode_oid(oraw)
+            if oid in extensions:
+                raise ValueError(f"duplicate X.509 extension OID {oid}")
+            vtag, vraw, inner = _der_read(ebody, inner)
+            if vtag == 0x01:  # optional critical BOOLEAN
+                vtag, vraw, inner = _der_read(ebody, inner)
+            if vtag != 0x04 or inner != len(ebody):
+                raise ValueError("X.509 extension missing OCTET STRING value")
+            extensions[oid] = vraw
+        break
+    return extensions
+
+
+def _decode_fulcio_utf8_ext(raw: bytes) -> str:
+    tag, inner, end = _der_read(raw, 0)
+    if tag != 0x0C or end != len(raw):
+        raise ValueError("Fulcio extension must be a DER UTF8String")
+    return inner.decode("utf-8")
+
+
+def verify_sigstore_blob_bundle(
+    data: dict[str, Any],
+    *,
+    repository_id: str,
+    owner_id: str,
+    require_github_hosted: bool = True,
+) -> None:
+    """Validate Sigstore v0.3 blob bundle structure, Rekor inclusion proof, and immutable Fulcio OIDs."""
+    if (
+        not isinstance(data, dict)
+        or data.get("mediaType") != BUNDLE_TYPE
+        or "dsseEnvelope" in data
+        or not isinstance(data.get("messageSignature"), dict)
+    ):
+        raise ValueError("expected a Sigstore v0.3 blob signature bundle")
+    vm = data.get("verificationMaterial")
+    if not isinstance(vm, dict):
+        raise ValueError("Sigstore bundle missing verificationMaterial")
+    tlog = vm.get("tlogEntries")
+    if not isinstance(tlog, list) or not tlog:
+        raise ValueError("Sigstore bundle missing Rekor transparency log entry")
+    has_proof = False
+    for entry in tlog:
+        if not isinstance(entry, dict):
+            raise ValueError("malformed Rekor tlogEntry")
+        proof = entry.get("inclusionProof")
+        if isinstance(proof, dict):
+            cp = proof.get("checkpoint")
+            if (
+                isinstance(proof.get("rootHash"), str)
+                and proof["rootHash"]
+                and isinstance(proof.get("hashes"), list)
+                and isinstance(cp, dict)
+                and isinstance(cp.get("envelope"), str)
+                and cp["envelope"].strip()
+            ):
+                has_proof = True
+    if not has_proof:
+        raise ValueError("Sigstore bundle missing Rekor inclusionProof with checkpoint")
+    cert_raw_b64: str | None = None
+    cert_obj = vm.get("certificate")
+    if isinstance(cert_obj, dict) and isinstance(cert_obj.get("rawBytes"), str):
+        cert_raw_b64 = cert_obj["rawBytes"]
+    else:
+        chain = vm.get("x509CertificateChain")
+        if isinstance(chain, dict) and isinstance(chain.get("certificates"), list) and chain["certificates"]:
+            leaf = chain["certificates"][0]
+            if isinstance(leaf, dict) and isinstance(leaf.get("rawBytes"), str):
+                cert_raw_b64 = leaf["rawBytes"]
+    if not cert_raw_b64:
+        raise ValueError("Sigstore bundle missing Fulcio leaf certificate")
+    try:
+        cert_der = base64.b64decode(cert_raw_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Sigstore bundle leaf certificate is not valid base64") from exc
+    exts = extract_x509_extensions(cert_der)
+    for oid, expected_val, label in (
+        (FULCIO_OID_REPO_ID, repository_id, "repository_id"),
+        (FULCIO_OID_OWNER_ID, owner_id, "owner_id"),
+        *(([(FULCIO_OID_RUNNER_ENV, "github-hosted", "runner_environment")] if require_github_hosted else [])),
+    ):
+        if oid not in exts:
+            raise ValueError(f"Fulcio certificate missing required extension {label} ({oid})")
+        actual = _decode_fulcio_utf8_ext(exts[oid])
+        if actual != expected_val:
+            raise ValueError(f"Fulcio certificate {label} is {actual!r}, expected {expected_val!r}")
+
+
 def check_statement(
     statement: dict[str, Any],
     lock: dict[str, str],

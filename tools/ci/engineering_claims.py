@@ -163,6 +163,8 @@ FIXTURES = (
     "deploy/rehearsal/commission/test_claim_delegation.py",
     "deploy/rehearsal/commission/test_claim_floor.py",
     "deploy/rehearsal/commission/test_claim_policy.py",
+    "deploy/rehearsal/commission/test_claim_private.py",
+    "deploy/rehearsal/commission/test_private_observations.py",
     "deploy/rehearsal/commission/test_claim_publication.py",
     "deploy/rehearsal/commission/test_claim_review.py",
     "deploy/rehearsal/commission/test_claim_installation.py",
@@ -171,6 +173,8 @@ FIXTURES = (
     "deploy/rehearsal/commission/test_qualify_revocation.py",
     "deploy/rehearsal/commission/test_qualify_claim_client.py",
     "deploy/rehearsal/commission/test_qualify_claims.py",
+    "deploy/rehearsal/commission/test_write_image.py",
+    "deploy/rehearsal/commission/test_write_pilot.py",
 )
 
 

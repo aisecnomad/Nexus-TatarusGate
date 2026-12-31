@@ -1,8 +1,9 @@
 //! Open a token and implement [`KeyManager`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
 use cryptoki::mechanism::{Mechanism, MechanismType};
@@ -10,9 +11,10 @@ use cryptoki::object::{Attribute, KeyType, ObjectClass, ObjectHandle};
 use cryptoki::session::{Session, SessionState, UserType};
 use cryptoki::types::{AuthPin, Ulong};
 use tatarus_core::{KeyCustody, SpiffeId};
+use tatarus_crypto::random::random_array;
 use tatarus_crypto::{
     AccessPolicy, DerivationMaster, KeyManager, KeyManagerError, PublicKey, RootKeyClass, Secret,
-    frame_fields, normalize_s_low_p256, sha256,
+    constant_time_eq, frame_fields, normalize_s_low_p256, sha256,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -356,16 +358,21 @@ pub(crate) fn open_session(
         SessionMode::WalSigner => Some(MechanismType::EDDSA),
         SessionMode::Checkpoint => Some(MechanismType::ECDSA),
     };
+    // cryptoki decodes CK_TOKEN_INFO's label with from_utf8_lossy.
+    // Never select a token through a replacement for invalid bytes.
+    if token_label.is_empty() || token_label.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(Pkcs11Error::InvalidLabel);
+    }
     if required_mechanism.is_some() {
         validate_label(token_label, 32)?;
-        // cryptoki decodes CK_TOKEN_INFO's label with from_utf8_lossy.
-        // Never select a token through a replacement for invalid bytes.
-        if token_label.contains(char::REPLACEMENT_CHARACTER) {
-            return Err(Pkcs11Error::InvalidLabel);
-        }
     }
     let pin = read_pin_file(pin_file)?;
     let module = check_module(module)?;
+    // PKCS#11 `C_Initialize` is not thread-safe in modules such as SoftHSMv2
+    // because internal locking is bootstrapped inside `C_Initialize` itself.
+    // Serialize module initialization, slot discovery, session open, login,
+    // and process-wide PIN verification under one process mutex.
+    let mut ledger = pin_ledger()?.lock().map_err(|_| Pkcs11Error::Token)?;
     let pkcs11 = Pkcs11::new(&module).map_err(|_| Pkcs11Error::Token)?;
     match pkcs11.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
         Ok(()) => {}
@@ -394,22 +401,18 @@ pub(crate) fn open_session(
             if matched.is_some() {
                 return Err(Pkcs11Error::TokenAmbiguous);
             }
-            matched = Some(slot);
+            matched = Some((slot, info.serial_number().trim().to_owned()));
         }
     }
-    let slot = matched.ok_or(Pkcs11Error::TokenMissing)?;
+    let matched = matched.ok_or(Pkcs11Error::TokenMissing)?;
+    let (slot, serial) = matched;
     let hardware = pkcs11
         .get_slot_info(slot)
         .map_err(|_| Pkcs11Error::Token)?
         .hardware_slot();
-    let custody = if hardware {
-        KeyCustody::Hardware
-    } else {
-        KeyCustody::Evaluation
-    };
     // Check both the selected slot and the operation before sending a
     // PIN. A hardware slot can advertise a software mechanism.
-    if let Some(mechanism) = required_mechanism {
+    let custody = if let Some(mechanism) = required_mechanism {
         if !hardware {
             return Err(Pkcs11Error::HardwareRequired);
         }
@@ -419,7 +422,23 @@ pub(crate) fn open_session(
         if !info.hardware() || !info.sign() {
             return Err(Pkcs11Error::HardwareRequired);
         }
-    }
+        KeyCustody::Hardware
+    } else if hardware {
+        let mechanisms_hw = [MechanismType::ECDSA, MechanismType::SHA256_HMAC]
+            .into_iter()
+            .all(|mechanism| {
+                pkcs11
+                    .get_mechanism_info(slot, mechanism)
+                    .is_ok_and(|info| info.hardware() && info.sign())
+            });
+        if mechanisms_hw {
+            KeyCustody::Hardware
+        } else {
+            KeyCustody::Evaluation
+        }
+    } else {
+        KeyCustody::Evaluation
+    };
     let read_write = mode == SessionMode::Provision;
     let session = if read_write {
         pkcs11.open_rw_session(slot)
@@ -432,12 +451,16 @@ pub(crate) fn open_session(
         UserType::User,
         Some(&AuthPin::new(pin_text.to_owned().into_boxed_str())),
     ) {
-        Ok(()) => {}
-        // Login state is per application. A second manager in this process
-        // finds the user already logged in, and that is the state it needs.
-        Err(cryptoki::error::Error::Pkcs11(cryptoki::error::RvError::UserAlreadyLoggedIn, _)) => {}
+        Ok(()) => record_session_pin(&mut ledger, &module, slot, &serial, pin.as_slice()),
+        // Login state is per application. A second manager in this process may
+        // reuse the logged-in token only when its configured PIN matches the
+        // one that authenticated this token slot.
+        Err(cryptoki::error::Error::Pkcs11(cryptoki::error::RvError::UserAlreadyLoggedIn, _)) => {
+            verify_session_pin(&ledger, &module, slot, &serial, pin.as_slice())?;
+        }
         Err(_) => return Err(Pkcs11Error::Token),
     }
+    drop(ledger);
     let logged_in = session.get_session_info().map_err(|_| Pkcs11Error::Token)?;
     let required = if read_write {
         SessionState::RwUser
@@ -448,6 +471,76 @@ pub(crate) fn open_session(
         return Err(Pkcs11Error::Token);
     }
     Ok((pkcs11, session, custody))
+}
+
+struct PinLedger {
+    key: [u8; 32],
+    pins: BTreeMap<(PathBuf, u64, String), [u8; 32]>,
+}
+
+fn pin_ledger() -> Result<&'static Mutex<PinLedger>, Pkcs11Error> {
+    static LEDGER: OnceLock<Mutex<PinLedger>> = OnceLock::new();
+    if let Some(ledger) = LEDGER.get() {
+        return Ok(ledger);
+    }
+    let key = random_array::<32>().map_err(|_| Pkcs11Error::Token)?;
+    Ok(LEDGER.get_or_init(|| {
+        Mutex::new(PinLedger {
+            key,
+            pins: BTreeMap::new(),
+        })
+    }))
+}
+
+fn slot_pin_mac(
+    key: &[u8; 32],
+    module: &Path,
+    slot: cryptoki::slot::Slot,
+    serial: &str,
+    pin: &[u8],
+) -> [u8; 32] {
+    let slot_bytes = slot.id().to_le_bytes();
+    let module_bytes = module.as_os_str().as_encoded_bytes();
+    let framed = Zeroizing::new(frame_fields(&[
+        b"tatarusgate-pkcs11-pin-v1\n",
+        key,
+        module_bytes,
+        &slot_bytes,
+        serial.as_bytes(),
+        pin,
+    ]));
+    *sha256(&framed).as_bytes()
+}
+
+fn record_session_pin(
+    ledger: &mut PinLedger,
+    module: &Path,
+    slot: cryptoki::slot::Slot,
+    serial: &str,
+    pin: &[u8],
+) {
+    let mac = slot_pin_mac(&ledger.key, module, slot, serial, pin);
+    ledger
+        .pins
+        .insert((module.to_path_buf(), slot.id(), serial.to_owned()), mac);
+}
+
+fn verify_session_pin(
+    ledger: &PinLedger,
+    module: &Path,
+    slot: cryptoki::slot::Slot,
+    serial: &str,
+    pin: &[u8],
+) -> Result<(), Pkcs11Error> {
+    let mac = slot_pin_mac(&ledger.key, module, slot, serial, pin);
+    let expected = ledger
+        .pins
+        .get(&(module.to_path_buf(), slot.id(), serial.to_owned()))
+        .ok_or(Pkcs11Error::Token)?;
+    if !constant_time_eq(expected, &mac) {
+        return Err(Pkcs11Error::Token);
+    }
+    Ok(())
 }
 
 fn check_module(path: &Path) -> Result<PathBuf, Pkcs11Error> {

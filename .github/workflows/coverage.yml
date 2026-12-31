@@ -1,6 +1,7 @@
 # Measure the candidate and compare it to the coverage policy at the PR base.
-# If the baseline is still being bootstrapped, measure its pinned source on
-# the same runner. Compare the exports on a separate runner.
+# If the baseline is still being bootstrapped, measure its pinned reference on
+# a separate isolated runner that never executes untrusted PR code. Compare the
+# exports on a separate runner.
 name: Coverage
 
 on:
@@ -53,10 +54,10 @@ env:
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
 jobs:
-  measure:
-    name: Measure workspace line coverage
+  plan:
+    name: Plan coverage baseline
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 10
     outputs:
       reference_commit: ${{ steps.plan.outputs.reference_commit }}
     steps:
@@ -78,8 +79,21 @@ jobs:
             *) echo "Unexpected coverage reference. Review the bootstrap pin." >&2
                exit 1 ;;
           esac
+
+  measure_reference:
+    name: Measure locked bootstrap reference
+    needs: plan
+    if: needs.plan.outputs.reference_commit != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out the coverage policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COVERAGE_POLICY_REF }}
+          persist-credentials: false
+          path: policy
       - name: Check out the pinned bootstrap revision
-        if: steps.plan.outputs.reference_commit != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: a8fd328fadc1c26e64d8b655e9a9ecadd195d90a
@@ -98,17 +112,46 @@ jobs:
         working-directory: policy
         run: bash tools/ci/fetch_cargo_llvm_cov.sh "$RUNNER_TEMP/cargo-llvm-cov"
       - name: Measure the locked bootstrap reference
-        if: steps.plan.outputs.reference_commit != ''
         env:
-          EXPECTED: ${{ steps.plan.outputs.reference_commit }}
+          EXPECTED: ${{ needs.plan.outputs.reference_commit }}
         working-directory: reference
         run: |
           set -euo pipefail
           unset NETWORK RUST_LOG LOG_FORMAT
           test "$(git rev-parse HEAD)" = "$EXPECTED"
           "$RUNNER_TEMP/cargo-llvm-cov/cargo-llvm-cov" llvm-cov --workspace --locked --json --output-path "$GITHUB_WORKSPACE/coverage-reference.json"
-          # Reclaim instrumented targets before building the candidate.
-          cargo clean --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: coverage-reference-json
+          path: coverage-reference.json
+          if-no-files-found: error
+          retention-days: 30
+
+  measure:
+    name: Measure workspace line coverage
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out the coverage policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COVERAGE_POLICY_REF }}
+          persist-credentials: false
+          path: policy
+      - name: Install the reviewed toolchain
+        run: |
+          set -euo pipefail
+          rustup_home="$RUNNER_TEMP/coverage-rustup"
+          mkdir -m 700 "$rustup_home"
+          printf 'RUSTUP_HOME=%s\n' "$rustup_home" >> "$GITHUB_ENV"
+          export RUSTUP_HOME="$rustup_home"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component llvm-tools-preview --no-self-update
+          cargo --version
+      - name: Fetch the pinned cargo-llvm-cov and verify its checksum
+        working-directory: policy
+        run: bash tools/ci/fetch_cargo_llvm_cov.sh "$RUNNER_TEMP/cargo-llvm-cov"
       - name: Check out the candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -127,17 +170,11 @@ jobs:
           path: coverage-full.json
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() && steps.plan.outputs.reference_commit != '' }}
-        with:
-          name: coverage-reference-json
-          path: coverage-reference.json
-          if-no-files-found: error
-          retention-days: 30
 
   compare:
     name: Workspace line coverage
-    needs: measure
+    needs: [plan, measure_reference, measure]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.measure.result == 'success' && (needs.measure_reference.result == 'success' || needs.measure_reference.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -152,13 +189,13 @@ jobs:
           name: coverage-json
           path: ${{ runner.temp }}/coverage/current
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.measure.outputs.reference_commit != ''
+        if: needs.plan.outputs.reference_commit != ''
         with:
           name: coverage-reference-json
           path: ${{ runner.temp }}/coverage/reference
       - name: Compare against the reviewed baseline
         env:
-          REFERENCE: ${{ needs.measure.outputs.reference_commit }}
+          REFERENCE: ${{ needs.plan.outputs.reference_commit }}
         working-directory: policy
         run: |
           set -euo pipefail

@@ -40,10 +40,106 @@ kind or loopback runs are rehearsals unless the checker is invoked with
 The [commissioning runner](../../deploy/rehearsal/commission/README.md)
 uses the test-environment checker for RC-2 and then RC-3 during distribution
 CI. Review the public `policy-review.json` for the exact run and candidate.
-Check the installed floor against the candidate, both index digests and the
-matching cluster, deployment and program identities. Keep results for
-different installations separate. The runner leaves release authorization
-false. The complete qualification still requires the following procedure.
+The runner writes each measured capture and a machine proposal
+(`tatarus.machine-proposal.v1`, `producer` `ci-collector`, `status`
+`proposed`). That proposal is not a reviewer index. `qualify_1a.py` accepts
+only a file named `RC-2` or `RC-3` with schema `tatarus.release-evidence.v1`
+and a passing result. Copying the proposal onto that name fails the checker.
+
+Two maintainers review the capture, the proposal digests, the installed
+floor, and the matching cluster, deployment and program identities. After
+both accept the same candidate, they write the reviewer index described in
+[Check Release 1a observations](qualify-release-1a.md#files-in-proofs).
+Keep results for different installations separate. The runner leaves
+release authorization false and does not edit `acceptance.json`. The
+complete qualification still requires the following procedure.
+
+### Retain a private reviewer copy
+
+CI exercises the private verifier in disposable storage and uploads only
+the existing public reports. To retain sources, a local operator runs a
+fresh installation using the [commissioning prerequisites](../../deploy/rehearsal/commission/README.md#run-the-three-node-kind-check).
+Start at the root of the clean candidate checkout. Independently verify
+the distribution and its source commit. Set `DIST` to its absolute path
+and `VAULT` to approved encrypted storage outside any checkout and the
+distribution. The operator must own the parent directory with mode 0700.
+Use a new destination for each attempt. The collector refuses CI and
+symlinked paths.
+
+```bash
+umask 077
+COMMIT=$(git rev-parse HEAD)
+DIR="$VAULT/review-$COMMIT"
+python3 -I -B deploy/rehearsal/commission/kind_read.py "$DIST" \
+  --report "$VAULT/read-$COMMIT.json" --private-review-dir "$DIR"
+```
+
+On success, send both maintainers the commit and printed manifest SHA-256
+over an authenticated channel separate from the files. Preserve the
+sanitized receipt alongside the directory. Treat the entire directory as
+private. It contains cluster inventories, Helm settings, transaction and
+token identifiers, policy decisions and counterexamples. Never upload it
+to GitHub or include it in the distribution. Restrict access and delete
+incomplete copies and expired evidence under the test retention policy.
+A failed run, a partial directory or a digest taken from the copy itself
+cannot establish provenance.
+
+Each maintainer uses a separate owner-only copy (0700 directories, 0600
+regular files) and runs this command from the trusted checkout root.
+Supply the authenticated commit and digest independently.
+
+```bash
+python3 -I -B deploy/rehearsal/commission/claim_private.py "$DIR" \
+  --commit "$COMMIT" --manifest-sha256 "$PIN"
+```
+
+Check the deployment, distribution and audit digests against the observed
+installation and receipt. The verifier reconstructs RC-2 and then RC-3,
+checks both `operator-collector` proposals and binds the RC-8 recording
+to the same transaction. The WAL listing contains rows verified by the
+in-cluster auditor. It carries no signatures. Review the original run,
+the auditor's verification and connector conformance separately. A copy
+alone cannot establish how a control ran or who controlled the keys.
+
+Keep the verified directory unchanged. In a separate fresh private
+`PROOFS` directory, copy `cluster`, `cluster.nodes`, `cluster.pods`,
+`RC-2.capture` and `RC-3.capture` byte for byte. Verify the copies against
+the authenticated manifest. Only after both maintainers accept RC-2 and
+write its index, check that claim. Repeat for RC-3 after its own review.
+
+```bash
+python3 -I -B tools/traceability/qualify_1a.py --profile test-environment \
+  --commit "$COMMIT" --environment kind-test-environment --proofs "$PROOFS" \
+  --deployment "$DIR/deployment.json" --image-inventory "$DIR/distribution.json" \
+  --claim RC-2
+```
+
+For the [RC-8 replay](#review-the-rc-8-publication-exercise), set `ROOTS`,
+`CURRENT` and `CORPUS` to the retained `publication-trust-roots.json`,
+`publication-predecessor.dsse` and `publication-corpus.json`. Check their
+pins against the authenticated manifest and observed run. Use the verified
+packaged CLI's `review` command with `"$DIR/publication-successor.dsse"`.
+Privately compare its output with `publication-review.json` during the
+three-hour validity window of the rehearsal signers. The Python verifier
+checks byte bindings only. Neither check supplies independent custody.
+The rehearsal produces no RC-8 capture or reviewer index.
+
+## Interpret the write pilot receipt
+
+After the RC-8 publication exercise, the distribution job runs an
+[isolated write pilot](../../deploy/rehearsal/commission/README.md#run-the-isolated-write-pilot)
+in a separate Pod on the same cluster. Check that `approved-write-pilot.json`
+and `policy-review.json` agree on the candidate and connector. The test
+uses the packaged connector and backend, synthetic identities, a simulated
+WebAuthn client and in-process WAL transport. It exercises a real commit
+to a disposable record store, replay refusal, process recovery and retraction.
+After restart, the backend arrival must match the operation, request digest,
+transaction, destination and authenticated gateway. Retraction must leave the
+original arrival intact. Treat unavailable history as inconclusive. To detect
+offline truncation across restarts, retain a trusted head separately.
+Keep that receipt separate from deployed claim captures. The commissioned
+read service stays read-only. A formal annotation requires the chart route,
+the human ceremony and the independent observations below.
 
 ## Ordered steps
 
@@ -98,11 +194,13 @@ false. The complete qualification still requires the following procedure.
    RC-6 observations and in the RC-10 plan before fixing its digest. The
    commissioned fixture runs a read. The write cases require a separate
    approval pilot and a configured test deployment. Leave those claims open
-   until their full path has run. Keep failed runs. The pilot needs OPA and
-   the receipt ledger beside the processor, and the
-   [cluster record](qualify-release-1a.md#the-cluster-record) refuses those
-   containers today ([limit QL-4](../kernel/known-limits.md#release-artifacts-and-qualification)),
-   so no claim can count from such a deployment yet.
+   until their full path has run. Keep failed runs. The
+   [cluster record](qualify-release-1a.md#the-cluster-record) can verify OPA
+   and receipt-ledger sidecars for a deployment with `securityAdaptersConfig`
+   ([QL-4](../kernel/known-limits.md#release-artifacts-and-qualification)).
+   The default commissioning floor check still requires a single processor
+   container. Retain a separate inventory and verify the mounted floor on the
+   actual deployment with both sidecars before claiming that route.
 
    If the pilot accepts Envoy traffic from a separate Pod, pass
    `--test-environment-approval-listen` and set `--listen` to the specific
@@ -195,8 +293,8 @@ the release register. The isolated processor flag
 `--test-environment-publication-check` records the digests of the two
 canonical policy inputs for a single authenticated tool list. Only
 `get_record` is visible. The runner joins the observation to the audited
-transaction, discards the transaction identifier and saves the two input
-digests and decisions. The CLI reconstructs the two public fixture inputs
+transaction and keeps the transaction identifier out of public reports.
+The CLI reconstructs the two public fixture inputs
 and verifies both digests before replay. This small corpus covers the
 commissioned tool list only.
 
@@ -236,8 +334,9 @@ signatures cover the successor document. Retain the predecessor, reviewed
 corpus, pins, counterexamples and signer custody evidence separately.
 
 The automated runner uses two disposable policy signer identities under
-one administrator. Only the digests and public review summary survive that
-run. Both keys stay outside the Pods. This is a rehearsal under
+one administrator. Only the digests and public review summary survive a
+CI run. Both keys stay outside the Pods and the private reviewer copy.
+This is a rehearsal under
 [QL-11](../kernel/known-limits.md#release-artifacts-and-qualification).
 An operator recording RC-8 must retain the signed material and show how
 the two signers exercised independent control. No exercise here authorizes

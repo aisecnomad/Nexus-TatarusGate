@@ -27,7 +27,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from reference_rig import hex_value, object_members, percentiles, read_measurement, require
+from reference_rig import hex_value, percentiles, read_measurement, require
 
 ROOT = Path(__file__).resolve().parents[2]
 LEGACY_SCHEMA = "tatarus.gateway-benchmark.v1"

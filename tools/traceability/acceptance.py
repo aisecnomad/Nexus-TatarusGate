@@ -249,7 +249,8 @@ def report(
     }
 
 
-def load() -> dict:
+def load_with_register() -> tuple[dict, list[dict], list[dict]]:
+    """Return the dashboard and the exact requirements and evidence used to build it."""
     matrix = json.loads(MATRIX.read_text(encoding="utf-8"), object_pairs_hook=unique)
     states = contract((DOCS / "release-contract.md").read_text(encoding="utf-8"))
     if states.keys() != set(RELEASE_1A):
@@ -268,7 +269,11 @@ def load() -> dict:
         raise ValueError(errors[0])
     output = report(matrix, states, reqs, data["evidence"])
     output["deferred_qualification"] = deferred_qualification(reqs)
-    return output
+    return output, reqs, data["evidence"]
+
+
+def load() -> dict:
+    return load_with_register()[0]
 
 
 if __name__ == "__main__":

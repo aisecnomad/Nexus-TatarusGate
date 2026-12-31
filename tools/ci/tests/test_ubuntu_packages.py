@@ -1,7 +1,6 @@
 """Verify the runner's APT invocation without sudo, network or package installs."""
 
 from pathlib import Path
-import os
 import subprocess
 import tempfile
 import unittest

@@ -72,8 +72,22 @@ def run_url(revision):
 class InstalledReview:
     """Own one private inventory. Only validated fixed-shape data enters the summary."""
 
-    def __init__(self, distribution, revision, image, chart_sha256, distribution_sha256):
-        self.url = run_url(revision)
+    producer = "ci-collector"
+
+    def __init__(self, distribution, revision, image, chart_sha256, distribution_sha256, *,
+                 sources=None, operator=False):
+        self.sources = sources
+        if operator:
+            if (sources is None or "GITHUB_ACTIONS" in os.environ or "CI" in os.environ
+                    or not re.fullmatch("[0-9a-f]{40}", revision)
+                    or platform.machine() != "x86_64" or sys.platform != "linux"):
+                raise RuntimeError("expected a local Linux amd64 operator run")
+            self.producer = "operator-collector"
+            # The checker's transient index refers only to the source revision.
+            # The two reviewers independently supply the authenticated evidence URL.
+            self.url = f"https://github.com/aisecnomad/Nexus-TatarusGate/commit/{revision}"
+        else:
+            self.url = run_url(revision)
         self.distribution = distribution
         self.build = {"source_commit": revision, "service_image": image, "chart_sha256": chart_sha256,
                       "distribution_sha256": distribution_sha256}
@@ -90,7 +104,8 @@ class InstalledReview:
         self.proofs.mkdir(mode=0o700)
         # The build pins are known before any read. Do not infer a successful
         # call or award a claim from a healthy installation.
-        self.before, self.deployment = claim_installation.snapshot(kube, fixture, self.distribution, self.build)
+        self.before, self.deployment = claim_installation.snapshot(
+            kube, fixture, self.distribution, self.build, source=self.sources.before if self.sources else None)
         self.candidate = {"commit": self.build["source_commit"], "deployment_sha256": self.deployment.sha256,
                           "environment": qualify_kind.ENVIRONMENT}
         command = qualify_kind.cluster_kube(fixture.parent / "kubeconfig", kube[4])
@@ -108,7 +123,11 @@ class InstalledReview:
         self._check("RC-2", policy_observations(receipt, response),
                     "One three-node kind installation. Signed Cedar floor, permitted read, classified annotation "
                     "denied at gate 5 and evaluation error denied at gate 5. Only one signed dispatch on all replicas.")
-        delegation = claim_delegation.collect(kube, fixture, response["parent"], self.records, response["txn"])
+        if self.sources:
+            self.sources.record_policy(receipt, response)
+        delegation = claim_delegation.collect(
+            kube, fixture, response["parent"], self.records, response["txn"],
+            source=self.sources.delegation if self.sources else None)
         self._check("RC-3", delegation,
                     "One verified root and connector exchange. The issuer rejected a second audience, wider scope "
                     "and a later expiry on unsigned copies of that exchange. The connector rejected a wrong key.")
@@ -119,13 +138,16 @@ class InstalledReview:
         import claim_publication
 
         self.publication = claim_publication.rehearse(
-            kube, fixture, self.distribution, self.deployment, receipt, response["txn"], self.predecessor)
-        if claim_installation.snapshot(kube, fixture, self.distribution, self.build) != (after, deployment):
+            kube, fixture, self.distribution, self.deployment, receipt, response["txn"], self.predecessor,
+            source=self.sources.publication if self.sources else None)
+        final = claim_installation.snapshot(
+            kube, fixture, self.distribution, self.build, source=self.sources.after if self.sources else None)
+        if final != (after, deployment):
             raise RuntimeError("installed workload changed during publication checks")
 
     def _check(self, claim, observations, conditions):
         report = claim_review.review(self.proofs, self.candidate, self.deployment, claim, observations,
-                                     evidence_url=self.url, conditions=conditions)
+                                     evidence_url=self.url, conditions=conditions, producer=self.producer)
         self.reports.append(report)
 
     def recheck(self):
@@ -133,21 +155,32 @@ class InstalledReview:
         expected = ("RC-2", "RC-3")
         if tuple(r["claim"] for r in self.reports) != expected:
             raise ValueError("expected the policy and delegation checks in order")
-        result = claim_review.checker.collect(self.proofs, self.candidate, self.deployment, selected=expected,
-                                              qualification=claim_review.PROFILE)
-        if (result["reports_sha256"] != {r["claim"]: r["index_sha256"] for r in self.reports}
-                or result["release_authorized"] is not False
-                or any(result["cluster"]["record_sha256"] != r["cluster"]["record_sha256"]
-                       or result["results"][r["claim"]] != r["index"]["result"] for r in self.reports)):
-            raise ValueError("the deployment review changed during the drill")
-
+        if any(os.path.lexists(self.proofs / claim) for claim in expected):
+            raise ValueError("collector must not publish a reviewer index")
         for report in self.reports:
             claim = report["claim"]
-            index, _ = claim_review.checker.document(self.proofs / claim, report["index_sha256"])
-            capture, _ = claim_review.checker.document(self.proofs / (claim + ".capture"), index["capture_sha256"])
-            if (index != report["index"] or index["capture_sha256"] != report["capture_sha256"]
-                    or capture["observations"] != report["observations"]):
+            proposal, _ = claim_review.checker.document(self.proofs / (claim + ".proposal"),
+                                                        report["proposal_sha256"])
+            capture, _ = claim_review.checker.document(self.proofs / (claim + ".capture"),
+                                                       report["capture_sha256"])
+            record, _ = claim_review.checker.document(self.proofs / "cluster", report["cluster"]["record_sha256"])
+            if (proposal != report["proposal"] or proposal["capture_sha256"] != report["capture_sha256"]
+                    or report.get("candidate") != self.candidate
+                    or report.get("profile") != claim_review.PROFILE
+                    or report.get("release_authorized") is not False
+                    or proposal.get("schema") != claim_review.PROPOSAL_SCHEMA
+                    or proposal.get("producer") != self.producer or proposal.get("status") != "proposed"
+                    or proposal.get("claim") != claim
+                    or proposal.get("profile") != claim_review.PROFILE
+                    or proposal.get("candidate") != self.candidate
+                    or set(proposal) != claim_review.PROPOSAL_FIELDS
+                    or proposal.get("release_authorized") is not False
+                    or capture["observations"] != report["observations"]
+                    or record["nodes_sha256"] != report["cluster"]["nodes_sha256"]
+                    or record["pods_sha256"] != report["cluster"]["pods_sha256"]):
                 raise ValueError("public observations differ from the verified deployment records")
+            claim_review.recheck_capture(self.proofs, self.candidate, self.deployment, claim,
+                                         report["observations"], report["capture_sha256"])
 
     def public_report(self):
         if [r["claim"] for r in self.reports] != ["RC-2", "RC-3"]:
@@ -166,6 +199,8 @@ class InstalledReview:
         return raw
 
     def publish(self, path):
+        if self.producer != "ci-collector":
+            raise RuntimeError("operator evidence is private")
         raw = self.public_report()
         with path.open("xb") as out:
             out.write(raw)

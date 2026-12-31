@@ -24,19 +24,19 @@
 //!   most once, and stages the [`ApprovedWrite`](crate::deployment) in
 //!   [`Deployment`] for the agent's upcoming MCP call.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::CONTENT_TYPE;
+use http::header::{CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Body;
 use serde::{Deserialize, Serialize};
 use tatarus_approval::{
-    ApprovalSubject, ApproverCount, Approvers, CodeMode, DEFAULT_MIN_READ_DURATION,
+    ApprovalSubject, ApproverCount, Approvers, CodeMode, DEFAULT_MIN_READ_DURATION, HoldingRule,
     MAX_WRONG_CODE_ATTEMPTS, PreviewBinding, RelyingParty, SINGLE_APPROVER_TTL, TWO_APPROVER_TTL,
     VerifiedTaskGrant,
 };
@@ -45,10 +45,11 @@ use tatarus_approval_verifier::wire::{
     PreviewBindingWire, StateWire, SubjectWire, TicketIntake, TicketStatus,
 };
 use tatarus_canon::to_serde_json;
+use tatarus_core::limits::approval::PENDING_PER_TREE;
 use tatarus_core::limits::{delegation::TOKEN_MAX_TTL, freshness::MAX_CLOCK_SKEW};
 use tatarus_core::{
     BackendName, Jti, Namespace, PodUid, ResourceUri, RouteId, RuleId, Sha256Digest,
-    SignedTaskGrant, SpiffeId, TicketId, UnixMillis,
+    SignedTaskGrant, SpiffeId, TicketId, Txn, UnixMillis,
 };
 use tatarus_crypto::jws::{b64url_encode, split_compact, verify_compact_pinned};
 use tatarus_crypto::random::random_array;
@@ -62,7 +63,7 @@ use tatarus_net::{
 use tatarus_policy::VerifiedApprovals;
 use tokio::sync::{Semaphore, oneshot};
 
-use crate::deployment::{CeremonyAssessError, Deployment, ExchangeSource};
+use crate::deployment::{CeremonyAssessError, Deployment, ExchangeSource, StageRemoteWriteError};
 use crate::gateway::Gateway as _;
 
 /// Maximum request body size for `POST /v1/task-grants`.
@@ -81,11 +82,46 @@ const MAX_COMMIT_BODY_BYTES: usize = MAX_PROOF_BYTES + 1024;
 const MAX_DESK_RESPONSE_BYTES: usize = 256 * 1024;
 /// Maximum concurrent pending ceremonies held in memory per processor pod.
 const MAX_PENDING_CEREMONIES: usize = 256;
+/// Maximum concurrent pending ceremonies held for a single calling workload,
+/// preventing one agent from exhausting [`MAX_PENDING_CEREMONIES`] for others.
+const MAX_PENDING_PER_CALLER: usize = 32;
 /// Maximum concurrent synchronous ceremony assessments (OpenFGA / OPA / Cedar)
 /// running on dedicated blocking worker threads.
 const MAX_CONCURRENT_ASSESSMENTS: usize = 16;
+/// Sliding rate-limit window duration (one minute, measured monotonically).
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum distinct `(endpoint, caller)` rate-limit buckets tracked at once.
+const MAX_RATE_LIMIT_CALLERS: usize = 4096;
 /// Default timeout for control-plane mTLS calls to the Approval Desk.
 pub const DEFAULT_DESK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Per-caller SPIFFE identity sliding-window rate limits enforced by
+/// [`WriteAuthorityApi`].
+///
+/// Keyed by `(endpoint, caller)` rather than per pod so restarting or scaling
+/// pods under one compromised SPIFFE identity cannot bypass the limit or
+/// exhaust rate-limiter buckets for other allowlisted workloads. Checked after
+/// mutual-TLS caller authorization so unauthenticated or disallowed peers
+/// receive `403` and cannot consume rate-limiter capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteControlRateLimits {
+    /// Maximum `POST /v1/task-grants` requests per caller identity per minute.
+    pub task_grants_per_minute: usize,
+    /// Maximum `POST /v1/write-ceremonies` requests per caller identity per minute.
+    pub open_ceremonies_per_minute: usize,
+    /// Maximum `POST /v1/write-ceremonies/{id}/commit` requests per caller identity per minute.
+    pub commits_per_minute: usize,
+}
+
+impl Default for WriteControlRateLimits {
+    fn default() -> Self {
+        Self {
+            task_grants_per_minute: 120,
+            open_ceremonies_per_minute: 60,
+            commits_per_minute: 120,
+        }
+    }
+}
 
 /// Configuration for [`WriteAuthorityApi`].
 #[derive(Debug, Clone)]
@@ -229,6 +265,61 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EndpointKind {
+    TaskGrant,
+    OpenCeremony,
+    CommitCeremony,
+}
+
+#[derive(Default)]
+struct WriteControlLimiter {
+    buckets: BTreeMap<(EndpointKind, SpiffeId), VecDeque<Instant>>,
+}
+
+impl WriteControlLimiter {
+    fn take(
+        &mut self,
+        endpoint: EndpointKind,
+        caller: &SpiffeId,
+        limit: usize,
+        now: Instant,
+    ) -> Result<(), u32> {
+        if limit == 0 {
+            return Err(60);
+        }
+        let floor = now.checked_sub(RATE_WINDOW);
+        let key = (endpoint, caller.clone());
+        if self.buckets.len() >= MAX_RATE_LIMIT_CALLERS && !self.buckets.contains_key(&key) {
+            if let Some(cutoff) = floor {
+                self.buckets
+                    .retain(|_, taken| taken.back().is_some_and(|at| *at > cutoff));
+            }
+            if self.buckets.len() >= MAX_RATE_LIMIT_CALLERS {
+                return Err(60);
+            }
+        }
+        let taken = self.buckets.entry(key).or_default();
+        if let Some(cutoff) = floor {
+            while taken.front().is_some_and(|at| *at <= cutoff) {
+                taken.pop_front();
+            }
+        }
+        if taken.len() >= limit {
+            let oldest = taken.front().copied().unwrap_or(now);
+            let elapsed = now.saturating_duration_since(oldest);
+            let remaining = RATE_WINDOW
+                .saturating_sub(elapsed)
+                .max(Duration::from_millis(1));
+            let secs = remaining.as_millis().saturating_add(999) / 1000;
+            let retry_after_secs = u32::try_from(secs).unwrap_or(60).clamp(1, 60);
+            return Err(retry_after_secs);
+        }
+        taken.push_back(now);
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 struct PendingCeremony {
     caller: SpiffeId,
@@ -240,9 +331,11 @@ struct PendingCeremony {
     subject: ApprovalSubject,
     expected_h: Sha256Digest,
     preview_digest: Sha256Digest,
+    open_token_hash: Sha256Digest,
     body: Vec<u8>,
+    body_digest: Sha256Digest,
     proof: String,
-    required_counts: BTreeMap<RuleId, u8>,
+    holds: Vec<HoldingRule>,
     supplemental: bool,
 }
 
@@ -251,11 +344,24 @@ enum CeremonySlot {
     /// Invisible to `/commit` (`unknown_ticket`) and automatically removed by
     /// [`PendingReservation`] on error, cancellation, or Registry reload.
     Reserving {
+        caller: SpiffeId,
+        txn: Txn,
+        body_digest: Sha256Digest,
         registry_digest: Sha256Digest,
         expires_at: UnixMillis,
     },
     /// Registered on `tokend:8444` and awaiting `/commit`.
     Pending(Box<PendingCeremony>),
+    /// Currently staging onto `Authority`. Prevents concurrent double-staging
+    /// and duplicate ceremony opens while preserving [`CeremonySlot::Pending`]
+    /// if staging refuses transiently.
+    Committing {
+        caller: SpiffeId,
+        txn: Txn,
+        body_digest: Sha256Digest,
+        registry_digest: Sha256Digest,
+        expires_at: UnixMillis,
+    },
 }
 
 impl CeremonySlot {
@@ -264,9 +370,51 @@ impl CeremonySlot {
             Self::Reserving {
                 registry_digest,
                 expires_at,
+                ..
+            }
+            | Self::Committing {
+                registry_digest,
+                expires_at,
+                ..
             } => *expires_at > now && registry_digest == live_registry,
             Self::Pending(entry) => {
                 entry.subject.expires_at > now && entry.registry_digest == *live_registry
+            }
+        }
+    }
+
+    fn caller(&self) -> &SpiffeId {
+        match self {
+            Self::Reserving { caller, .. } | Self::Committing { caller, .. } => caller,
+            Self::Pending(entry) => &entry.caller,
+        }
+    }
+
+    fn txn(&self) -> &Txn {
+        match self {
+            Self::Reserving { txn, .. } | Self::Committing { txn, .. } => txn,
+            Self::Pending(entry) => &entry.subject.txn,
+        }
+    }
+
+    fn matches_call(&self, txn: &Txn, caller: &SpiffeId, body_digest: &Sha256Digest) -> bool {
+        match self {
+            Self::Reserving {
+                caller: slot_caller,
+                txn: slot_txn,
+                body_digest: slot_body,
+                ..
+            }
+            | Self::Committing {
+                caller: slot_caller,
+                txn: slot_txn,
+                body_digest: slot_body,
+                ..
+            } => slot_txn == txn && slot_caller == caller && slot_body == body_digest,
+            Self::Pending(entry) => {
+                &entry.subject.txn == txn
+                    && &entry.caller == caller
+                    && &entry.body_digest == body_digest
             }
         }
     }
@@ -303,6 +451,8 @@ impl<X: ExchangeSource> Drop for PendingReservation<'_, X> {
 pub struct WriteAuthorityApi<X: ExchangeSource> {
     deployment: Arc<Deployment<X>>,
     config: WriteAuthorityConfig,
+    rate_limits: WriteControlRateLimits,
+    limiter: Mutex<WriteControlLimiter>,
     client: Client,
     desk_destination: Destination,
     pending: Mutex<BTreeMap<TicketId, CeremonySlot>>,
@@ -318,6 +468,7 @@ impl<X: ExchangeSource> fmt::Debug for WriteAuthorityApi<X> {
                 "write_ceremony_callers",
                 &self.config.write_ceremony_callers,
             )
+            .field("rate_limits", &self.rate_limits)
             .finish_non_exhaustive()
     }
 }
@@ -339,11 +490,21 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
         Self {
             deployment,
             config,
+            rate_limits: WriteControlRateLimits::default(),
+            limiter: Mutex::new(WriteControlLimiter::default()),
             client: Client::new(identity),
             desk_destination,
             pending: Mutex::new(BTreeMap::new()),
             assess_workers: Arc::new(Semaphore::new(MAX_CONCURRENT_ASSESSMENTS)),
         }
+    }
+
+    /// Configures custom per-caller sliding-window rate limits for the control
+    /// plane endpoints.
+    #[must_use]
+    pub const fn with_rate_limits(mut self, rate_limits: WriteControlRateLimits) -> Self {
+        self.rate_limits = rate_limits;
+        self
     }
 
     /// Returns the number of currently pending or reserving ceremonies held
@@ -356,6 +517,26 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             .len()
     }
 
+    fn admit_rate(
+        &self,
+        endpoint: EndpointKind,
+        caller: &SpiffeId,
+    ) -> Result<(), Response<Full<Bytes>>> {
+        let limit = match endpoint {
+            EndpointKind::TaskGrant => self.rate_limits.task_grants_per_minute,
+            EndpointKind::OpenCeremony => self.rate_limits.open_ceremonies_per_minute,
+            EndpointKind::CommitCeremony => self.rate_limits.commits_per_minute,
+        };
+        let now = Instant::now();
+        let mut guard = self
+            .limiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .take(endpoint, caller, limit, now)
+            .map_err(rate_limited_reply)
+    }
+
     /// Handles one inbound mutual-TLS request from `peer`.
     pub async fn handle<B>(&self, request: Request<B>, peer: &PeerIdentity) -> Response<Full<Bytes>>
     where
@@ -363,14 +544,22 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
     {
         let (mut parts, body) = request.into_parts();
         strip_untrusted_headers(&mut parts.headers, &[]);
-        if parts.uri.query().is_some() {
+        if parts
+            .uri
+            .scheme()
+            .is_some_and(|scheme| *scheme != http::uri::Scheme::HTTPS)
+            || parts.uri.query().is_some()
+        {
             return error_reply(StatusCode::NOT_FOUND, "no_such_route");
         }
         let path = parts.uri.path().to_owned();
-        let segments: Vec<&str> = path
-            .split('/')
-            .filter(|segment| !segment.is_empty())
-            .collect();
+        let Some(rest) = path.strip_prefix('/') else {
+            return error_reply(StatusCode::NOT_FOUND, "no_such_route");
+        };
+        let segments: Vec<&str> = rest.split('/').collect();
+        if segments.iter().any(|segment| segment.is_empty()) {
+            return error_reply(StatusCode::NOT_FOUND, "no_such_route");
+        }
         let caller = peer.spiffe_id();
         let Some(peer_pod) = peer.pod_uid() else {
             return error_reply(StatusCode::FORBIDDEN, "pod_uid_required");
@@ -381,17 +570,26 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
                 if !self.config.task_grant_callers.contains(caller) {
                     return error_reply(StatusCode::FORBIDDEN, "caller_not_allowed");
                 }
+                if let Err(reply) = self.admit_rate(EndpointKind::TaskGrant, caller) {
+                    return reply;
+                }
                 self.handle_install_task_grant(body).await
             }
             (Method::POST, ["v1", "write-ceremonies"]) => {
                 if !self.config.write_ceremony_callers.contains(caller) {
                     return error_reply(StatusCode::FORBIDDEN, "caller_not_allowed");
                 }
+                if let Err(reply) = self.admit_rate(EndpointKind::OpenCeremony, caller) {
+                    return reply;
+                }
                 self.handle_open_ceremony(body, peer, peer_pod).await
             }
             (Method::POST, ["v1", "write-ceremonies", id, "commit"]) => {
                 if !self.config.write_ceremony_callers.contains(caller) {
                     return error_reply(StatusCode::FORBIDDEN, "caller_not_allowed");
+                }
+                if let Err(reply) = self.admit_rate(EndpointKind::CommitCeremony, caller) {
+                    return reply;
                 }
                 let raw = match read_limited(body, MAX_COMMIT_BODY_BYTES).await {
                     Ok(bytes) => bytes,
@@ -501,7 +699,40 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
         let Ok(preview_digest) = parse_prefixed_sha256(&req.preview_digest) else {
             return error_reply(StatusCode::BAD_REQUEST, "invalid_preview_digest");
         };
+        let open_token_hash = sha256(req.subject_token.as_bytes());
         let mcp_body = req.body.into_bytes();
+
+        // Fast pre-thread capacity and per-caller quota gate: refuse exhausted
+        // global slots or looping callers BEFORE acquiring an assessment worker
+        // permit, spawning an OS thread, or contacting OpenFGA / OPA / Cedar.
+        match self.deployment.with_live_registry(|live_registry, now| {
+            let mut guard = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retain(|_, slot| slot.is_live(now, live_registry));
+            if guard.len() >= MAX_PENDING_CEREMONIES {
+                return Err(error_reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "ceremony_capacity_exhausted",
+                ));
+            }
+            let caller_live = guard
+                .values()
+                .filter(|slot| slot.caller() == peer.spiffe_id())
+                .count();
+            if caller_live >= MAX_PENDING_PER_CALLER {
+                return Err(error_reply(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "caller_ceremony_quota_exceeded",
+                ));
+            }
+            Ok(())
+        }) {
+            Some(Ok(())) => {}
+            Some(Err(reply)) => return reply,
+            None => return error_reply(StatusCode::SERVICE_UNAVAILABLE, "dependency_unavailable"),
+        }
 
         // Run synchronous Gate 4, OpenFGA relationship gate, OPA advisor, and
         // Cedar evaluation on a bounded dedicated OS worker thread so blocking
@@ -528,30 +759,47 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
                     &subject_token,
                     &body_for_assess,
                 );
-                drop(tx.send(outcome));
+                drop(tx.send((outcome, subject_token)));
             });
         if let Err(error) = spawned {
             tracing::error!(%error, "no thread for write ceremony assessment");
             return error_reply(StatusCode::SERVICE_UNAVAILABLE, "dependency_unavailable");
         }
-        let assessed = match rx.await {
-            Ok(Ok(assessed)) => assessed,
-            Ok(Err(CeremonyAssessError::Unauthenticated)) => {
+        let (assessed, _subject_token) = match rx.await {
+            Ok((Ok(assessed), token)) => (assessed, token),
+            Ok((Err(CeremonyAssessError::Unauthenticated), _)) => {
                 return error_reply(StatusCode::UNAUTHORIZED, "unauthenticated");
             }
-            Ok(Err(CeremonyAssessError::Revoked)) => {
+            Ok((Err(CeremonyAssessError::Revoked), _)) => {
                 return error_reply(StatusCode::FORBIDDEN, "revoked");
             }
-            Ok(Err(CeremonyAssessError::PolicyDenied)) => {
+            Ok((Err(CeremonyAssessError::PolicyDenied), _)) => {
                 return error_reply(StatusCode::FORBIDDEN, "policy_denied");
             }
-            Ok(Err(CeremonyAssessError::InvalidRequest(code))) => {
+            Ok((Err(CeremonyAssessError::InvalidRequest(code)), _)) => {
                 return error_reply(StatusCode::BAD_REQUEST, code);
             }
-            Ok(Err(CeremonyAssessError::Unavailable)) | Err(_) => {
+            Ok((Err(CeremonyAssessError::Unavailable), _)) | Err(_) => {
                 return error_reply(StatusCode::SERVICE_UNAVAILABLE, "dependency_unavailable");
             }
         };
+
+        // If an initial request-bound proof was supplied at ceremony open,
+        // verify its pinned SVID signature, leaf thumbprint, target, canonical
+        // body hash, presented `subject_token` (`ath`), and freshness BEFORE
+        // contacting `tokend:8444` or notifying human approvers.
+        if !req.proof.is_empty()
+            && let Err(code) = validate_commit_proof(
+                &req.proof,
+                peer,
+                &assessed.target,
+                &mcp_body,
+                Some(&open_token_hash),
+                assessed.now,
+            )
+        {
+            return error_reply(StatusCode::BAD_REQUEST, code);
+        }
 
         let Ok(ticket_rand) = random_array::<16>() else {
             return error_reply(StatusCode::SERVICE_UNAVAILABLE, "randomness_unavailable");
@@ -572,11 +820,7 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
         let expires_at = assessed.now.plus(ttl);
         let holding_rules: BTreeSet<RuleId> =
             assessed.holds.iter().map(|h| h.rule.clone()).collect();
-        let required_counts: BTreeMap<RuleId, u8> = assessed
-            .holds
-            .iter()
-            .map(|h| (h.rule.clone(), h.approver_count.get()))
-            .collect();
+        let body_digest = sha256(&mcp_body);
 
         let subject = ApprovalSubject {
             backend: assessed.backend.clone(),
@@ -664,8 +908,9 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             exclusions: ExclusionsWire::default(),
         };
 
-        // Atomically verify the assessment against the live Registry and
-        // reserve a pending slot BEFORE contacting tokend:8444. The RAII
+        // Atomically verify the assessment against the live Registry, enforce
+        // duplicate-call suppression and per-caller / per-txn / global quotas,
+        // and reserve a pending slot BEFORE contacting tokend:8444. The RAII
         // reservation automatically releases on desk failure, cancellation, or
         // a concurrent Registry reload so concurrent opens can never leak
         // notified tickets on exhaustion.
@@ -681,15 +926,42 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.retain(|_, slot| slot.is_live(now, live_registry));
+            if guard
+                .values()
+                .any(|slot| slot.matches_call(&assessed.txn, &assessed.actor, &body_digest))
+            {
+                return Err(error_reply(
+                    StatusCode::CONFLICT,
+                    "ceremony_already_pending",
+                ));
+            }
             if guard.len() >= MAX_PENDING_CEREMONIES || guard.contains_key(&ticket_id) {
                 return Err(error_reply(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "ceremony_capacity_exhausted",
                 ));
             }
+            let per_tree_limit = usize::try_from(PENDING_PER_TREE).unwrap_or(usize::MAX);
+            let caller_live = guard
+                .values()
+                .filter(|slot| slot.caller() == &assessed.actor)
+                .count();
+            let txn_live = guard
+                .values()
+                .filter(|slot| slot.txn() == &assessed.txn)
+                .count();
+            if caller_live >= MAX_PENDING_PER_CALLER || txn_live >= per_tree_limit {
+                return Err(error_reply(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "caller_ceremony_quota_exceeded",
+                ));
+            }
             guard.insert(
                 ticket_id.clone(),
                 CeremonySlot::Reserving {
+                    caller: assessed.actor.clone(),
+                    txn: assessed.txn.clone(),
+                    body_digest,
                     registry_digest: *live_registry,
                     expires_at,
                 },
@@ -714,6 +986,8 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             || receipt.expires_at != expires_at
         {
             tracing::warn!("approval desk returned mismatched or unnotified intake receipt");
+            drop(reservation);
+            self.desk_void_ticket(&ticket_id).await;
             return error_reply(StatusCode::BAD_GATEWAY, "approval_desk_mismatch");
         }
 
@@ -727,15 +1001,18 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             subject,
             expected_h,
             preview_digest,
+            open_token_hash,
             body: mcp_body,
+            body_digest,
             proof: req.proof,
-            required_counts,
+            holds: assessed.holds,
             supplemental: assessed.supplemental,
         };
         // Re-validate against the live Registry under the trust read lock
         // before modifying `pending`. A stale pre-reload request releases only
-        // its own reservation via Drop and never prunes ceremonies created
-        // under the newer Registry.
+        // its own reservation via Drop, voids the orphaned pending ticket on
+        // the Approval Desk, and never prunes ceremonies created under the
+        // newer Registry.
         match self.deployment.with_live_registry(|live_registry, now| {
             if assessed.registry_digest != *live_registry {
                 return Err(error_reply(StatusCode::CONFLICT, "stale_registry"));
@@ -760,8 +1037,16 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             }
         }) {
             Some(Ok(())) => reservation.disarm(),
-            Some(Err(reply)) => return reply,
-            None => return error_reply(StatusCode::SERVICE_UNAVAILABLE, "dependency_unavailable"),
+            Some(Err(reply)) => {
+                drop(reservation);
+                self.desk_void_ticket(&ticket_id).await;
+                return reply;
+            }
+            None => {
+                drop(reservation);
+                self.desk_void_ticket(&ticket_id).await;
+                return error_reply(StatusCode::SERVICE_UNAVAILABLE, "dependency_unavailable");
+            }
         }
 
         json_reply(
@@ -800,23 +1085,28 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(CeremonySlot::Pending(entry)) = guard.get(&ticket_id) else {
-                return Err(error_reply(StatusCode::NOT_FOUND, "unknown_ticket"));
+                return Err((false, error_reply(StatusCode::NOT_FOUND, "unknown_ticket")));
             };
             if entry.caller != *peer.spiffe_id() || entry.caller_pod != *peer_pod {
-                return Err(error_reply(StatusCode::NOT_FOUND, "unknown_ticket"));
+                return Err((false, error_reply(StatusCode::NOT_FOUND, "unknown_ticket")));
             }
             if entry.registry_digest != *current_registry {
                 guard.remove(&ticket_id);
-                return Err(error_reply(StatusCode::CONFLICT, "stale_registry"));
+                return Err((true, error_reply(StatusCode::CONFLICT, "stale_registry")));
             }
             if entry.subject.expires_at <= now {
                 guard.remove(&ticket_id);
-                return Err(error_reply(StatusCode::GONE, "approval_expired"));
+                return Err((false, error_reply(StatusCode::GONE, "approval_expired")));
             }
             Ok((**entry).clone())
         }) {
             Some(Ok(snapshot)) => snapshot,
-            Some(Err(reply)) => return reply,
+            Some(Err((should_void, reply))) => {
+                if should_void {
+                    self.desk_void_ticket(&ticket_id).await;
+                }
+                return reply;
+            }
             None => return error_reply(StatusCode::SERVICE_UNAVAILABLE, "dependency_unavailable"),
         };
 
@@ -828,18 +1118,21 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
         };
         if live_policy.to_prefixed() != snapshot.subject.policy_version {
             self.drop_pending(&ticket_id);
+            self.desk_void_ticket(&ticket_id).await;
             return error_reply(StatusCode::CONFLICT, "stale_policy");
         }
 
         // If the caller supplied an explicit proof in the `/commit` body,
-        // validate its cryptographic binding and freshness immediately without
-        // consuming the ceremony so a malformed proof fails fast.
+        // validate its SPKI-pinned cryptographic binding and freshness
+        // immediately without consuming the ceremony so a malformed or wrong-key
+        // proof fails fast.
         if let Some(fresh) = &commit_req.proof
             && let Err(code) = validate_commit_proof(
                 fresh,
                 peer,
                 &snapshot.subject.target,
                 &snapshot.body,
+                None,
                 self.deployment.now(),
             )
         {
@@ -874,11 +1167,44 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             StateWire::Approved => {}
         }
 
-        // Cross-check that every required holding rule has the required number
-        // of distinct recorded approvers in the desk status.
-        if !approvals_satisfy_rules(&snapshot.required_counts, &status.approvals) {
-            tracing::warn!("approved status from desk missing required rule approvals");
-            return error_reply(StatusCode::BAD_GATEWAY, "approval_desk_mismatch");
+        // Re-check `policy_version` after awaiting the Approval Desk round-trip
+        // so a Cedar policy reload during the up-to-5s network call fails closed
+        // before staging.
+        let Some(post_desk_policy) = self
+            .deployment
+            .policy_version_for(&snapshot.actor_namespace, &snapshot.backend_namespace)
+        else {
+            return error_reply(StatusCode::SERVICE_UNAVAILABLE, "dependency_unavailable");
+        };
+        if post_desk_policy.to_prefixed() != snapshot.subject.policy_version {
+            self.drop_pending(&ticket_id);
+            self.desk_void_ticket(&ticket_id).await;
+            return error_reply(StatusCode::CONFLICT, "stale_policy");
+        }
+
+        // Cross-check recorded approvals against the processor's live signed
+        // Registry, non-revoked approver standing, requester/owner SoD
+        // exclusions, case-folded `PersonId` deduplication, unknown-rule
+        // rejection, and `distinct_person_across_rules` disjoint assignment.
+        match self.deployment.verify_ceremony_approvals(
+            &snapshot.registry_digest,
+            &snapshot.subject,
+            &snapshot.holds,
+            &status.approvals,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!("approved status from desk failed registry/SoD rule verification");
+                return error_reply(StatusCode::BAD_GATEWAY, "approval_desk_mismatch");
+            }
+            Err(CeremonyAssessError::InvalidRequest("stale_registry")) => {
+                self.drop_pending(&ticket_id);
+                self.desk_void_ticket(&ticket_id).await;
+                return error_reply(StatusCode::CONFLICT, "stale_registry");
+            }
+            Err(_) => {
+                return error_reply(StatusCode::SERVICE_UNAVAILABLE, "dependency_unavailable");
+            }
         }
 
         match self.deployment.check_ceremony_not_revoked(
@@ -895,6 +1221,7 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             Ok(()) => {}
             Err(CeremonyAssessError::Revoked) => {
                 self.drop_pending(&ticket_id);
+                self.desk_void_ticket(&ticket_id).await;
                 return error_reply(StatusCode::FORBIDDEN, "revoked");
             }
             Err(_) => {
@@ -903,33 +1230,55 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
         }
 
         // Select the commit-time proof if provided, otherwise fall back to the
-        // proof supplied at ceremony open. Validate cryptographic signature,
+        // proof supplied at ceremony open (which must additionally bind the
+        // open-time `subject_token` via `ath`). Validate SPKI-pinned signature,
         // leaf-certificate thumbprint, target, canonical body hash, and
         // 60-second validity window BEFORE consuming the pending ceremony so
         // an expired open-time proof can be refreshed on retry without losing
         // the human approval.
-        let effective_proof = commit_req.proof.unwrap_or_else(|| snapshot.proof.clone());
-        if let Err(code) = validate_commit_proof(
+        let (effective_proof, expected_ath) = match commit_req.proof {
+            Some(fresh) => (fresh, None),
+            None => (snapshot.proof.clone(), Some(&snapshot.open_token_hash)),
+        };
+        let effective_ath = match validate_commit_proof(
             &effective_proof,
             peer,
             &snapshot.subject.target,
             &snapshot.body,
+            expected_ath,
             self.deployment.now(),
         ) {
-            return error_reply(StatusCode::BAD_REQUEST, code);
-        }
+            Ok(ath) => ath,
+            Err(code) => return error_reply(StatusCode::BAD_REQUEST, code),
+        };
 
-        // Atomically consume the pending ceremony so concurrent commits cannot
-        // double-stage.
+        // Atomically transition the pending ceremony to `Committing` so
+        // concurrent commits cannot double-stage and duplicate opens remain
+        // suppressed while transient staging refusals preserve the approved
+        // ceremony for retry.
         let consumed = {
             let mut guard = self
                 .pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match guard.remove(&ticket_id) {
-                Some(CeremonySlot::Pending(entry)) => Some(*entry),
-                Some(reserving @ CeremonySlot::Reserving { .. }) => {
-                    guard.insert(ticket_id.clone(), reserving);
+                Some(CeremonySlot::Pending(entry))
+                    if entry.caller == *peer.spiffe_id() && entry.caller_pod == *peer_pod =>
+                {
+                    guard.insert(
+                        ticket_id.clone(),
+                        CeremonySlot::Committing {
+                            caller: entry.caller.clone(),
+                            txn: entry.subject.txn.clone(),
+                            body_digest: entry.body_digest,
+                            registry_digest: entry.registry_digest,
+                            expires_at: entry.subject.expires_at,
+                        },
+                    );
+                    Some(*entry)
+                }
+                Some(other) => {
+                    guard.insert(ticket_id.clone(), other);
                     None
                 }
                 None => None,
@@ -942,24 +1291,90 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
         let rules = if consumed.supplemental {
             VerifiedApprovals::none()
         } else {
-            VerifiedApprovals::from_verified_assertions(consumed.required_counts.into_keys())
+            VerifiedApprovals::from_verified_assertions(
+                consumed.holds.iter().map(|hold| hold.rule.clone()),
+            )
         };
         let expires_at = consumed.subject.expires_at;
         let h_prefixed = consumed.expected_h.to_prefixed();
-        if self
-            .deployment
-            .stage_remote_approved_write(
-                consumed.registry_digest,
-                consumed.subject,
-                rules,
-                consumed.expected_h,
-                consumed.preview_digest,
-                &consumed.body,
-                effective_proof,
-            )
-            .is_err()
-        {
-            return error_reply(StatusCode::CONFLICT, "staging_refused");
+        let staged = self.deployment.stage_remote_approved_write(
+            consumed.registry_digest,
+            consumed.subject.clone(),
+            rules,
+            consumed.expected_h,
+            consumed.preview_digest,
+            &consumed.body,
+            effective_proof.clone(),
+        );
+        let (restore_live, reply) = match staged {
+            Ok(()) => {
+                let mut guard = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if matches!(guard.get(&ticket_id), Some(CeremonySlot::Committing { .. })) {
+                    guard.remove(&ticket_id);
+                }
+                (false, None)
+            }
+            Err(StageRemoteWriteError::Unavailable) => (
+                true,
+                Some(error_reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "dependency_unavailable",
+                )),
+            ),
+            Err(StageRemoteWriteError::CapacityExhausted) => (
+                true,
+                Some(error_reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "staging_capacity_exhausted",
+                )),
+            ),
+            Err(StageRemoteWriteError::Duplicate) => (
+                true,
+                Some(error_reply(StatusCode::CONFLICT, "staging_refused")),
+            ),
+            Err(StageRemoteWriteError::StaleOrInvalid) => (
+                false,
+                Some(error_reply(StatusCode::CONFLICT, "staging_refused")),
+            ),
+        };
+        if let Some(err_reply) = reply {
+            // Preserve the human's WebAuthn ceremony (with refreshed proof) on
+            // transient unavailable/capacity/duplicate refusals only while the
+            // Registry digest and expiry remain live.
+            let mut restored = consumed;
+            restored.proof = effective_proof;
+            restored.open_token_hash = effective_ath;
+            let mut restored_opt = Some(restored);
+            let handled = self.deployment.with_live_registry(|live_registry, now| {
+                let mut guard = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if matches!(guard.get(&ticket_id), Some(CeremonySlot::Committing { .. })) {
+                    let keep = restore_live
+                        && restored_opt.as_ref().is_some_and(|r| {
+                            r.registry_digest == *live_registry && r.subject.expires_at > now
+                        });
+                    if keep && let Some(r) = restored_opt.take() {
+                        guard.insert(ticket_id.clone(), CeremonySlot::Pending(Box::new(r)));
+                    } else {
+                        guard.remove(&ticket_id);
+                    }
+                }
+            });
+            if handled.is_none() {
+                let mut guard = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if matches!(guard.get(&ticket_id), Some(CeremonySlot::Committing { .. })) {
+                    guard.remove(&ticket_id);
+                }
+            }
+            return err_reply;
         }
 
         json_reply(
@@ -980,6 +1395,51 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(guard.get(ticket_id), Some(CeremonySlot::Pending(_))) {
             guard.remove(ticket_id);
+        }
+    }
+
+    /// Best-effort cancellation of a still-`Pending` ticket on the Approval
+    /// Desk when the processor abandons a ceremony (for example after a
+    /// concurrent Registry reload or policy change). Never fails the caller's
+    /// primary error response and never alters non-pending tickets on the Desk.
+    async fn desk_void_ticket(&self, ticket_id: &TicketId) {
+        let Some(deadline) = tokio::time::Instant::now().checked_add(self.config.desk_timeout)
+        else {
+            return;
+        };
+        let Ok(request) = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v1/tickets/{}/void", ticket_id.as_str()))
+            .body(Full::new(Bytes::new()))
+        else {
+            return;
+        };
+        match self
+            .client
+            .send_until(&self.desk_destination, request, deadline)
+            .await
+        {
+            Ok(response) if response.status() == StatusCode::OK => {}
+            Ok(response) if response.status() == StatusCode::CONFLICT => {
+                tracing::debug!(
+                    ticket_id = ticket_id.as_str(),
+                    "approval desk ticket already non-pending during void cleanup"
+                );
+            }
+            Ok(response) => {
+                tracing::warn!(
+                    ticket_id = ticket_id.as_str(),
+                    status = response.status().as_u16(),
+                    "approval desk void cleanup returned unexpected status"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    ticket_id = ticket_id.as_str(),
+                    %error,
+                    "approval desk void cleanup request failed"
+                );
+            }
         }
     }
 
@@ -1108,13 +1568,22 @@ fn parse_json_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, 
     Ok(val)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct ProofPublicJwk {
     kty: String,
     crv: String,
     x: String,
     y: String,
+}
+
+impl ProofPublicJwk {
+    fn from_key(key: &PublicKey) -> Result<Self, &'static str> {
+        if key.algorithm() != SignatureAlgorithm::Es256 {
+            return Err("invalid_proof");
+        }
+        parse_json_object(key.to_jwk().as_bytes()).map_err(|()| "invalid_proof")
+    }
 }
 
 #[derive(Deserialize)]
@@ -1140,72 +1609,66 @@ struct ProofClaims {
     jti: Jti,
 }
 
-/// Validates the agent's compact request-bound exchange proof before staging
-/// an approved write (`QL-1`, ADR 0006).
+struct PeerProofContext<'a> {
+    key: &'a PublicKey,
+    leaf_thumbprint: &'a Sha256Digest,
+    cert_not_before: UnixMillis,
+    cert_not_after: UnixMillis,
+}
+
+/// Validates the agent's compact request-bound exchange proof before opening or
+/// staging an approved write (`QL-1`, ADR 0006).
 ///
-/// Verifies compact JWS framing, `dpop+jwt` / `ES256` header invariants,
-/// embedded P-256 JWK signature, `x5t#S256` leaf-certificate thumbprint match
-/// against the live mTLS `peer`, canonical target (`htu`), HTTP method (`htm`),
-/// SHA-256 body hash, SHA-256 token-hash shape (`ath`), nonce syntax (`jti`),
-/// and freshness against `TOKEN_MAX_TTL` and the peer certificate validity
-/// window. The Token Service repeats full forwarded-SVID SPKI pinning, exact
-/// `ath` comparison against the presented delegation JWT, and single-use `jti`
-/// consumption at Gate 7.
+/// Verifies compact JWS framing, pins the signature directly against the live
+/// mutual-TLS peer certificate's P-256 `SubjectPublicKeyInfo` (never trusting
+/// an unverified embedded `jwk` to choose the verification key), checks exact
+/// `jwk` equality, `dpop+jwt` / `ES256` header invariants, `x5t#S256`
+/// leaf-certificate thumbprint match, canonical target (`htu`), HTTP method
+/// (`htm`), SHA-256 body hash, SHA-256 token hash (`ath`, pinned to the
+/// open-time `subject_token` when opening or reusing an open-time proof), nonce
+/// syntax (`jti`), and freshness against `TOKEN_MAX_TTL` and the peer
+/// certificate validity window. The Token Service repeats full forwarded-SVID
+/// SPKI pinning, exact `ath` comparison against the presented delegation JWT,
+/// and single-use `jti` consumption at Gate 7.
 fn validate_commit_proof(
     compact: &str,
     peer: &PeerIdentity,
     target: &ResourceUri,
     body: &[u8],
+    expected_ath: Option<&Sha256Digest>,
     now: UnixMillis,
-) -> Result<(), &'static str> {
-    validate_commit_proof_fields(
-        compact,
-        peer.certificate_thumbprint(),
-        peer.not_before(),
-        peer.not_after(),
-        target,
-        body,
-        now,
-    )
+) -> Result<Sha256Digest, &'static str> {
+    let Some(key) = peer.public_key() else {
+        return Err("invalid_proof");
+    };
+    let peer_ctx = PeerProofContext {
+        key,
+        leaf_thumbprint: peer.certificate_thumbprint(),
+        cert_not_before: peer.not_before(),
+        cert_not_after: peer.not_after(),
+    };
+    validate_commit_proof_fields(compact, &peer_ctx, target, body, expected_ath, now)
 }
 
 fn validate_commit_proof_fields(
     compact: &str,
-    leaf_thumbprint: &Sha256Digest,
-    cert_not_before: UnixMillis,
-    cert_not_after: UnixMillis,
+    peer: &PeerProofContext<'_>,
     target: &ResourceUri,
     body: &[u8],
+    expected_ath: Option<&Sha256Digest>,
     now: UnixMillis,
-) -> Result<(), &'static str> {
+) -> Result<Sha256Digest, &'static str> {
+    let expected_jwk = ProofPublicJwk::from_key(peer.key)?;
     let parts = split_compact(compact, MAX_PROOF_BYTES).map_err(|_| "invalid_proof")?;
-    // Read the unverified header ONLY to extract the embedded ES256 JWK, then
-    // verify the signature and re-read both header and payload from the
-    // authenticated `VerifiedCompact`.
-    let unverified_header: ProofHeader =
-        parse_json_object(parts.unverified_header()).map_err(|()| "invalid_proof")?;
-    if unverified_header.jwk.kty != "EC" || unverified_header.jwk.crv != "P-256" {
-        return Err("invalid_proof");
-    }
-    let x = b64url_decode_strict(&unverified_header.jwk.x).map_err(|_| "invalid_proof")?;
-    let y = b64url_decode_strict(&unverified_header.jwk.y).map_err(|_| "invalid_proof")?;
-    if x.len() != 32 || y.len() != 32 {
-        return Err("invalid_proof");
-    }
-    let mut sec1 = Vec::with_capacity(65);
-    sec1.push(0x04);
-    sec1.extend_from_slice(&x);
-    sec1.extend_from_slice(&y);
-    let key =
-        PublicKey::from_bytes(SignatureAlgorithm::Es256, &sec1).map_err(|_| "invalid_proof")?;
-    let verified = verify_compact_pinned(&parts, &key).map_err(|_| "invalid_proof")?;
+    // Pin verification directly to the authenticated mTLS peer certificate's
+    // SPKI rather than any key embedded in the unverified JWS header.
+    let verified = verify_compact_pinned(&parts, peer.key).map_err(|_| "invalid_proof")?;
 
     let header: ProofHeader = parse_json_object(verified.header()).map_err(|()| "invalid_proof")?;
-    let expected_leaf = b64url_encode(leaf_thumbprint.as_bytes());
+    let expected_leaf = b64url_encode(peer.leaf_thumbprint.as_bytes());
     if header.typ != "dpop+jwt"
         || header.alg != "ES256"
-        || header.jwk.kty != "EC"
-        || header.jwk.crv != "P-256"
+        || header.jwk != expected_jwk
         || !constant_time_eq(header.leaf.as_bytes(), expected_leaf.as_bytes())
     {
         return Err("invalid_proof");
@@ -1215,9 +1678,18 @@ fn validate_commit_proof_fields(
         parse_json_object(verified.payload()).map_err(|()| "invalid_proof")?;
     let expected_body_hash = b64url_encode(sha256(body).as_bytes());
     let ath_bytes = b64url_decode_strict(&claims.ath).map_err(|_| "invalid_proof")?;
+    let ath_array: [u8; 32] = ath_bytes.try_into().map_err(|_| "invalid_proof")?;
+    let parsed_ath = Sha256Digest::from_bytes(ath_array);
+    let ath_matches = match expected_ath {
+        Some(expected_token_hash) => {
+            let expected_ath_b64 = b64url_encode(expected_token_hash.as_bytes());
+            constant_time_eq(claims.ath.as_bytes(), expected_ath_b64.as_bytes())
+        }
+        None => true,
+    };
     if claims.htu != target.as_str()
         || claims.htm != "POST"
-        || ath_bytes.len() != 32
+        || !ath_matches
         || !constant_time_eq(claims.body_hash.as_bytes(), expected_body_hash.as_bytes())
     {
         return Err("invalid_proof");
@@ -1230,37 +1702,16 @@ fn validate_commit_proof_fields(
     if issued > now.plus(MAX_CLOCK_SKEW) {
         return Err("expired_proof");
     }
-    let expires_at = issued.plus(TOKEN_MAX_TTL).min(cert_not_after);
-    if issued < cert_not_before || now >= expires_at {
+    let expires_at = issued.plus(TOKEN_MAX_TTL).min(peer.cert_not_after);
+    if issued < peer.cert_not_before || now >= expires_at {
         return Err("expired_proof");
     }
-    Ok(())
+    Ok(parsed_ath)
 }
 
 fn parse_prefixed_sha256(text: &str) -> Result<Sha256Digest, ()> {
     let hex = text.strip_prefix("sha256:").ok_or(())?;
     Sha256Digest::from_hex(hex).map_err(|_| ())
-}
-
-fn approvals_satisfy_rules(
-    required: &BTreeMap<RuleId, u8>,
-    recorded: &[tatarus_approval_verifier::wire::ApprovalWire],
-) -> bool {
-    if required.is_empty() {
-        return false;
-    }
-    let mut by_rule: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for approval in recorded {
-        by_rule
-            .entry(approval.rule.as_str())
-            .or_default()
-            .insert(approval.person.as_str());
-    }
-    required.iter().all(|(rule, count)| {
-        by_rule
-            .get(rule.as_str())
-            .is_some_and(|people| people.len() >= usize::from(*count))
-    })
 }
 
 fn json_reply<T: Serialize>(status: StatusCode, value: &T) -> Response<Full<Bytes>> {
@@ -1282,21 +1733,33 @@ fn error_reply(status: StatusCode, code: &str) -> Response<Full<Bytes>> {
     response
 }
 
+fn rate_limited_reply(retry_after_secs: u32) -> Response<Full<Bytes>> {
+    let mut response = error_reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    if let Ok(value) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+        response.headers_mut().insert(RETRY_AFTER, value);
+    }
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tatarus_approval_verifier::wire::ApprovalWire;
     use tatarus_crypto::{SigningKey, jws::sign_compact};
 
-    fn make_proof(
-        key: &SigningKey,
+    const PRESENTED_TOKEN: &[u8] = b"presented-delegation-token";
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_proof_with_header_jwk(
+        signer: &SigningKey,
+        header_jwk_key: &PublicKey,
         leaf: &Sha256Digest,
         target: &str,
         method: &str,
         body: &[u8],
+        token: &[u8],
         iat_secs: i64,
     ) -> String {
-        let jwk: serde_json::Value = serde_json::from_str(&key.public_key().to_jwk()).unwrap();
+        let jwk: serde_json::Value = serde_json::from_str(&header_jwk_key.to_jwk()).unwrap();
         let header = serde_json::to_vec(&serde_json::json!({
             "typ": "dpop+jwt",
             "alg": "ES256",
@@ -1307,13 +1770,33 @@ mod tests {
         let payload = serde_json::to_vec(&serde_json::json!({
             "htu": target,
             "htm": method,
-            "ath": b64url_encode(sha256(b"presented-delegation-token").as_bytes()),
+            "ath": b64url_encode(sha256(token).as_bytes()),
             "body_hash": b64url_encode(sha256(body).as_bytes()),
             "iat": iat_secs,
             "jti": Jti::from_random([0x11; 16]),
         }))
         .unwrap();
-        sign_compact(&header, &payload, key).unwrap()
+        sign_compact(&header, &payload, signer).unwrap()
+    }
+
+    fn make_proof(
+        key: &SigningKey,
+        leaf: &Sha256Digest,
+        target: &str,
+        method: &str,
+        body: &[u8],
+        iat_secs: i64,
+    ) -> String {
+        make_proof_with_header_jwk(
+            key,
+            &key.public_key(),
+            leaf,
+            target,
+            method,
+            body,
+            PRESENTED_TOKEN,
+            iat_secs,
+        )
     }
 
     #[test]
@@ -1352,8 +1835,9 @@ mod tests {
     }
 
     #[test]
-    fn validate_commit_proof_enforces_binding_and_freshness() {
+    fn validate_commit_proof_enforces_spki_pinning_binding_and_freshness() {
         let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+        let peer_pub = key.public_key();
         let leaf = sha256(b"agent-svid-leaf");
         let target = ResourceUri::parse("https://records.internal/mcp").unwrap();
         let body = br#"{"id":1,"jsonrpc":"2.0","method":"tools/call","params":{}}"#;
@@ -1361,22 +1845,84 @@ mod tests {
         let cert_nb = UnixMillis(now.0 - 60_000);
         let cert_na = UnixMillis(now.0 + 3_600_000);
         let iat_secs = now.0 / 1_000;
+        let peer = PeerProofContext {
+            key: &peer_pub,
+            leaf_thumbprint: &leaf,
+            cert_not_before: cert_nb,
+            cert_not_after: cert_na,
+        };
+        let token_hash = sha256(PRESENTED_TOKEN);
 
         let valid = make_proof(&key, &leaf, target.as_str(), "POST", body, iat_secs);
         assert_eq!(
-            validate_commit_proof_fields(&valid, &leaf, cert_nb, cert_na, &target, body, now),
-            Ok(())
+            validate_commit_proof_fields(&valid, &peer, &target, body, Some(&token_hash), now),
+            Ok(token_hash)
+        );
+        assert_eq!(
+            validate_commit_proof_fields(&valid, &peer, &target, body, None, now),
+            Ok(token_hash)
+        );
+
+        // Self-signed proof using an ephemeral key with the peer's thumbprint MUST fail.
+        let rogue_key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+        let rogue_proof = make_proof(&rogue_key, &leaf, target.as_str(), "POST", body, iat_secs);
+        assert_eq!(
+            validate_commit_proof_fields(&rogue_proof, &peer, &target, body, None, now),
+            Err("invalid_proof")
+        );
+
+        // Proof signed by the genuine SVID key but carrying a mismatched `jwk` header MUST fail.
+        let mismatched_header_jwk = make_proof_with_header_jwk(
+            &key,
+            &rogue_key.public_key(),
+            &leaf,
+            target.as_str(),
+            "POST",
+            body,
+            PRESENTED_TOKEN,
+            iat_secs,
+        );
+        assert_eq!(
+            validate_commit_proof_fields(&mismatched_header_jwk, &peer, &target, body, None, now),
+            Err("invalid_proof")
+        );
+
+        // Non-ES256 peer certificate key MUST fail closed.
+        let ed_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let ed_pub = ed_key.public_key();
+        let ed_peer = PeerProofContext {
+            key: &ed_pub,
+            leaf_thumbprint: &leaf,
+            cert_not_before: cert_nb,
+            cert_not_after: cert_na,
+        };
+        assert_eq!(
+            validate_commit_proof_fields(&valid, &ed_peer, &target, body, None, now),
+            Err("invalid_proof")
+        );
+
+        // Open-time proof bound to a different subject_token MUST fail when expected_ath is pinned.
+        let wrong_token_hash = sha256(b"other-delegation-token");
+        assert_eq!(
+            validate_commit_proof_fields(
+                &valid,
+                &peer,
+                &target,
+                body,
+                Some(&wrong_token_hash),
+                now,
+            ),
+            Err("invalid_proof")
         );
 
         // Expired (>60s TOKEN_MAX_TTL) returns expired_proof so callers can refresh.
         assert_eq!(
             validate_commit_proof_fields(
                 &valid,
-                &leaf,
-                cert_nb,
-                cert_na,
+                &peer,
                 &target,
                 body,
+                None,
                 now.plus(Duration::from_secs(61)),
             ),
             Err("expired_proof")
@@ -1385,70 +1931,102 @@ mod tests {
         // Issued too far in the future returns expired_proof.
         let future = make_proof(&key, &leaf, target.as_str(), "POST", body, iat_secs + 60);
         assert_eq!(
-            validate_commit_proof_fields(&future, &leaf, cert_nb, cert_na, &target, body, now),
+            validate_commit_proof_fields(&future, &peer, &target, body, None, now),
             Err("expired_proof")
         );
 
         // Wrong body hash, target, leaf thumbprint, or empty proof return invalid_proof.
         assert_eq!(
-            validate_commit_proof_fields(
-                &valid,
-                &leaf,
-                cert_nb,
-                cert_na,
-                &target,
-                b"tampered",
-                now,
-            ),
+            validate_commit_proof_fields(&valid, &peer, &target, b"tampered", None, now),
             Err("invalid_proof")
         );
         let other_target = ResourceUri::parse("https://other.internal/mcp").unwrap();
         assert_eq!(
-            validate_commit_proof_fields(&valid, &leaf, cert_nb, cert_na, &other_target, body, now),
+            validate_commit_proof_fields(&valid, &peer, &other_target, body, None, now),
             Err("invalid_proof")
         );
         let other_leaf = sha256(b"other-svid-leaf");
+        let other_leaf_peer = PeerProofContext {
+            key: &peer_pub,
+            leaf_thumbprint: &other_leaf,
+            cert_not_before: cert_nb,
+            cert_not_after: cert_na,
+        };
         assert_eq!(
-            validate_commit_proof_fields(&valid, &other_leaf, cert_nb, cert_na, &target, body, now),
+            validate_commit_proof_fields(&valid, &other_leaf_peer, &target, body, None, now),
             Err("invalid_proof")
         );
         assert_eq!(
-            validate_commit_proof_fields("", &leaf, cert_nb, cert_na, &target, body, now),
+            validate_commit_proof_fields("", &peer, &target, body, None, now),
             Err("invalid_proof")
         );
     }
 
     #[test]
-    fn approvals_satisfy_rules_requires_distinct_approvers_per_rule() {
-        let r1 = RuleId::parse("finance::approve-write").unwrap();
-        let r2 = RuleId::parse("finance::dual-control").unwrap();
-        let required = BTreeMap::from([(r1.clone(), 1), (r2.clone(), 2)]);
+    fn write_control_limiter_isolates_callers_and_recovers_after_window() {
+        let mut limiter = WriteControlLimiter::default();
+        let a = SpiffeId::parse("spiffe://dev.example/ns/finance/sa/agent-a").unwrap();
+        let b = SpiffeId::parse("spiffe://dev.example/ns/finance/sa/agent-b").unwrap();
+        let t0 = Instant::now();
 
-        let entry = |rule: &str, person: &str| ApprovalWire {
-            rule: rule.to_owned(),
-            person: person.to_owned(),
-            credential_id: "cred-1".to_owned(),
-            approved_at: UnixMillis(1_000),
-            fast_decision: false,
-        };
-
-        // Same person twice on dual-control does not satisfy 2 distinct approvers.
-        let duplicate_person = vec![
-            entry(r1.as_str(), "person:a"),
-            entry(r2.as_str(), "person:b"),
-            entry(r2.as_str(), "person:b"),
-        ];
-        assert!(!approvals_satisfy_rules(&required, &duplicate_person));
-
-        let missing_rule = vec![entry(r1.as_str(), "person:a")];
-        assert!(!approvals_satisfy_rules(&required, &missing_rule));
-
-        let satisfied = vec![
-            entry(r1.as_str(), "person:a"),
-            entry(r2.as_str(), "person:b"),
-            entry(r2.as_str(), "person:c"),
-        ];
-        assert!(approvals_satisfy_rules(&required, &satisfied));
+        assert_eq!(limiter.take(EndpointKind::OpenCeremony, &a, 2, t0), Ok(()));
+        assert_eq!(
+            limiter.take(
+                EndpointKind::OpenCeremony,
+                &a,
+                2,
+                t0 + Duration::from_secs(10),
+            ),
+            Ok(())
+        );
+        // Third call within the window fails closed with Retry-After seconds.
+        assert_eq!(
+            limiter.take(
+                EndpointKind::OpenCeremony,
+                &a,
+                2,
+                t0 + Duration::from_secs(10),
+            ),
+            Err(50)
+        );
+        // Another caller and another endpoint remain unaffected.
+        assert_eq!(
+            limiter.take(
+                EndpointKind::OpenCeremony,
+                &b,
+                2,
+                t0 + Duration::from_secs(10),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            limiter.take(
+                EndpointKind::CommitCeremony,
+                &a,
+                2,
+                t0 + Duration::from_secs(10),
+            ),
+            Ok(())
+        );
+        // Once the oldest slot ages out past 60s, caller A is admitted again.
+        assert_eq!(
+            limiter.take(
+                EndpointKind::OpenCeremony,
+                &a,
+                2,
+                t0 + Duration::from_secs(60),
+            ),
+            Ok(())
+        );
+        let reply = rate_limited_reply(50);
+        assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            reply
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("50")
+        );
     }
 
     #[test]

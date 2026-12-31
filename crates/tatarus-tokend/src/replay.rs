@@ -57,9 +57,9 @@ impl Database {
     }
 
     pub(crate) fn shares_writer_with(&self, writer: &str) -> bool {
-        // PostgreSQL roles are cluster-wide. Other databases and alternate
-        // addresses may still reach the same cluster.
-        self.writer == writer
+        // PostgreSQL unquoted roles fold to lowercase and are cluster-wide.
+        // Other databases and alternate addresses may still reach the same cluster.
+        self.writer.eq_ignore_ascii_case(writer)
     }
 
     async fn connect(
@@ -316,11 +316,16 @@ struct ProviderLedger {
     live: BTreeMap<Sha256Digest, UnixMillis>,
 }
 
+struct NonceLedger {
+    latest: UnixMillis,
+    live: BTreeMap<(SpiffeId, Jti), UnixMillis>,
+}
+
 /// A single-replica nonce store. Provider credentials and proof nonces have
 /// independent capacity limits, so one cannot crowd out the other.
 pub struct MemoryReplayStore {
     federation: Mutex<ProviderLedger>,
-    live: Mutex<BTreeMap<(SpiffeId, Jti), UnixMillis>>,
+    live: Mutex<NonceLedger>,
     clock: Arc<dyn Clock>,
     capacity: usize,
 }
@@ -343,12 +348,16 @@ impl MemoryReplayStore {
     /// An empty store of `capacity` nonces.
     #[must_use]
     pub fn with_capacity(clock: Arc<dyn Clock>, capacity: usize) -> Self {
+        let now = clock.now();
         Self {
             federation: Mutex::new(ProviderLedger {
-                latest: clock.now(),
+                latest: now,
                 live: BTreeMap::new(),
             }),
-            live: Mutex::new(BTreeMap::new()),
+            live: Mutex::new(NonceLedger {
+                latest: now,
+                live: BTreeMap::new(),
+            }),
             clock,
             capacity,
         }
@@ -362,19 +371,26 @@ impl ReplayStore for MemoryReplayStore {
         nonce: &Jti,
         expires_at: UnixMillis,
     ) -> Result<(), ReplayError> {
+        let mut ledger = self.live.lock().map_err(|_| ReplayError::Unavailable)?;
+        // Sample the clock while holding the ledger lock (matching
+        // `admit_federated`) so concurrent threads cannot be descheduled
+        // between sampling and locking and trigger a false backward-clock step.
         let now = self.clock.now();
-        let mut live = self.live.lock().map_err(|_| ReplayError::Unavailable)?;
-        // An entry past its expiry is one the proof's own freshness check would refuse anyway,
-        // so collecting it cannot reopen a nonce.
-        live.retain(|_, until| *until > now);
-        let key = (actor.clone(), nonce.clone());
-        if live.contains_key(&key) {
-            return Err(ReplayError::AlreadyUsed);
-        }
-        if live.len() >= self.capacity {
+        // Never prune or admit after a backward clock step or at/past expiry:
+        // a step back after eviction could otherwise reopen a consumed nonce.
+        if now < ledger.latest || now >= expires_at {
             return Err(ReplayError::Unavailable);
         }
-        live.insert(key, expires_at);
+        ledger.latest = now;
+        ledger.live.retain(|_, until| *until > now);
+        let key = (actor.clone(), nonce.clone());
+        if ledger.live.contains_key(&key) {
+            return Err(ReplayError::AlreadyUsed);
+        }
+        if ledger.live.len() >= self.capacity {
+            return Err(ReplayError::Unavailable);
+        }
+        ledger.live.insert(key, expires_at);
         Ok(())
     }
 }
@@ -466,6 +482,43 @@ mod tests {
         store.consume(&actor(), &jti(1), UnixMillis(2_000)).unwrap();
         clock.set(UnixMillis(3_000));
         assert_eq!(store.consume(&actor(), &jti(2), UnixMillis(9_000)), Ok(()));
+    }
+
+    #[test]
+    fn backward_clock_and_expired_nonces_are_refused() {
+        let clock = Arc::new(ManualClock::new(UnixMillis(1_000)));
+        let store = MemoryReplayStore::new(clock.clone());
+        // Already expired (`now >= expires_at`) is refused without admitting.
+        assert_eq!(
+            store.consume(&actor(), &jti(1), UnixMillis(1_000)),
+            Err(ReplayError::Unavailable)
+        );
+        assert_eq!(
+            store.consume(&actor(), &jti(1), UnixMillis(999)),
+            Err(ReplayError::Unavailable)
+        );
+        // Consume, advance past expiry so eviction runs, then step clock backward.
+        assert_eq!(store.consume(&actor(), &jti(1), UnixMillis(2_000)), Ok(()));
+        clock.set(UnixMillis(3_000));
+        assert_eq!(store.consume(&actor(), &jti(2), UnixMillis(9_000)), Ok(()));
+        clock.set(UnixMillis(1_500));
+        assert_eq!(
+            store.consume(&actor(), &jti(1), UnixMillis(2_000)),
+            Err(ReplayError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn shares_writer_with_folds_ascii_case() {
+        let db = Database {
+            address: "127.0.0.1:5432".parse().unwrap(),
+            identity: SpiffeId::parse("spiffe://dev.example/ns/db/sa/pg").unwrap(),
+            database: "tatarus_replay".to_owned(),
+            writer: "Replay_Writer".to_owned(),
+        };
+        assert!(db.shares_writer_with("replay_writer"));
+        assert!(db.shares_writer_with("REPLAY_WRITER"));
+        assert!(!db.shares_writer_with("approval_writer"));
     }
 }
 

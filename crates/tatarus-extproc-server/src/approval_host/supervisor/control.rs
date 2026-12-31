@@ -26,6 +26,9 @@ pub(super) struct Control(UnixStream);
 pub(super) fn private_directory(dir: &Path, owner: u32) -> Result<(u64, u64)> {
     use std::path::{Component, PathBuf};
 
+    // A relative path hides ancestors of the working directory from the
+    // ownership check below. The socket directory must name its full path.
+    ensure!(dir.is_absolute(), "approval directory must be absolute");
     // Remove trailing separators before lstat so a symlink with a trailing
     // slash cannot be mistaken for the private directory it points to, and
     // refuse parent-traversal segments.
@@ -162,7 +165,22 @@ mod tests {
         let other = owner ^ 1;
         fs::create_dir(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(private_directory(&dir, owner).is_ok());
+        // Some container sandboxes present / or /tmp as owned by an unmapped
+        // UID. The guard must refuse that host even for our private child.
+        let trusted_ancestors = temp.path().ancestors().skip(1).all(|ancestor| {
+            let uid = fs::symlink_metadata(ancestor).unwrap().uid();
+            uid == 0 || uid == owner
+        });
+        if trusted_ancestors {
+            assert!(private_directory(&dir, owner).is_ok());
+        } else {
+            assert!(
+                private_directory(&dir, owner)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("ancestor has untrusted owner")
+            );
+        }
         assert!(private_directory(&dir, other).is_err());
         assert!(require_peer(owner, owner).is_ok());
         assert!(require_peer(other, owner).is_err());
@@ -182,7 +200,29 @@ mod tests {
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(private_directory(&nested, owner).is_err());
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(private_directory(&nested, owner).is_ok());
+        if trusted_ancestors {
+            assert!(private_directory(&nested, owner).is_ok());
+        } else {
+            assert!(private_directory(&nested, owner).is_err());
+        }
+    }
+
+    #[test]
+    fn relative_private_directory_cannot_hide_unchecked_ancestors() {
+        let temp = tempfile::tempdir_in(".").unwrap();
+        let owner = rustix::process::geteuid().as_raw();
+        let absolute = temp.path().join("approval");
+        fs::create_dir(&absolute).unwrap();
+        fs::set_permissions(&absolute, fs::Permissions::from_mode(0o700)).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let relative = absolute.strip_prefix(cwd).unwrap();
+        assert!(!relative.is_absolute());
+        assert!(
+            private_directory(relative, owner)
+                .unwrap_err()
+                .to_string()
+                .contains("must be absolute")
+        );
     }
 
     #[tokio::test]

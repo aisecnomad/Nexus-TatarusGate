@@ -1166,3 +1166,123 @@ fn intake_requires_a_dedicated_relying_party_and_a_live_ticket() {
     assert!(desk.intake(finance_ticket(&world)).is_err());
     assert_eq!(desk.held(), 0);
 }
+
+#[tokio::test]
+async fn duplicate_approver_rejection_does_not_burn_sign_count() {
+    let world = TestWorld::new();
+    let clock = Arc::new(ManualClock::new(T0));
+    let desk = desk(&world, &clock, DeskLimits::default());
+
+    let mut intake = world.intake(
+        TICKET_ID,
+        vec![
+            group_hold_wire(RULE, "finance-approvers", "finance-oncall", 2),
+            group_hold_wire("sec::peer-review", "finance-approvers", "finance-oncall", 1),
+        ],
+        true,
+    );
+    let (receipt, _) = desk.intake(intake.clone()).unwrap();
+
+    // Alice approves RULE cleanly at sign_count = 10.
+    let first = decide(
+        &desk,
+        &clock,
+        &world,
+        "person:alice",
+        Decision::Approve,
+        Some(&receipt.notice.code),
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.outcome, OutcomeKind::Recorded);
+
+    // Same rule duplicate (sign_count = 11) and cross-rule duplicate (sign_count = 12)
+    // must be refused WITHOUT advancing Alice's stored sign_count beyond 10.
+    let err_same_rule = decide(
+        &desk,
+        &clock,
+        &world,
+        "person:alice",
+        Decision::Approve,
+        Some(&receipt.notice.code),
+        11,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err_same_rule,
+        DeskError::Ticket(tatarus_approval::ApprovalError::DuplicateApproverForRule)
+    ));
+
+    let page1 = desk.page(&ticket()).await.unwrap();
+    let chal = desk
+        .challenge(
+            &ticket(),
+            &RuleId::parse("sec::peer-review").unwrap(),
+            Decision::Approve,
+        )
+        .await
+        .unwrap();
+    clock.advance(Duration::from_secs(4));
+    let built1 = sign_decision(
+        Decision::Approve.into(),
+        desk.relying_party(),
+        world.key_of("person:alice"),
+        &chal.challenge_id,
+        &page1.h,
+        12,
+    );
+    let sub = AssertionSubmission {
+        rule: "sec::peer-review".to_owned(),
+        decision: Decision::Approve,
+        challenge_id: chal.challenge_id,
+        credential_id: world.credential_of("person:alice"),
+        authenticator_data: tatarus_crypto::b64url_encode(&built1.auth_data),
+        client_data_json: tatarus_crypto::b64url_encode(&built1.client_data_json),
+        signature: tatarus_crypto::b64url_encode(&built1.signature_der),
+        entry_code: Some(receipt.notice.code.clone()),
+        spc_used: false,
+    };
+    let err_cross_rule = desk.submit(&ticket(), sub).await.unwrap_err();
+    assert!(matches!(
+        err_cross_rule,
+        DeskError::Ticket(tatarus_approval::ApprovalError::DuplicateApproverAcrossRules)
+    ));
+
+    // A second ticket using sign_count = 11 succeeds because rejected duplicate
+    // attempts at 11 and 12 did not burn the counter.
+    intake.ticket_id = "apr-45454545-4545-4545-8545-454545454545".to_owned();
+    intake.subject.ticket_nonce = "b8".repeat(32);
+    let (receipt2, _) = desk.intake(intake).unwrap();
+    let tid2 = TicketId::parse("apr-45454545-4545-4545-8545-454545454545").unwrap();
+    let page2 = desk.page(&tid2).await.unwrap();
+    let chal2 = desk
+        .challenge(&tid2, &RuleId::parse(RULE).unwrap(), Decision::Approve)
+        .await
+        .unwrap();
+    clock.advance(Duration::from_secs(4));
+    let built2 = sign_decision(
+        Decision::Approve.into(),
+        desk.relying_party(),
+        world.key_of("person:alice"),
+        &chal2.challenge_id,
+        &page2.h,
+        11,
+    );
+    let sub2 = AssertionSubmission {
+        rule: RULE.to_owned(),
+        decision: Decision::Approve,
+        challenge_id: chal2.challenge_id,
+        credential_id: world.credential_of("person:alice"),
+        authenticator_data: tatarus_crypto::b64url_encode(&built2.auth_data),
+        client_data_json: tatarus_crypto::b64url_encode(&built2.client_data_json),
+        signature: tatarus_crypto::b64url_encode(&built2.signature_der),
+        entry_code: Some(receipt2.notice.code),
+        spc_used: false,
+    };
+    assert_eq!(
+        desk.submit(&tid2, sub2).await.unwrap().outcome,
+        OutcomeKind::Recorded
+    );
+}

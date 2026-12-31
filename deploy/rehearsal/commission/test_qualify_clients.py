@@ -1,9 +1,13 @@
 """Offline checks of the commissioned clients used by the diagnostic driver."""
 
 import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+import ssl
 import subprocess
 import tempfile
+from threading import Thread
+import time
 import unittest
 from unittest.mock import patch
 
@@ -69,6 +73,62 @@ class QualificationClients(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "unexpected workload identity"):
                         read_smoke.exchange("gateway", 8443, self.fixture, read_smoke.GATEWAY, "/mcp")
             connection.request.assert_not_called()
+
+    def test_sampled_tls_read_accepts_a_verified_peer_that_closes_after_the_body(self):
+        def openssl(*args):
+            subprocess.run(["openssl", *args], cwd=self.fixture, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"]
+        openssl("req", "-x509", *key, "-keyout", "ca.key", "-out", "ca.crt", "-subj", "/CN=Test CA",
+                "-days", "1", "-addext", "basicConstraints=critical,CA:TRUE",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+        caller = "spiffe://drill.example/ns/finance/sa/scheduler"
+        for name, purpose, uri in (("tls", "clientAuth", caller), ("server", "serverAuth", read_smoke.GATEWAY)):
+            openssl("req", "-new", *key, "-keyout", name + ".key", "-out", name + ".csr", "-subj", "/CN=" + name)
+            (self.fixture / "leaf.ext").write_text(
+                f"extendedKeyUsage={purpose}\nsubjectAltName=URI:{uri}\n", encoding="utf-8",
+            )
+            openssl("x509", "-req", "-in", name + ".csr", "-CA", "ca.crt", "-CAkey", "ca.key",
+                    "-CAcreateserial", "-days", "1", "-extfile", "leaf.ext", "-out", name + ".crt")
+
+        peers = []
+        body = b"m" * 70_000  # larger than one read1 call under a sampling deadline
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                peers.append(self.connection.getpeercert()["subjectAltName"])
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_3
+            context.verify_mode = ssl.CERT_REQUIRED
+            context.load_verify_locations(self.fixture / "ca.crt")
+            context.load_cert_chain(self.fixture / "server.crt", self.fixture / "server.key")
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            server.timeout = 5
+            thread = Thread(target=server.handle_request, daemon=True)
+            thread.start()
+            deadline = read_smoke.READ_DEADLINE.set(time.monotonic_ns() + 5_000_000_000)
+            try:
+                status, actual, _ = read_smoke.exchange(
+                    "127.0.0.1", server.server_port, self.fixture, read_smoke.GATEWAY, "/mcp",
+                )
+            finally:
+                read_smoke.READ_DEADLINE.reset(deadline)
+                thread.join(5)
+        self.assertEqual((status, actual), (200, body))
+        self.assertEqual(peers, [(("URI", caller),)])
 
     def test_gateway_tcp_probe_has_no_caller_credentials(self):
         with patch.object(driver.commission, "checked") as checked:

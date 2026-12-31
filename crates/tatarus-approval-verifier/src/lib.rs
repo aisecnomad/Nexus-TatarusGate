@@ -118,14 +118,14 @@ pub use counter::{
     PostgresAuthenticatorCounterConfig,
 };
 pub use desk::{BoxFuture, DeskError, TicketDesk};
-pub use desk_api::{ApprovalHandoff, DeskApi, HandoffRefused};
+pub use desk_api::{ApprovalHandoff, DeskApi, HandoffRefused, HandoffTicketState};
 pub use enrol::{
     ApproverEnrolment, AttestationError, AttestationOutcome, AttestationSubmission,
     ENROLMENT_GRANT_PAYLOAD_TYPE, EnrolError, EnrolmentDesk, EnrolmentGrant, EnrolmentLimits,
     EnrolmentOpened, EnrolmentState, EnrolmentStatus, RegistrationChallenge,
 };
 pub use enrol_api::EnrolmentApi;
-pub use local::{DeskLimits, IntakeError, LocalDesk, SPC_INSTRUMENT_ICON_PATH};
+pub use local::{DeskLimits, IntakeError, LocalDesk, SPC_INSTRUMENT_ICON_PATH, VoidTicketError};
 pub use notify::{Notice, Notifier, NotifyError, RedactedLogNotifier, WebhookNotifier};
 pub use origin::{OriginApp, OriginLimits, OriginReport, OriginTls, OriginTlsError, serve_origin};
 pub use remote::RemoteDesk;

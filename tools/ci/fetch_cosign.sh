@@ -10,9 +10,10 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$here/read_lock.sh"
 read_lock "$here/cosign.lock" COSIGN_
 
-mkdir -p "$dest"
-staging="$(mktemp -d "$dest/.cosign-stage.XXXXXXXX")"
-trap 'rm -rf "$staging"' EXIT
+[[ ! -L "$dest" ]] || { echo "refusing symlink destination: $dest" >&2; exit 1; }
+mkdir -p -- "$dest"
+staging="$(mktemp -d -- "$dest/.cosign-stage.XXXXXXXX")"
+trap 'rm -rf -- "$staging"' EXIT
 staged="$staging/cosign"
 binary="$dest/cosign"
 url="https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/${COSIGN_ASSET}"
@@ -21,6 +22,6 @@ curl --fail --silent --show-error --location --proto '=https' --proto-redir '=ht
   --retry 2 --max-time 120 --max-filesize 268435456 --output "$staged" "$url"
 
 echo "${COSIGN_SHA256}  ${staged}" | sha256sum --check --strict
-chmod 0500 "$staged"
-mv -f "$staged" "$binary"
-"$binary" version
+chmod 0500 -- "$staged"
+"$staged" version
+mv -fT -- "$staged" "$binary"

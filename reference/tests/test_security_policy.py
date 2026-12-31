@@ -10,29 +10,37 @@ ROOT = Path(__file__).resolve().parents[2]
 class SecurityPolicy(unittest.TestCase):
     def test_published_evaluation_artifacts_use_a_disposable_key(self):
         body = (ROOT / "SECURITY.md").read_text()
-        evaluation = body.split("\n---\n", 1)[0]
-        self.assertIn("**Pre-Release 1a.**", evaluation)
-        self.assertIn("Linux amd64 binary archive, Debian package", evaluation)
-        self.assertIn("single-host evaluation bundle", evaluation)
-        self.assertIn("disposable test key", evaluation)
+        self.assertNotIn("No release artefact has been published", body)
+        evaluation = body.partition("\n---\n")[0]
+        for phrase in (
+            "**Pre-Release 1a.**",
+            "Linux amd64 binary archive",
+            "Debian package",
+            "single-host evaluation bundle",
+            "disposable evaluation key",
+            "they carry no deployment qualification",
+        ):
+            self.assertIn(phrase, evaluation)
+        self.assertIn("v0.1.0-pre.1a.1", evaluation)
+        self.assertIn("v0.1.0-pre.1a.2", evaluation)
+        self.assertIn("They are not a production release", body)
+        self.assertIn("no production-signed container image", body)
         self.assertNotIn("Every TatarusGate release is", body)
         self.assertNotIn("tatarusgate.dev", body)
         self.assertIn("security/advisories/new", body)
 
     def test_production_publication_requires_provenance_and_approval(self):
         body = (ROOT / "SECURITY.md").read_text()
-        release = body.partition("\n## What a release has to meet\n")[2].split("\n## ", 1)[0]
+        release = body.partition("\n## What a release has to meet\n")[2].partition("\n## ")[0]
         self.assertIn("before the first production release", release)
         self.assertIn("SLSA source-archive provenance", release)
-        publication = body.partition("\n## What publication still requires\n")[2]
-        publication = publication.split("\n---\n", 1)[0]
-        self.assertIn("remain open for production publication", publication)
-        self.assertIn("independent second builder", publication)
-        self.assertIn("Two-maintainer approval", publication)
-        self.assertIn(
-            "Keyless Sigstore signatures on production binaries and container images", publication
-        )
-        self.assertIn("signed CycloneDX SBOM", publication)
+        for requirement, status in (
+            ("Independent second builder", "Open"),
+            ("Two-maintainer release publication", "Open"),
+            ("Keyless Sigstore image & binary signing", "Open"),
+            ("Signed CycloneDX SBOM", "Partial"),
+        ):
+            self.assertIn(f"| **{requirement}** | **{status}** |", release)
 
     def test_scope_covers_the_code_built_from_source(self):
         body = (ROOT / "SECURITY.md").read_text()

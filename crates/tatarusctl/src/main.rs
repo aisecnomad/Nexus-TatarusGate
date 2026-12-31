@@ -9,6 +9,7 @@
 mod export;
 mod network;
 mod policy;
+mod receipt_ledger;
 mod reconcile;
 mod stage;
 mod transport;
@@ -27,7 +28,8 @@ use tatarus_crypto::{PublicKey, SignatureAlgorithm, SigningKey, random};
 use tatarus_revocation_state::local_file;
 use tatarus_revocation_state::receipt::{self, DecisionReceipt, Spool};
 use tatarus_revocation_state::revocation::{
-    Authority, AuthorityCapacity, Head, Kill, KillRequest, Kind, Replica, Selector, unix_ms,
+    Authority, AuthorityCapacity, EMERGENCY_RESERVE, Head, Kill, KillRequest, Kind, Replica,
+    Selector, unix_ms,
 };
 use tatarus_revocation_state::signing_key_from_seed;
 use tokio::io::BufReader;
@@ -51,10 +53,13 @@ enum Command {
     ExportWal(export::Args),
     /// Stage read-only runtime files and optional time-bounded first-start journal bootstrap.
     StageRuntime(stage::StageArgs),
-    /// Verify that a path is a Unix domain socket (used by distroless readiness probes).
+    /// Verify Unix sockets and optionally a local TCP listener for readiness.
     CheckSocket {
-        #[arg(long)]
-        path: PathBuf,
+        #[arg(long = "path", required = true)]
+        paths: Vec<PathBuf>,
+        /// Require a TCP listener on 127.0.0.1 at this port.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        tcp_loopback_port: Option<u16>,
     },
     /// Print the verified AWS-LC module version and startup self-test status.
     #[cfg(feature = "fips")]
@@ -196,6 +201,11 @@ enum Command {
     Policy {
         #[command(subcommand)]
         action: policy::PolicyCommand,
+    },
+    /// Authenticated local Unix-socket Audit Ledger receiver (`serve`, `export`, `verify`).
+    ReceiptLedger {
+        #[command(subcommand)]
+        action: receipt_ledger::Subcommand,
     },
 }
 
@@ -455,7 +465,9 @@ async fn main() -> Result<()> {
         } => {
             // `tatarusctl serve` always opens with this capacity. Refuse a plan
             // that cannot fit even on an empty journal before opening a socket.
-            let capacity = AuthorityCapacity::DEFAULT.max_entries as u64;
+            let capacity = u64::try_from(AuthorityCapacity::DEFAULT.max_entries)?;
+            let automated_pool = u64::try_from(AuthorityCapacity::DEFAULT.automated_pool_limit())?;
+            let emergency_reserve = u64::try_from(EMERGENCY_RESERVE)?;
             if let Some(required) = require_free_slots {
                 ensure!(
                     required <= capacity,
@@ -479,6 +491,9 @@ async fn main() -> Result<()> {
             };
             if let Some(required) = require_free_slots {
                 let free = capacity.saturating_sub(head.sequence);
+                let conservative_drill_slots = free
+                    .saturating_sub(automated_pool)
+                    .saturating_sub(emergency_reserve);
                 ensure!(
                     required <= free,
                     "revocation plan requires {required} free journal slots, but only {free} remain at verified sequence {}",
@@ -491,6 +506,9 @@ async fn main() -> Result<()> {
                         "capacity": capacity,
                         "free_slots": free,
                         "required_free_slots": required,
+                        "automated_pool": automated_pool,
+                        "emergency_reserve": emergency_reserve,
+                        "conservative_drill_slots": conservative_drill_slots,
                     })
                 );
             } else {
@@ -533,10 +551,57 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&head)?);
         }
         Command::Policy { action } => policy::run(action)?,
+        Command::ReceiptLedger { action } => receipt_ledger::run(action).await?,
         Command::ReconcileWal(args) => reconcile::run(args).await?,
         Command::ExportWal(args) => export::run(args).await?,
         Command::StageRuntime(args) => stage::run_stage(args)?,
-        Command::CheckSocket { path } => stage::check_socket(&path)?,
+        Command::CheckSocket {
+            paths,
+            tcp_loopback_port,
+        } => {
+            for path in paths {
+                stage::check_socket(&path)?;
+            }
+            if let Some(port) = tcp_loopback_port {
+                stage::check_tcp_loopback(port)?;
+            }
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn check_socket_requires_paths_and_keeps_each_one() {
+        let args = Args::try_parse_from([
+            "tatarusctl",
+            "check-socket",
+            "--path",
+            "/run/opa.sock",
+            "--path",
+            "/run/ledger.sock",
+            "--tcp-loopback-port",
+            "9443",
+        ])
+        .unwrap();
+        let Command::CheckSocket {
+            paths,
+            tcp_loopback_port,
+        } = args.command
+        else {
+            panic!("expected check-socket");
+        };
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from("/run/opa.sock"),
+                PathBuf::from("/run/ledger.sock")
+            ]
+        );
+        assert_eq!(tcp_loopback_port, Some(9443));
+        assert!(Args::try_parse_from(["tatarusctl", "check-socket"]).is_err());
+    }
 }

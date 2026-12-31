@@ -16,9 +16,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use tatarus_audit_ledger::{
-    AuditLedger, ReceiptEnvelopePayload, SignedReceipt, reconcile_replica_union,
+    AuditAlert, AuditAlertKind, AuditLedger, ReceiptEnvelopePayload, SignedReceipt,
+    reconcile_replica_union,
 };
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::{
@@ -32,7 +33,8 @@ use tatarus_crypto::{
 use tatarus_net::{Address, Client, IdentityPaths, IdentitySource};
 use tatarus_revocation_state::local_file;
 use tatarus_trust::{NodeChain, TrustRoots, VersionGuard};
-use tatarus_wal::reconcile::VerifiedRecords;
+use tatarus_wal::reconcile::{Finding, VerifiedRecords};
+use tatarus_wal::wire::HealthReport;
 use tatarus_wal::{
     MtlsTransport, ReplicaCheckpoint, ReplicaSpec, Replication, SignedAccess, UnionReader,
 };
@@ -40,8 +42,79 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 pub(crate) const CONFIG_LIMIT: usize = 64 * 1024;
-const STREAM_LIMIT: usize = 16 * 1024 * 1024;
 const REPORT_LIMIT: usize = 16 * 1024 * 1024;
+
+/// The two audit commands must apply the same copy, byte and time ceilings.
+/// Omitting the opt-in preserves the original limits, including those of the JSON inputs.
+pub(crate) struct ScanBudget {
+    pub(crate) scan_copies: u64,
+    pub(crate) wal_bytes: u64,
+    pub(crate) export_limit: usize,
+    stream: Limits,
+    events: usize,
+}
+
+impl ScanBudget {
+    pub(crate) fn new(
+        copies: u64,
+        require_free_copies: u64,
+        deadline_ms: u64,
+        large_scan_max_bytes: Option<u64>,
+    ) -> Result<Self> {
+        const STANDARD_STREAM_BYTES: u64 = 16 * 1024 * 1024;
+        const MAX_STREAM_BYTES: u64 = 256 * 1024 * 1024;
+        const STANDARD_EVENTS: u64 = 10_000;
+        const MAX_EVENTS: u64 = 150_000;
+        const STANDARD_EXPORT_BYTES: u64 = 16 * 1024 * 1024;
+        const MAX_EXPORT_BYTES: u64 = 384 * 1024 * 1024;
+        let (max_copies, max_ms) = match large_scan_max_bytes {
+            None => (10_000, 120_000),
+            Some(bytes) => {
+                ensure!(
+                    (1..=4_294_967_296).contains(&bytes),
+                    "invalid large scan byte limit"
+                );
+                (750_000, 3_600_000)
+            }
+        };
+        ensure!(
+            (1..=max_copies).contains(&copies) && (1..=max_ms).contains(&deadline_ms),
+            "invalid scan budget or deadline"
+        );
+        let scan_copies = copies.checked_sub(require_free_copies).with_context(|| {
+            format!("required free WAL copies ({require_free_copies}) exceed max_copies ({copies})")
+        })?;
+        let budget = match large_scan_max_bytes {
+            None => Self {
+                scan_copies,
+                wal_bytes: 10_000 * 64 * 1024,
+                export_limit: usize::try_from(STANDARD_EXPORT_BYTES)?,
+                stream: Limits::new(usize::try_from(STANDARD_STREAM_BYTES)?, 32, 1_000_000),
+                events: usize::try_from(STANDARD_EVENTS)?,
+            },
+            Some(bytes) => {
+                let stream_bytes_u64 = (bytes / 16).clamp(STANDARD_STREAM_BYTES, MAX_STREAM_BYTES);
+                let stream_bytes = usize::try_from(stream_bytes_u64)?;
+                let stream_tokens =
+                    usize::try_from((stream_bytes_u64 / 44).clamp(1_000_000, 6_000_000))?;
+                let events = usize::try_from((bytes / 28_633).clamp(STANDARD_EVENTS, MAX_EVENTS))?;
+                let export_limit = usize::try_from(
+                    bytes
+                        .saturating_mul(2)
+                        .clamp(STANDARD_EXPORT_BYTES, MAX_EXPORT_BYTES),
+                )?;
+                Self {
+                    scan_copies,
+                    wal_bytes: bytes,
+                    export_limit,
+                    stream: Limits::new(stream_bytes, 32, stream_tokens),
+                    events,
+                }
+            }
+        };
+        Ok(budget)
+    }
+}
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -125,6 +198,7 @@ struct Config {
     witness_dir: PathBuf,
     receipt_stream: PathBuf,
     max_copies: u64,
+    large_scan_max_bytes: Option<u64>,
     #[serde(default)]
     require_free_copies: u64,
     deadline_ms: u64,
@@ -245,27 +319,6 @@ pub(crate) fn json<T: serde::de::DeserializeOwned>(path: &Path, maximum: usize) 
         &read(path, maximum)?,
         &Limits::new(maximum, 32, 1_000_000),
     )?)
-}
-
-/// Reserve room in the full-history scan budget for a planned batch of appends.
-/// The union reader checks the remaining allowance against every replica's head
-/// before fetching records.
-pub(crate) fn scan_copy_budget(
-    max_copies: u64,
-    require_free_copies: u64,
-    deadline_ms: u64,
-) -> Result<u64> {
-    ensure!(
-        (1..=10_000).contains(&max_copies) && (1..=120_000).contains(&deadline_ms),
-        "invalid scan budget or deadline"
-    );
-    max_copies
-        .checked_sub(require_free_copies)
-        .with_context(|| {
-            format!(
-                "required free WAL copies ({require_free_copies}) exceed max_copies ({max_copies})"
-            )
-        })
 }
 
 impl WitnessStore {
@@ -623,9 +676,14 @@ fn receipt_ledger(
     identity: SpiffeId,
     roots: &TrustRoots,
     now: tatarus_core::UnixMillis,
+    budget: &ScanBudget,
 ) -> Result<(AuditLedger, ReceiptCounts)> {
-    let events: Vec<ReceiptEvent> = json(path, STREAM_LIMIT)?;
-    ensure!(events.len() <= 10_000, "receipt stream exceeds event limit");
+    let events: Vec<ReceiptEvent> =
+        parse_as(&read(path, budget.stream.max_bytes)?, &budget.stream)?;
+    ensure!(
+        events.len() <= budget.events,
+        "receipt stream exceeds event limit"
+    );
     let mut ledger = AuditLedger::new(identity);
     let mut counts = ReceiptCounts::default();
     for event in events {
@@ -650,19 +708,110 @@ fn receipt_ledger(
     Ok((ledger, counts))
 }
 
+/// Refuse oversized reports and listings before canonicalization allocates a full JSON tree.
+/// These statements use only strings, flags and integers. Their compact JSON
+/// length is independent of member order. The final bytes are checked as well.
+pub(crate) struct ByteBudget(pub(crate) usize);
+
+impl std::io::Write for ByteBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or_else(|| std::io::Error::other("output exceeds its byte limit"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Stream the two variable-length arrays from the joined records. The
+/// budget pass must not allocate a JSON tree or clone digest lists.
+#[derive(Serialize)]
+struct ScanReport<'a> {
+    schema: &'static str,
+    at: tatarus_core::UnixMillis,
+    deployment: &'a str,
+    profile: &'static str,
+    clean: bool,
+    health_clean: bool,
+    heads: &'a BTreeMap<SpiffeId, HealthReport>,
+    unverified: usize,
+    #[serde(serialize_with = "write_findings")]
+    findings: &'a [Finding],
+    #[serde(serialize_with = "write_alerts")]
+    alerts: &'a [AuditAlert],
+    checkpoint_sha256: Option<Sha256Digest>,
+    previous_checkpoint_sha256: Option<Sha256Digest>,
+}
+
+fn write_findings<S: Serializer>(items: &[Finding], serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Row<'a> {
+        kind: String,
+        operation_id: &'a Option<OperationId>,
+        records: &'a [Sha256Digest],
+    }
+
+    serializer.collect_seq(items.iter().map(|item| Row {
+        kind: format!("{:?}", item.kind),
+        operation_id: &item.operation_id,
+        records: &item.records,
+    }))
+}
+
+fn write_alerts<S: Serializer>(items: &[AuditAlert], serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Row<'a> {
+        kind: AuditAlertKind,
+        operation_id: &'a Option<OperationId>,
+        jti: &'a Option<Jti>,
+        records: &'a [Sha256Digest],
+        summary: &'static str,
+    }
+
+    serializer.collect_seq(items.iter().map(|item| Row {
+        kind: item.kind,
+        operation_id: &item.operation_id,
+        jti: &item.jti,
+        records: &item.wal_record_digests,
+        summary: item.summary,
+    }))
+}
+
+impl ScanReport<'_> {
+    fn encode(&self, limit: usize) -> Result<Vec<u8>> {
+        serde_json::to_writer(ByteBudget(limit), self)
+            .context("reconciliation report exceeds its byte limit")?;
+        let encoded = canonical_bytes_of(self)?;
+        ensure!(
+            encoded.len() <= limit,
+            "reconciliation report exceeds its byte limit"
+        );
+        Ok(encoded)
+    }
+}
+
 pub(crate) async fn run(args: Args) -> Result<()> {
+    run_within(args, REPORT_LIMIT).await
+}
+
+async fn run_within(args: Args, report_limit: usize) -> Result<()> {
     let config: Config = json(&args.config, CONFIG_LIMIT)?;
+    let budget = ScanBudget::new(
+        config.max_copies,
+        config.require_free_copies,
+        config.deadline_ms,
+        config.large_scan_max_bytes,
+    )?;
     ensure!(
         args.expected_identity
             .as_ref()
             .is_none_or(|id| id == &config.identity.spiffe_id),
         "configured audit SPIFFE ID differs from --expected-identity"
     );
-    let scan_copies = scan_copy_budget(
-        config.max_copies,
-        config.require_free_copies,
-        config.deadline_ms,
-    )?;
     ensure!(args.output.is_absolute(), "output must be an absolute path");
     let witness_path = config.witness_dir.canonicalize()?;
     let checkpoint_store = args
@@ -800,6 +949,7 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         config.identity.spiffe_id.clone(),
         &roots,
         now,
+        &budget,
     )?;
     let prior = match (&args.previous_checkpoint, expected) {
         (None, Some(pin)) if args.auto_chain => Some(
@@ -818,8 +968,9 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         _ => anyhow::bail!("previous checkpoint and independent pin are required"),
     };
     let transport = MtlsTransport::new(Client::new(identity));
-    let reader = UnionReader::new(replication, &roots, &grants, scan_copies)
+    let reader = UnionReader::new(replication, &roots, &grants, budget.scan_copies)
         .with_profile(profile)
+        .with_byte_limit(budget.wal_bytes)
         .require_access_document(applied.0, applied.1);
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(config.deadline_ms))
@@ -861,30 +1012,25 @@ pub(crate) async fn run(args: Args) -> Result<()> {
         None
     };
     let next_pin = checkpoint.as_ref().map(|c| sha256(&c.payload));
-    let findings: Vec<_> = report.wal_findings.iter().map(|f| serde_json::json!({
-        "kind": format!("{:?}", f.kind), "operation_id": f.operation_id, "records": f.records,
-    })).collect();
-    let alerts: Vec<_> = report
-        .alerts
-        .iter()
-        .map(|a| {
-            serde_json::json!({
-                "kind": a.kind, "operation_id": a.operation_id, "jti": a.jti,
-                "records": a.wal_record_digests, "summary": a.summary,
-            })
-        })
-        .collect();
-    let encoded = canonical_bytes_of(&serde_json::json!({
-        "schema": "tatarusgate/wal-reconciliation/v1", "at": now, "deployment": config.deployment,
-        "profile": if profile.is_test_environment() { "test-environment" } else { "production" },
-        "clean": clean, "health_clean": health_clean, "heads": union.heads(), "unverified": union.unverified().len(),
-        "findings": findings, "alerts": alerts, "checkpoint_sha256": next_pin,
-        "previous_checkpoint_sha256": expected,
-    }))?;
-    ensure!(
-        encoded.len() <= REPORT_LIMIT,
-        "reconciliation report exceeds its byte limit"
-    );
+    let encoded = ScanReport {
+        schema: "tatarusgate/wal-reconciliation/v1",
+        at: now,
+        deployment: &config.deployment,
+        profile: if profile.is_test_environment() {
+            "test-environment"
+        } else {
+            "production"
+        },
+        clean,
+        health_clean,
+        heads: union.heads(),
+        unverified: union.unverified().len(),
+        findings: &report.wal_findings,
+        alerts: &report.alerts,
+        checkpoint_sha256: next_pin,
+        previous_checkpoint_sha256: expected,
+    }
+    .encode(report_limit)?;
     // Artifacts become durable before any independent pin advances. An interrupted
     // generation stays available for investigation and is never silently replaced.
     let checkpoint_bytes = checkpoint.as_ref().map(canonical_bytes_of).transpose()?;
@@ -935,6 +1081,79 @@ mod tests {
             checkpoint: sha256(&[digest]),
             at: UnixMillis(at),
         }
+    }
+
+    #[test]
+    fn extended_scans_require_explicit_bounded_capacity() {
+        let standard = ScanBudget::new(10_000, 0, 120_000, None).unwrap();
+        assert_eq!(standard.scan_copies, 10_000);
+        assert_eq!(standard.wal_bytes, 655_360_000);
+        assert_eq!(standard.events, 10_000);
+        assert_eq!(standard.export_limit, 16 * 1024 * 1024);
+        assert!(ScanBudget::new(10_001, 0, 120_000, None).is_err());
+        assert!(ScanBudget::new(1, 0, 120_001, None).is_err());
+        assert!(ScanBudget::new(10, 11, 1_000, None).is_err());
+        assert_eq!(ScanBudget::new(10, 10, 1_000, None).unwrap().scan_copies, 0);
+
+        let tiny = ScanBudget::new(10_000, 0, 120_000, Some(1)).unwrap();
+        assert_eq!(tiny.wal_bytes, 1);
+        assert_eq!(tiny.events, 10_000);
+        assert_eq!(tiny.stream.max_bytes, 16 * 1024 * 1024);
+        assert_eq!(tiny.export_limit, 16 * 1024 * 1024);
+
+        let bytes = Some(4_294_967_296);
+        let large = ScanBudget::new(750_000, 1_000, 3_600_000, bytes).unwrap();
+        assert_eq!(large.scan_copies, 749_000);
+        assert_eq!(large.events, 150_000);
+        assert_eq!(large.stream.max_bytes, 256 * 1024 * 1024);
+        assert_eq!(large.export_limit, 384 * 1024 * 1024);
+        assert!(ScanBudget::new(0, 0, 1, bytes).is_err());
+        assert!(ScanBudget::new(1, 0, 0, bytes).is_err());
+        assert!(ScanBudget::new(750_001, 0, 1, bytes).is_err());
+        assert!(ScanBudget::new(1, 0, 3_600_001, bytes).is_err());
+        assert!(ScanBudget::new(1, 0, 1, Some(0)).is_err());
+        assert!(ScanBudget::new(1, 0, 1, Some(4_294_967_297)).is_err());
+        // Capacity model only. Five 6 KiB copies per replica and minute
+        // include a four-record read plus the revocation entry itself.
+        let copies = 43_200 * 5 * 3;
+        let campaign = ScanBudget::new(copies, 0, 3_600_000, bytes).unwrap();
+        assert!(copies.saturating_mul(6144) <= campaign.wal_bytes);
+    }
+
+    #[test]
+    fn report_budget_includes_every_digest_and_alert_summary() {
+        let finding = Finding {
+            kind: tatarus_wal::reconcile::FindingKind::UnverifiedRecord,
+            operation_id: None,
+            records: vec![sha256(b"record")],
+        };
+        let alert = AuditAlert {
+            kind: AuditAlertKind::InvalidRecordSignature,
+            operation_id: None,
+            jti: None,
+            wal_record_digests: finding.records.clone(),
+            summary: finding.kind.summary(),
+        };
+        let findings = vec![finding; 256];
+        let alerts = vec![alert; 256];
+        let report = ScanReport {
+            schema: "tatarusgate/wal-reconciliation/v1",
+            at: UnixMillis(1),
+            deployment: "bounded",
+            profile: "production",
+            clean: false,
+            health_clean: true,
+            heads: &BTreeMap::new(),
+            unverified: findings.len(),
+            findings: &findings,
+            alerts: &alerts,
+            checkpoint_sha256: None,
+            previous_checkpoint_sha256: None,
+        };
+        let bytes = canonical_bytes_of(&report).unwrap();
+        let short = bytes.len().checked_sub(1).unwrap();
+        assert!(report.encode(short).is_err());
+        assert_eq!(report.encode(bytes.len()).unwrap(), bytes);
     }
 
     #[test]
@@ -1444,6 +1663,13 @@ mod tests {
             auto_chain: false,
             checkpoint_store: None,
         };
+        let error = run_within(next(), 1).await.unwrap_err();
+        assert!(error.to_string().contains("report exceeds"), "{error}");
+        assert!(!dir.path().join("next").exists());
+        assert_eq!(
+            json::<Witness>(&witness_dir.join("current.json"), 4096).unwrap(),
+            saved
+        );
         assert_eq!(report.get("profile").unwrap(), "production");
         // A test deployment cannot inherit even an empty production checkpoint.
         let mut test = config.clone();
