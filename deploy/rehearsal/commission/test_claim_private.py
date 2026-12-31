@@ -232,6 +232,37 @@ class PrivateReview(unittest.TestCase):
         freeze.assert_not_called()
         self.assertFalse(self.target.exists())
 
+    def test_rejects_noncanonical_private_json_and_malformed_pins(self):
+        files = self.fixture()
+        pin = private.save(self.target, files, self.commit)
+        for bad_pin in ("", "short", "G" * 64, pin.upper(), None, 123):
+            with self.subTest(bad_pin=bad_pin), self.assertRaisesRegex(ValueError, "^private review refused$"):
+                private.verify(self.target, self.commit, bad_pin)
+        for name in ("policy-controls.json", "delegation.json", "publication-recording.json"):
+            spaced = files[name].replace(b":", b": ", 1)
+            self.assertNotEqual(spaced, files[name])
+            marker = private._manifest({**files, name: spaced}, self.commit, "operator-collector")
+            (self.target / name).write_bytes(spaced)
+            (self.target / private.MARKER).write_bytes(marker)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "^private review refused$"):
+                private.verify(self.target, self.commit, private.digest(marker))
+            (self.target / name).write_bytes(files[name])
+        (self.target / private.MARKER).write_bytes(private._manifest(files, self.commit, "operator-collector"))
+        private.verify(self.target, self.commit, pin)
+
+    def test_save_verifies_manifest_readback_after_publishing(self):
+        files = self.fixture()
+        real_read = private._read
+
+        def corrupt_manifest_readback(folder, name):
+            if name == private.MARKER:
+                return b"{}\n"
+            return real_read(folder, name)
+
+        with patch.object(private, "_read", corrupt_manifest_readback):
+            with self.assertRaisesRegex(ValueError, "^private review refused$"):
+                private.save(self.target, files, self.commit)
+
 
 if __name__ == "__main__":
     unittest.main()

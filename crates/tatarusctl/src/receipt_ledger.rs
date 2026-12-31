@@ -33,7 +33,7 @@ use http::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
-use rustix::fs::{Mode, OFlags, open};
+use rustix::fs::{AtFlags, Mode, OFlags, open, openat, unlinkat};
 use serde::{Deserialize, Serialize};
 use tatarus_audit_ledger::{
     AuditLedger, CheckpointPayload, NodeInstanceId, NodeRegistrationUndo, NodeStreamState,
@@ -358,8 +358,12 @@ fn read_nofollow_regular(path: &Path, limit: usize) -> Result<Vec<u8>> {
         "{} must be a regular file, not a symlink",
         path.display()
     );
-    let fd = open(path, OFlags::RDONLY | OFlags::NOFOLLOW, Mode::empty())
-        .with_context(|| format!("open {}", path.display()))?;
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("open {}", path.display()))?;
     let file = File::from(fd);
     let opened = file.metadata()?;
     ensure!(
@@ -494,7 +498,7 @@ fn open_and_fold_journal(
     check_private_meta(&meta, owner, "ledger journal")?;
     let fd = open(
         &journal_path,
-        OFlags::RDONLY | OFlags::NOFOLLOW,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .with_context(|| format!("open {}", journal_path.display()))?;
@@ -670,7 +674,7 @@ impl StoreState {
         let lock_path = dir_path.join(LOCK_FILE);
         let lock_fd = open(
             &lock_path,
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::from_bits_truncate(0o600),
         )
         .with_context(|| format!("open lock {}", lock_path.display()))?;
@@ -709,7 +713,11 @@ impl StoreState {
         let (journal_file, dir_synced) = if exists {
             let fd = open(
                 &journal_path,
-                OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW,
+                OFlags::WRONLY
+                    | OFlags::APPEND
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::CLOEXEC,
                 Mode::empty(),
             )
             .with_context(|| format!("open journal writer {}", journal_path.display()))?;
@@ -785,7 +793,7 @@ impl StoreState {
         }
 
         if self.journal_file.is_none() {
-            let nofollow = i32::try_from(OFlags::NOFOLLOW.bits())
+            let nofollow = i32::try_from((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits())
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             let file = OpenOptions::new()
                 .create_new(true)
@@ -818,8 +826,22 @@ impl StoreState {
         // Sync the directory entry before writing bytes so a directory fsync
         // failure can never leave seq 1 on disk while self.bytes remains 0.
         if !self.dir_synced {
-            File::open(&self.dir_path)
-                .and_then(|dir| dir.sync_all())
+            let dir_fd = open(
+                &self.dir_path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let dir = File::from(dir_fd);
+            let dir_meta = dir
+                .metadata()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            if check_private_meta(&dir_meta, self.owner, "state directory").is_err()
+                || !dir_meta.is_dir()
+            {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            dir.sync_all()
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             self.dir_synced = true;
         }
@@ -1271,17 +1293,39 @@ fn run_export(args: ExportArgs) -> Result<()> {
         (1..=MAX_EXPORT_BYTES_CEILING).contains(&args.max_export_bytes),
         "--max-export-bytes must be between 1 and {MAX_EXPORT_BYTES_CEILING}"
     );
+    ensure!(
+        !args.output.as_os_str().as_encoded_bytes().ends_with(b"/"),
+        "export output path must name a file, not a directory"
+    );
+    let file_name = args
+        .output
+        .file_name()
+        .context("export output path must name a file")?;
+    let parent_path = args
+        .output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent_dir = File::from(
+        open(
+            parent_path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("open export parent {}", parent_path.display()))?,
+    );
     let own_uid = PeerCredPolicy::current_process()?.uid;
     let roots = load_pinned_trust_roots(&args.trust_roots, &args.trust_roots_sha256)?;
     let now = SystemClock.now();
-    let nofollow = i32::try_from(OFlags::NOFOLLOW.bits())?;
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(nofollow)
-        .open(&args.output)
-        .with_context(|| format!("create {}", args.output.display()))?;
+    let file = File::from(
+        openat(
+            &parent_dir,
+            file_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .with_context(|| format!("create {}", args.output.display()))?,
+    );
 
     let outcome = (|| -> Result<u64> {
         let mut writer = BoundedWriter {
@@ -1328,9 +1372,7 @@ fn run_export(args: ExportArgs) -> Result<()> {
             .into_inner()
             .map_err(|err| anyhow::anyhow!("flush export writer: {}", err.error()))?;
         file.sync_all()?;
-        if let Some(parent) = args.output.parent().filter(|p| !p.as_os_str().is_empty()) {
-            File::open(parent)?.sync_all()?;
-        }
+        parent_dir.sync_all()?;
         Ok(exported)
     })();
 
@@ -1343,7 +1385,7 @@ fn run_export(args: ExportArgs) -> Result<()> {
             Ok(())
         }
         Err(err) => {
-            let _removed = fs::remove_file(&args.output);
+            let _removed = unlinkat(&parent_dir, file_name, AtFlags::empty());
             Err(err)
         }
     }
@@ -1996,6 +2038,39 @@ mod tests {
             .is_err()
         );
         assert!(!limited_bytes.exists());
+
+        let real_export_dir = dir.path().join("real-export-dir");
+        fs::create_dir(&real_export_dir).unwrap();
+        let sym_export_dir = dir.path().join("sym-export-dir");
+        std::os::unix::fs::symlink(&real_export_dir, &sym_export_dir).unwrap();
+        assert!(
+            run_export(ExportArgs {
+                state_dir: state_dir.clone(),
+                trust_roots: roots_path.clone(),
+                trust_roots_sha256: roots_sha.clone(),
+                ledger_identity: fix.ledger_id.clone(),
+                output: sym_export_dir.join("stream.json"),
+                max_bytes: DEFAULT_MAX_LEDGER_BYTES,
+                max_events: DEFAULT_MAX_EXPORT_EVENTS,
+                max_export_bytes: DEFAULT_MAX_EXPORT_BYTES,
+            })
+            .is_err()
+        );
+        assert!(!real_export_dir.join("stream.json").exists());
+
+        assert!(
+            run_export(ExportArgs {
+                state_dir: state_dir.clone(),
+                trust_roots: roots_path.clone(),
+                trust_roots_sha256: roots_sha.clone(),
+                ledger_identity: fix.ledger_id.clone(),
+                output: PathBuf::from(format!("{}/", real_export_dir.display())),
+                max_bytes: DEFAULT_MAX_LEDGER_BYTES,
+                max_events: DEFAULT_MAX_EXPORT_EVENTS,
+                max_export_bytes: DEFAULT_MAX_EXPORT_BYTES,
+            })
+            .is_err()
+        );
 
         let export_path = dir.path().join("receipt-stream.json");
         run_export(ExportArgs {

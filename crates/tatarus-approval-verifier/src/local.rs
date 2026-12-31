@@ -226,7 +226,15 @@ struct Held {
 
 enum ReservationKind {
     Intake,
-    Handoff,
+    Handoff {
+        creator: Option<tatarus_core::SpiffeId>,
+    },
+}
+
+struct HandedOff {
+    expires: UnixMillis,
+    creator: Option<tatarus_core::SpiffeId>,
+    status: Option<TicketStatus>,
 }
 
 struct Inner {
@@ -235,7 +243,7 @@ struct Inner {
     reserved: BTreeMap<TicketId, ReservationKind>,
     // A transferred ID cannot be reused before expiry. Only an acknowledged
     // handoff has an approved status visible to the intake caller.
-    handed_off: BTreeMap<TicketId, (UnixMillis, Option<TicketStatus>)>,
+    handed_off: BTreeMap<TicketId, HandedOff>,
     // A counter belongs to a credential across every ticket on this desk.
     sign_counts: BTreeMap<CredentialId, u32>,
 }
@@ -422,11 +430,18 @@ impl LocalDesk {
         let cached = {
             let inner = self.lock();
             // An intake still awaiting delivery has no public status at all.
-            if matches!(inner.reserved.get(ticket), Some(ReservationKind::Handoff)) {
+            if matches!(
+                inner.reserved.get(ticket),
+                Some(ReservationKind::Handoff { .. })
+            ) {
                 return Err(DeskError::Unavailable);
             }
-            if let Some((expires, status)) = inner.handed_off.get(ticket) {
-                status.as_ref().filter(|_| now < *expires).cloned()
+            if let Some(handed_off) = inner.handed_off.get(ticket) {
+                handed_off
+                    .status
+                    .as_ref()
+                    .filter(|_| now < handed_off.expires)
+                    .cloned()
             } else {
                 return Ok(inner
                     .tickets
@@ -460,21 +475,24 @@ impl LocalDesk {
     /// an approved, redeemed, denied, expired, or handed-off ticket.
     ///
     /// # Errors
-    /// Returns [`VoidTicketError::Unknown`] when no live ticket with this ID
-    /// exists and [`VoidTicketError::NotPending`] when the ticket is already in
-    /// another non-pending state or reserved in flight.
+    /// Returns [`VoidTicketError::Unknown`] when no live committed ticket with
+    /// this ID exists (including undelivered intake reservations) and
+    /// [`VoidTicketError::NotPending`] when the ticket is already in another
+    /// non-pending state or being handed off.
     pub fn void_pending(&self, ticket: &TicketId) -> Result<TicketStatus, VoidTicketError> {
         self.void_pending_for(ticket, None)
     }
 
     /// Variant of [`Self::void_pending`] that enforces creator SPIFFE ID
     /// ownership when `caller` is provided and the ticket recorded an intake
-    /// creator (hiding foreign tickets as [`VoidTicketError::Unknown`]).
+    /// creator (hiding foreign pending, in-flight-handoff, and handed-off
+    /// tickets as [`VoidTicketError::Unknown`]).
     ///
     /// # Errors
-    /// Returns [`VoidTicketError::Unknown`] when no live ticket owned by
-    /// `caller` exists and [`VoidTicketError::NotPending`] when the ticket is
-    /// reserved during intake delivery or no longer pending.
+    /// Returns [`VoidTicketError::Unknown`] when no live committed ticket owned
+    /// by `caller` exists (including undelivered intake reservations) and
+    /// [`VoidTicketError::NotPending`] when the caller's ticket is being handed
+    /// off or no longer pending.
     pub fn void_pending_for(
         &self,
         ticket: &TicketId,
@@ -482,15 +500,31 @@ impl LocalDesk {
     ) -> Result<TicketStatus, VoidTicketError> {
         let mut inner = self.lock();
         let now = self.clock.now();
-        if let Some((expires, status)) = inner.handed_off.get(ticket) {
-            return if now < *expires && status.is_some() {
+        if let Some(handed_off) = inner.handed_off.get(ticket) {
+            if let (Some(expected), Some(actual)) = (&handed_off.creator, caller)
+                && expected != actual
+            {
+                return Err(VoidTicketError::Unknown);
+            }
+            return if now < handed_off.expires && handed_off.status.is_some() {
                 Err(VoidTicketError::NotPending)
             } else {
                 Err(VoidTicketError::Unknown)
             };
         }
-        if inner.reserved.contains_key(ticket) {
-            return Err(VoidTicketError::NotPending);
+        match inner.reserved.get(ticket) {
+            // An intake awaiting notice delivery is invisible to all callers
+            // (matching `intake_status`) until committed.
+            Some(ReservationKind::Intake) => return Err(VoidTicketError::Unknown),
+            Some(ReservationKind::Handoff { creator }) => {
+                if let (Some(expected), Some(actual)) = (creator, caller)
+                    && expected != actual
+                {
+                    return Err(VoidTicketError::Unknown);
+                }
+                return Err(VoidTicketError::NotPending);
+            }
+            None => {}
         }
         let Some(held) = inner.tickets.get_mut(ticket) else {
             return Err(VoidTicketError::Unknown);
@@ -632,13 +666,15 @@ impl LocalDesk {
             || inner
                 .handed_off
                 .get(&ticket_id)
-                .is_some_and(|(expires, _)| now < *expires)
+                .is_some_and(|handed_off| now < handed_off.expires)
         {
             return Err(IntakeError::Duplicate);
         }
         inner.handed_off.remove(&ticket_id);
         if inner.full(self.limits.max_tickets) {
-            inner.handed_off.retain(|_, (expires, _)| now < *expires);
+            inner
+                .handed_off
+                .retain(|_, handed_off| now < handed_off.expires);
             let terminal: Vec<TicketId> = inner
                 .tickets
                 .iter()
@@ -1176,10 +1212,14 @@ impl LocalDesk {
             // the lock before entering the Token Service.
             let approved = tickets.remove(ticket).ok_or(DeskError::Unavailable)?;
             let expires = approved.ticket.subject().expires_at;
+            let creator = approved.creator.clone();
             let status = Self::ticket_status(&approved, now);
-            inner
-                .reserved
-                .insert(ticket.clone(), ReservationKind::Handoff);
+            inner.reserved.insert(
+                ticket.clone(),
+                ReservationKind::Handoff {
+                    creator: creator.clone(),
+                },
+            );
             let mut reservation = Reservation {
                 desk: self,
                 id: ticket.clone(),
@@ -1190,9 +1230,14 @@ impl LocalDesk {
             let mut inner = self.lock();
             inner.reserved.remove(ticket);
             reservation.active = false;
-            inner
-                .handed_off
-                .insert(ticket.clone(), (expires, result.is_ok().then_some(status)));
+            inner.handed_off.insert(
+                ticket.clone(),
+                HandedOff {
+                    expires,
+                    creator,
+                    status: result.is_ok().then_some(status),
+                },
+            );
             result.map_err(|_| DeskError::Unavailable)?;
         }
         Ok(outcome)

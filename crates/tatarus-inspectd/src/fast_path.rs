@@ -749,6 +749,14 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+fn unescaped_secret_char(ch: char) -> char {
+    if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_') {
+        ch.to_ascii_lowercase()
+    } else {
+        ' '
+    }
+}
+
 fn unescape_json_and_url_delimiters(text: &str) -> Option<String> {
     if !text.as_bytes().iter().any(|&b| b == b'\\' || b == b'%') {
         return None;
@@ -785,11 +793,7 @@ fn unescape_json_and_url_delimiters(text: &str) -> Option<String> {
                     && let (Some(hi), Some(lo)) = (hex_nibble(h2), hex_nibble(h3))
                 {
                     let ch = char::from((hi << 4) | lo);
-                    buf.push(if ch.is_ascii_alphanumeric() {
-                        ch.to_ascii_lowercase()
-                    } else {
-                        ' '
-                    });
+                    buf.push(unescaped_secret_char(ch));
                     i = i.saturating_add(6);
                     continue;
                 }
@@ -813,11 +817,7 @@ fn unescape_json_and_url_delimiters(text: &str) -> Option<String> {
                     s
                 });
                 let ch = char::from(decoded);
-                buf.push(if ch.is_ascii_alphanumeric() {
-                    ch.to_ascii_lowercase()
-                } else {
-                    ' '
-                });
+                buf.push(unescaped_secret_char(ch));
                 i = i.saturating_add(3);
                 continue;
             }
@@ -1182,6 +1182,18 @@ mod tests {
         ));
         assert!(contains_normalized_secret(
             "-----Begin RSA Private Key----- body -----End RSA Private Key-----"
+        ));
+        assert!(contains_normalized_secret(
+            "%2d%2d%2d%2d%2dBEGIN%20PRIVATE%20KEY%2d%2d%2d%2d%2d"
+        ));
+        assert!(contains_normalized_secret(
+            r"\u002d\u002d\u002d\u002d\u002dBEGIN\u0020RSA\u0020PRIVATE\u0020KEY\u002d\u002d\u002d\u002d\u002d"
+        ));
+        assert!(contains_normalized_secret(
+            "tok%3deyJhbGciOiJIUzI1NiIs%2eeyJzdWIiOiIxMjM0NTY3ODkwIn0%2ec2lnbmF0dXJl%2d%5f12345"
+        ));
+        assert!(contains_normalized_secret(
+            r#"{"t":"eyJhbGciOiJIUzI1NiIs\u002eeyJzdWIiOiIxMjM0NTY3ODkwIn0\u002ec2lnbmF0dXJl\u002d\u005f12345"}"#
         ));
         assert!(contains_normalized_secret("AkIaIOSFODNN7EXAMPLE"));
         assert!(!contains_normalized_secret(

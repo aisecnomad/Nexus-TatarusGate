@@ -186,7 +186,8 @@ def rehearse(kube, fixture, distribution, deployment, receipt, transaction, pred
                               source=source)
         if source is not None:
             source["publication-recording.json"] = json.dumps(
-                {**corpus, "txn_sha256": transaction_pin}, separators=(",", ":"), sort_keys=True).encode("ascii")
+                {**corpus, "txn_sha256": transaction_pin}, separators=(",", ":"), sort_keys=True,
+                allow_nan=False).encode("ascii")
         return report
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError,
             subprocess.SubprocessError):

@@ -484,6 +484,28 @@ async fn tampered_symlinked_or_world_readable_arrival_log_fails_closed() {
     std::os::unix::fs::symlink(&target, &log_path).unwrap();
     assert!(verify_arrival_log(&state_dir, owner, DEFAULT_MAX_ARRIVAL_BYTES).is_err());
     assert!(MemoryBackend::open_durable(&state_dir, owner, None, Arc::new(SystemClock)).is_err());
+
+    // 5. Restore arrival log, verify loose live directory mode fails closed on live reads.
+    fs::remove_file(&log_path).unwrap();
+    fs::write(&log_path, &original).unwrap();
+    fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let live = MemoryBackend::open_durable(&state_dir, owner, None, Arc::new(SystemClock)).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(live.arrivals().is_err());
+    assert_eq!(
+        live.read_attributed(&rec_id, &sample_attribution(8, 0x88, "pod-gw-01"))
+            .await,
+        Err(BackendError::Unavailable)
+    );
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    drop(live);
+
+    // 6. Symlink substitution of records.v1 fails closed on reopen.
+    let records_path = state_dir.join("records.v1");
+    let records_decoy = dir.path().join("decoy-records.v1");
+    fs::rename(&records_path, &records_decoy).unwrap();
+    std::os::unix::fs::symlink(&records_decoy, &records_path).unwrap();
+    assert!(MemoryBackend::open_durable(&state_dir, owner, None, Arc::new(SystemClock)).is_err());
 }
 
 #[tokio::test]
