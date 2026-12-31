@@ -7,3 +7,10 @@
 755d94004d55637c5068cbce5054c62efab7066e:crates/tatarus-inspection/src/zones.rs:generic-api-key:1068
 755d94004d55637c5068cbce5054c62efab7066e:crates/tatarus-inspection/src/zones.rs:generic-api-key:1073
 755d94004d55637c5068cbce5054c62efab7066e:crates/tatarus-inspection/src/zones.rs:generic-api-key:1074
+
+# PR #613 tests encoded delimiters in the local secret detector. The PEM
+# header contains no key material. Both JWT examples have a dummy signature.
+# Limit these exceptions to the original test lines in this commit.
+24097141f9e735944684b019bba12d0ed6bb8d57:crates/tatarus-inspectd/src/fast_path.rs:private-key:1187
+24097141f9e735944684b019bba12d0ed6bb8d57:crates/tatarus-inspectd/src/fast_path.rs:jwt:1193
+24097141f9e735944684b019bba12d0ed6bb8d57:crates/tatarus-inspectd/src/fast_path.rs:jwt:1196
