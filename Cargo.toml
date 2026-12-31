@@ -104,7 +104,7 @@ base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
 unicode-normalization = { version = "=0.1.26", default-features = false }
 time = { version = "=0.3.55", default-features = false, features = ["parsing"] }
 prost = { version = "=0.14.6", default-features = false, features = ["std", "derive"] }
-thiserror = { version = "=2.0.21", default-features = false, features = ["std"] }
+thiserror = { version = "=2.0.24", default-features = false, features = ["std"] }
 
 # Third-party crates: cryptography and TLS. All cryptography goes through
 # tatarus-crypto, which is the only crate that names aws-lc-rs. A FIPS build
