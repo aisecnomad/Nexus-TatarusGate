@@ -223,21 +223,41 @@ python3 -I "$POLICY/tools/traceability/deployment_manifest.py" \
 
 The command writes a manifest only when the cluster runs what the manifest says.
 Discard the empty file of a refused run. The same deployment always gives the same
-bytes. After the last observation, save new inventories and values outside
-`PROOFS`, write the manifest from them and compare the two files.
+bytes. After each input renewal and after the last observation, collect fresh
+Node, Pod and Helm-values inventories outside `PROOFS`. Run the same command with
+`--expected-manifest "$DEPLOYMENT"` and the fresh input paths. It refuses a
+changed candidate before printing the new manifest. Compare its output byte for
+byte with `$DEPLOYMENT` and retain the inventories and comparison result.
 
-The manifest leaves out the values that name Secrets and ConfigMaps, and
-`inputRevision`. A renewal of certificates, keys or staged files replaces only
-those, so it keeps the candidate. The chart takes no secret as a value. Any
-other change of a value, the chart, an image or the Kubernetes version makes
-another candidate, and captures of the former one no longer count for it. For
-RC-6, choose a WAL access document that stays valid for the whole 30 days: its
-digest is part of the manifest.
+```sh
+helm get values "$RELEASE" --namespace "$NAMESPACE" --all -o json > "$OUT/values-renewed.json"
+kubectl get nodes -o json > "$OUT/nodes-renewed.json"
+kubectl get pods --namespace "$NAMESPACE" -o json > "$OUT/pods-renewed.json"
+python3 -I "$POLICY/tools/traceability/deployment_manifest.py" \
+  --profile production --image-inventory "$IMAGES" \
+  --values "$OUT/values-renewed.json" --nodes "$OUT/nodes-renewed.json" \
+  --pods "$OUT/pods-renewed.json" --release "$RELEASE" --namespace "$NAMESPACE" \
+  --expected-manifest "$DEPLOYMENT" > "$OUT/deployment-renewed.json"
+cmp "$DEPLOYMENT" "$OUT/deployment-renewed.json"
+```
+
+The candidate manifest is the logical `tatarus.deployment-manifest.v1` file
+written above, not a rendered Kubernetes Pod template. It leaves out the
+values that name Secrets and ConfigMaps, and `inputRevision`. A renewal of
+certificates, keys or staged files that replaces only those can keep the same
+candidate even when the chart renders replacement Pods. The chart takes no
+secret as a value. Any other change of a value, the chart, an image or the
+Kubernetes version makes another candidate, and captures of the former one no
+longer count for it. For RC-6, choose a WAL access document that stays valid
+for the whole 30 days: its digest is part of the manifest.
 
 A cluster does not show which chart archive it was installed from. The manifest
 takes `chart_sha256` from the build, and the checker compares what the cluster
 does show. The contents of the staged Secrets and ConfigMaps, such as the policy
-bundle and the adapter configuration, are not covered. Review them separately.
+bundle and the adapter configuration, are not covered. Before each renewal,
+review the old and new input digests and signer identities, and retain that
+evidence with the capture series. A matching candidate digest does not authorize
+an unreviewed change to staged policy, trust roots, audit keys or adapters.
 
 ## Observation fields
 
@@ -301,8 +321,13 @@ For a negative case the event count must be zero.
   type, named `detected_intent` through `detected_receipt`. Separately account
   for legitimate pre-dispatch refusals and all other operations.
 * **RC-10** uses the [paired route format](measure-route-latency.md).
-  Place the exact reviewed plan in `RC-10.plan` and the original measured
-  capture in `RC-10.capture`. The checker recomputes both p99 measures for
+  Place the exact reviewed plan in `RC-10.plan`, its measured v2 capture in
+  `RC-10.capture`, and the independently reviewed post-run inventory in
+  `RC-10.sources`. Keep the inventory's pinned arm or trace files and raw
+  monitor records beside it. The capture binds the inventory digest, and
+  the checker reconstructs the submitted samples before accepting them. An
+  older compact capture remains usable for offline comparison.
+  The checker recomputes both p99 measures for
   every condition and checks the [v2 plan budgets](measure-route-latency.md#set-the-route-budgets).
   At least 100 normal-load requests must succeed on the same attempts in
   both arms. The plan must hold one condition for [each dependency of the
@@ -315,12 +340,28 @@ For a negative case the event count must be zero.
 
 ## RC-6 drill series
 
+Before collecting a live series, run the [journal capacity preflight](collect-revocation-evidence.md#start-a-series).
+The production profile needs 43,200 new commits in one window. The current
+`tatarusctl serve` journal holds up to 63,200 records (with 8,000 automated
+and 2,000 emergency slots reserved, leaving 53,200 drill slots on an empty
+journal), so an empty journal can record one window while a heavily used journal
+must be checked first. Retain the existing journal and its kills.
+
 For the selected rolling 30 days, include `profile` set to `production`,
-`start_ms` (UTC epoch), `deadline_ns` for the route, `boundary` and `days`.
-The last field is a list
-of 30 ordered daily file digests for `RC-6.00` through `RC-6.29`. Each daily
-file contains `schema` equal to `tatarus.drill-day.v1`, `scope` equal to
-`measured`, the same `candidate`, `rosters` mapping inventory names to arrays
+`start_ms` (UTC epoch), `deadline_ns` for the route, `boundary`, `days` and
+`renewals_sha256`. The last field pins the canonical `RC-6.renewals` artifact
+described in the [collector guide](collect-revocation-evidence.md#export-for-independent-review).
+The observation checker refuses a production series without it and verifies
+each reported deployment snapshot against the pinned candidate. Existing
+production captures without this artifact require recollection; a matching
+hash cannot establish the source or independence of the review record.
+The final snapshot follows the last drill and matches the accepted cluster
+inventory. Each snapshot covers chart default and explicit staged sources,
+their Pod mounts, and the stage copy arguments. A changed source requires a
+replacement consuming Pod and a distinct review record.
+`days` is a list of 30 ordered daily file digests for `RC-6.00` through
+`RC-6.29`. Each daily file contains `schema` equal to `tatarus.drill-day.v1`,
+`scope` equal to `measured`, the same `candidate`, `rosters` mapping inventory names to arrays
 of gateway labels, and `drills` with one row per successive minute. Verify
 the roster in force against signed inventory for each drill.
 
@@ -354,9 +395,31 @@ series incomplete.
 
 For `stale` and `unverified`, include `state`, `age_ms`, and the admitted
 counts `writes`, `high_impact`, `delegations`, `new_trees` and `existing_reads`.
-A stale node has an age of at least 5,000 ms and admits only eligible
-existing reads. An unverified node has null age and admits nothing.
-Under `boundary` supply a separate observation for each of `stale` at
-exactly 5,000 ms with a successful existing read and `unverified`. Idle
-stale fleet samples may have zero reads. Retain the corresponding workload
-receipts for review, even in a fully connected fleet.
+All five counts must be zero. A stale node has an age of at least 5,000 ms.
+An unverified node has null age. Ordinary fleet samples may be idle.
+
+### Read probes for the five-second boundary
+
+Collect a new `tatarus.drill-boundary.v2` file for either profile. A v1 file
+cannot prove the revised rule. The `boundary` object contains these three keys.
+
+- `stale` records the five zero counts above with state `stale` and age 5,000 ms.
+- `unverified` records the same counts with state `unverified` and null age.
+- `read_probes` maps every gateway label observed in the window to all three
+  cases below. For each case record `age_ms` and separate `existing` and `new`
+  results for a read on an existing tree and a read starting a new tree.
+
+| Case | age_ms | Required outcome for each tree |
+| --- | ---: | --- |
+| `control` | 4999 | Every otherwise permitted read succeeded |
+| `stale` | 5000 | Every read was refused for `stale_freshness` |
+| `unverified` | null | Every read was refused for `stale_freshness` |
+
+Each result contains three integer counts. `attempts` must be positive.
+`accepted` and `stale_freshness` account for every attempt in the required
+category. Timeouts, generic 503s and unrelated denials do not count. Observe
+the decision reason and age at the gateway. Use separate controlled sessions
+with valid credentials and the same permitted tool and arguments. Keep
+the workload receipts and clock observations for independent review. The
+checker verifies the counts and roster, while the reviewer authenticates
+the original observations and confirms that the controls were comparable.

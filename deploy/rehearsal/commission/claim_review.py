@@ -1,8 +1,9 @@
 """Check one measured policy or delegation claim from the installed test cluster.
 
-The collector supplies the attempts and public labels. An index is a proposed
-deployed result for review. This module never edits the acceptance matrix,
-signs evidence, or authorizes a release.
+The collector supplies the attempts and public labels. It publishes the capture
+and a machine proposal. It does not write the reviewer index that
+``qualify_1a.py`` accepts as a deployed pass. This module never edits the
+acceptance matrix, signs evidence, or authorizes a release.
 """
 
 import hashlib
@@ -19,6 +20,9 @@ from claim_captures import PROFILE, qualify_1a as checker, revocation_capture
 CLAIMS = ("RC-2", "RC-3", "RC-8")
 MAX_PUBLIC_BYTES = 16 * 1024
 REFUSED = "test-environment claim review refused"
+PROPOSAL_SCHEMA = "tatarus.machine-proposal.v1"
+PROPOSAL_FIELDS = {"schema", "claim", "producer", "status", "profile", "candidate",
+                   "capture_sha256", "release_authorized"}
 
 
 def _public(value):
@@ -50,9 +54,11 @@ def _check_labels(capture):
                             for group in groups for scope in group), REFUSED)
 
 
-def _prepare(proofs, pending, candidate, deployment, claim, observations, evidence_url, conditions):
+def _prepare(proofs, pending, candidate, deployment, claim, observations, evidence_url, conditions, producer):
     checker.require(isinstance(deployment, checker.deployment_manifest.Deployment)
                     and claim in CLAIMS and isinstance(candidate, dict), REFUSED)
+    # The checker accepts only a reviewer index. Build that index in the private
+    # staging directory so the measurements are still checked, and never publish it.
     result = {"candidate": candidate, "conditions": conditions, "evidence": evidence_url,
               "level": "deployed", "outcome": "pass"}
     checker.acceptance.verify_results({"candidate": candidate, "results": {claim: result}}, {claim})
@@ -79,8 +85,13 @@ def _prepare(proofs, pending, candidate, deployment, claim, observations, eviden
     # Publish the exact validated JSON even if the caller reuses its mutable
     # observation dictionary immediately after submitting it.
     capture, _ = checker.document(pending / f"{claim}.capture", capture_pin)
-    index, _ = checker.document(pending / claim, index_pin)
     _check_labels(capture)
+    checker.require(producer in ("ci-collector", "operator-collector"), REFUSED)
+    proposal = {"schema": PROPOSAL_SCHEMA, "claim": claim, "producer": producer,
+                "status": "proposed", "profile": PROFILE, "candidate": capture["candidate"],
+                "capture_sha256": capture_pin, "release_authorized": False}
+    proposal_pin = _write(pending / f"{claim}.proposal", proposal)
+    proposal, _ = checker.document(pending / f"{claim}.proposal", proposal_pin)
 
     record_pin = checked["cluster"]["record_sha256"]
     record, _ = checker.document(pending / "cluster", record_pin)
@@ -93,34 +104,69 @@ def _prepare(proofs, pending, candidate, deployment, claim, observations, eviden
     return json.loads(_public({
         "claim": claim, "profile": PROFILE, "candidate": capture["candidate"],
         "observations": capture["observations"],
-        "index": index, "capture_sha256": capture_pin, "index_sha256": index_pin,
+        "proposal": proposal, "capture_sha256": capture_pin, "proposal_sha256": proposal_pin,
         "cluster": pins, "release_authorized": False,
     }))
 
 
-def review(proofs, candidate, deployment, claim, observations, *, evidence_url, conditions):
-    """Validate a single claim privately and commit it by creating the index last.
+def _check_private_proofs(proofs):
+    revocation_capture.private_location(proofs)
+    info = proofs.lstat()
+    checker.require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+                    and not info.st_mode & 0o077, REFUSED)
+
+
+def recheck_capture(proofs, candidate, deployment, claim, observations, capture_pin):
+    """Re-run the claim checker on the published capture without writing a reviewer index."""
+    try:
+        _check_private_proofs(proofs)
+        checker.require(claim in CLAIMS and not os.path.lexists(proofs / claim), REFUSED)
+        with TemporaryDirectory(dir=proofs) as directory:
+            pending = Path(directory)
+            for name in ("cluster", "cluster.nodes", "cluster.pods"):
+                checker.release_rebuild.snapshot(proofs / name, pending / name, checker.MAX_REPORT_BYTES)
+            checker.release_rebuild.snapshot(proofs / f"{claim}.capture", pending / f"{claim}.capture",
+                                             checker.MAX_REPORT_BYTES)
+            capture, pin = checker.document(pending / f"{claim}.capture", capture_pin)
+            checker.require(capture["observations"] == observations and pin == capture_pin, REFUSED)
+            # Private only. The published proposal is not an acceptance result.
+            result = {"candidate": candidate, "conditions": "recheck", "evidence": "https://example.invalid/recheck",
+                      "level": "deployed", "outcome": "pass"}
+            index = {"schema": "tatarus.release-evidence.v1", "claim": claim, "result": result,
+                     "capture_sha256": capture_pin}
+            _write(pending / claim, index)
+            checked = checker.collect(pending, candidate, deployment, selected=(claim,), qualification=PROFILE)
+            checker.require(checked["release_authorized"] is False and checked["profile"] == PROFILE, REFUSED)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError,
+            AttributeError, OverflowError, RecursionError):
+        raise ValueError(REFUSED) from None
+
+
+def review(proofs, candidate, deployment, claim, observations, *, evidence_url, conditions, producer="ci-collector"):
+    """Validate a single claim privately and publish the capture and proposal.
 
     Supply only reviewed public text for conditions and a stable evidence URL.
-    A missing, failed or incomplete case must stay outside this pass-only path.
+    A missing, failed or incomplete case must stay outside this path. The
+    reviewer index named ``RC-2``, ``RC-3`` or ``RC-8`` is left for two
+    maintainers to write after they accept the capture.
     """
     try:
-        revocation_capture.private_location(proofs)
-        info = proofs.lstat()
-        checker.require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
-                        and not info.st_mode & 0o077, REFUSED)
+        _check_private_proofs(proofs)
         with TemporaryDirectory(dir=proofs) as directory:
             pending = Path(directory)
             report = _prepare(proofs, pending, candidate, deployment, claim, observations,
-                              evidence_url, conditions)
+                              evidence_url, conditions, producer)
             # Neither link can replace an earlier observation or follow a
             # destination symlink. Never publish an index without its capture.
-            if os.path.lexists(proofs / claim):
+            if (os.path.lexists(proofs / claim)
+                    or os.path.lexists(proofs / f"{claim}.capture")
+                    or os.path.lexists(proofs / f"{claim}.proposal")):
                 raise FileExistsError
             capture = proofs / f"{claim}.capture"
+            proposal = proofs / f"{claim}.proposal"
             os.link(pending / capture.name, capture)
             try:
-                os.link(pending / claim, proofs / claim)
+                os.link(pending / proposal.name, proposal)
             except OSError:
                 if os.path.samestat(capture.lstat(), (pending / capture.name).lstat()):
                     capture.unlink()

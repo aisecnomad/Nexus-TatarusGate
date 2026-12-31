@@ -59,6 +59,13 @@ impl CapacityPlan {
         Ok(plan)
     }
 
+    /// Preserve the default parser's node ceiling and scale only with a larger
+    /// explicit byte allowance. Each JSON value consumes memory before typing.
+    pub(crate) fn stream_limits(&self) -> Limits {
+        let nodes = (self.receipt_stream_bytes / 44).clamp(1_000_000, 6_000_000);
+        Limits::new(self.receipt_stream_bytes, 32, nodes)
+    }
+
     /// Reserve the opened stream's parse/typed/ledger overlap before reading or decoding.
     /// A file that changes size during the bounded read is refused.
     pub(crate) fn receipts<T: DeserializeOwned>(&self, path: &Path) -> Result<(Vec<T>, usize)> {
@@ -85,8 +92,7 @@ impl CapacityPlan {
             bytes.len() == length,
             "receipt stream changed while being read"
         );
-        let values = self.receipt_events.saturating_mul(1024);
-        let events: Vec<T> = parse_as(&bytes, &Limits::new(self.receipt_stream_bytes, 32, values))?;
+        let events: Vec<T> = parse_as(&bytes, &self.stream_limits())?;
         ensure!(
             events.len() <= self.receipt_events,
             "receipt stream exceeds its event limit"

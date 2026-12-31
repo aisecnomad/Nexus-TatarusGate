@@ -176,9 +176,47 @@ impl IntakeError {
     }
 }
 
+/// Why an intake caller's request to void a pending ticket was refused.
+///
+/// Voiding is restricted strictly to tickets still in [`TicketState::Pending`]
+/// (or already [`TicketState::Void`], which succeeds idempotently). Completed,
+/// denied, expired, or handed-off tickets are never altered so audit state and
+/// Token Service custody remain immutable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum VoidTicketError {
+    /// No ticket with this identifier is held by the desk.
+    #[error("no ticket with this identifier is held")]
+    Unknown,
+    /// The ticket is no longer pending (approved, redeemed, denied, expired, or
+    /// already handed off to the Token Service).
+    #[error("the ticket is no longer pending and cannot be voided")]
+    NotPending,
+}
+
+impl VoidTicketError {
+    /// The HTTP status this refusal is reported with.
+    #[must_use]
+    pub const fn status(self) -> StatusCode {
+        match self {
+            Self::Unknown => StatusCode::NOT_FOUND,
+            Self::NotPending => StatusCode::CONFLICT,
+        }
+    }
+
+    /// The short machine code the caller is given.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown_ticket",
+            Self::NotPending => "ticket_not_pending",
+        }
+    }
+}
+
 /// One held ticket with what the page and the ceremony need around it.
 struct Held {
     ticket: Ticket,
+    creator: Option<tatarus_core::SpiffeId>,
     display: DisplayInput,
     exclusions: ExclusionContext,
     recipients: BTreeMap<RuleId, BTreeSet<PersonId>>,
@@ -186,10 +224,15 @@ struct Held {
     refused_assertions: u8,
 }
 
+enum ReservationKind {
+    Intake,
+    Handoff,
+}
+
 struct Inner {
     registry: Registry,
     tickets: BTreeMap<TicketId, Held>,
-    reserved: BTreeSet<TicketId>,
+    reserved: BTreeMap<TicketId, ReservationKind>,
     // A transferred ID cannot be reused before expiry. Only an acknowledged
     // handoff has an approved status visible to the intake caller.
     handed_off: BTreeMap<TicketId, (UnixMillis, Option<TicketStatus>)>,
@@ -231,6 +274,10 @@ pub(crate) struct PendingIntake<'a> {
 }
 
 impl PendingIntake<'_> {
+    pub(crate) fn set_creator(&mut self, creator: tatarus_core::SpiffeId) {
+        self.held.creator = Some(creator);
+    }
+
     pub(crate) fn publish(mut self) -> Result<(IntakeReceipt, Vec<Notice>), IntakeError> {
         let desk = self.reservation.desk;
         let mut inner = desk.lock();
@@ -286,7 +333,7 @@ impl LocalDesk {
             inner: Mutex::new(Inner {
                 registry,
                 tickets: BTreeMap::new(),
-                reserved: BTreeSet::new(),
+                reserved: BTreeMap::new(),
                 handed_off: BTreeMap::new(),
                 sign_counts: BTreeMap::new(),
             }),
@@ -362,15 +409,111 @@ impl LocalDesk {
     /// A ticket's state for the intake caller.
     #[must_use]
     pub fn status(&self, ticket: &TicketId) -> Option<TicketStatus> {
-        let inner = self.lock();
+        self.intake_status(ticket).ok().flatten()
+    }
+
+    /// Distinguish a transient reservation from an unknown ID under the
+    /// same lock. A terminal 404 would discard a pending write at the caller.
+    pub(crate) fn intake_status(
+        &self,
+        ticket: &TicketId,
+    ) -> Result<Option<TicketStatus>, DeskError> {
+        let now = self.clock.now();
+        let cached = {
+            let inner = self.lock();
+            // An intake still awaiting delivery has no public status at all.
+            if matches!(inner.reserved.get(ticket), Some(ReservationKind::Handoff)) {
+                return Err(DeskError::Unavailable);
+            }
+            if let Some((expires, status)) = inner.handed_off.get(ticket) {
+                status.as_ref().filter(|_| now < *expires).cloned()
+            } else {
+                return Ok(inner
+                    .tickets
+                    .get(ticket)
+                    .map(|held| Self::ticket_status(held, now)));
+            }
+        };
+        let Some(mut status) = cached else {
+            return Ok(None);
+        };
+        if let Some(handoff) = self.handoff.get() {
+            match handoff.handed_off_state(ticket, now) {
+                crate::desk_api::HandoffTicketState::Unsupported => {}
+                crate::desk_api::HandoffTicketState::Known(live_state) => {
+                    status.state = live_state;
+                }
+                crate::desk_api::HandoffTicketState::EvictedOrUnavailable => {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(status))
+    }
+
+    /// Explicitly voids a ticket that is still [`TicketState::Pending`] before
+    /// its expiry, preventing approvers from signing an abandoned or superseded
+    /// request (for example after a concurrent Registry reload, policy update,
+    /// or revocation).
+    ///
+    /// Idempotent for a ticket already in [`TicketState::Void`]. Never alters
+    /// an approved, redeemed, denied, expired, or handed-off ticket.
+    ///
+    /// # Errors
+    /// Returns [`VoidTicketError::Unknown`] when no live ticket with this ID
+    /// exists and [`VoidTicketError::NotPending`] when the ticket is already in
+    /// another non-pending state or reserved in flight.
+    pub fn void_pending(&self, ticket: &TicketId) -> Result<TicketStatus, VoidTicketError> {
+        self.void_pending_for(ticket, None)
+    }
+
+    /// Variant of [`Self::void_pending`] that enforces creator SPIFFE ID
+    /// ownership when `caller` is provided and the ticket recorded an intake
+    /// creator (hiding foreign tickets as [`VoidTicketError::Unknown`]).
+    ///
+    /// # Errors
+    /// Returns [`VoidTicketError::Unknown`] when no live ticket owned by
+    /// `caller` exists and [`VoidTicketError::NotPending`] when the ticket is
+    /// reserved during intake delivery or no longer pending.
+    pub fn void_pending_for(
+        &self,
+        ticket: &TicketId,
+        caller: Option<&tatarus_core::SpiffeId>,
+    ) -> Result<TicketStatus, VoidTicketError> {
+        let mut inner = self.lock();
         let now = self.clock.now();
         if let Some((expires, status)) = inner.handed_off.get(ticket) {
-            return status.as_ref().filter(|_| now < *expires).cloned();
+            return if now < *expires && status.is_some() {
+                Err(VoidTicketError::NotPending)
+            } else {
+                Err(VoidTicketError::Unknown)
+            };
         }
-        inner
-            .tickets
-            .get(ticket)
-            .map(|held| Self::ticket_status(held, now))
+        if inner.reserved.contains_key(ticket) {
+            return Err(VoidTicketError::NotPending);
+        }
+        let Some(held) = inner.tickets.get_mut(ticket) else {
+            return Err(VoidTicketError::Unknown);
+        };
+        if let (Some(expected), Some(actual)) = (&held.creator, caller)
+            && expected != actual
+        {
+            return Err(VoidTicketError::Unknown);
+        }
+        match held.ticket.state() {
+            TicketState::Void(_) => Ok(Self::ticket_status(held, now)),
+            TicketState::Pending if now < held.ticket.subject().expires_at => {
+                held.ticket
+                    .void_with_reason(VoidReason::ExplicitlyVoided)
+                    .map_err(|_| VoidTicketError::NotPending)?;
+                Ok(Self::ticket_status(held, now))
+            }
+            TicketState::Pending
+            | TicketState::Approved
+            | TicketState::Redeemed { .. }
+            | TicketState::Denied { .. }
+            | TicketState::Expired => Err(VoidTicketError::NotPending),
+        }
     }
 
     fn ticket_status(held: &Held, now: UnixMillis) -> TicketStatus {
@@ -485,7 +628,7 @@ impl LocalDesk {
             )));
         }
         if inner.tickets.contains_key(&ticket_id)
-            || inner.reserved.contains(&ticket_id)
+            || inner.reserved.contains_key(&ticket_id)
             || inner
                 .handed_off
                 .get(&ticket_id)
@@ -630,7 +773,9 @@ impl LocalDesk {
                 notice: notice_wire.clone(),
             })
             .collect();
-        inner.reserved.insert(ticket_id.clone());
+        inner
+            .reserved
+            .insert(ticket_id.clone(), ReservationKind::Intake);
         Ok(PendingIntake {
             reservation: Reservation {
                 desk: self,
@@ -639,6 +784,7 @@ impl LocalDesk {
             },
             held: Held {
                 ticket,
+                creator: None,
                 display,
                 exclusions,
                 recipients: by_rule,
@@ -849,6 +995,14 @@ impl LocalDesk {
                 "no current notice and eligibility for this rule",
             )));
         }
+        held.ticket
+            .precheck_assertion(
+                &rule,
+                verified.person(),
+                matches!(verified, Signed::Approval(_)),
+                now,
+            )
+            .map_err(DeskError::Ticket)?;
         Ok(PreparedSubmission {
             rule,
             issued,
@@ -935,60 +1089,82 @@ impl LocalDesk {
 
         // Concurrent requests can verify against the same prior count and
         // finish out of order, including when the desk has no shared store.
-        let entry = sign_counts
-            .entry(prepared.credential.credential_id)
-            .or_insert(0);
+        let credential_id = prepared.credential.credential_id.clone();
+        let challenge_id = match &prepared.verified {
+            Signed::Approval(verified) => verified.challenge_id(),
+            Signed::Denial(verified) => verified.challenge_id(),
+        };
+        let stored_count = sign_counts.get(&credential_id).copied().unwrap_or(0);
         let next = prepared.verified.sign_count();
-        if *entry != 0 && next <= *entry {
+        if stored_count != 0 && next <= stored_count {
             return Err(refuse(
                 held,
                 self.limits.max_refused_assertions,
                 AssertionError::ClonedAuthenticator,
             ));
         }
-        *entry = next;
 
         let outcome = match prepared.verified {
             Signed::Approval(verified) => {
-                let key = EntryCodeKey::derive(
+                let key = match EntryCodeKey::derive(
                     &self.code_master,
                     held.ticket.tenant(),
                     held.ticket.created_utc_day(),
-                )
-                .map_err(DeskError::Ticket)?;
-                let progress = held
-                    .ticket
-                    .record_assertion(
-                        verified,
-                        prepared.entry_code.as_deref(),
-                        Some(&key),
-                        registry,
-                        &held.exclusions,
-                        now,
-                    )
-                    .map_err(DeskError::Ticket)?;
-                let (outcome, unsatisfied_rules) = match progress {
-                    TicketProgress::StillPending { unsatisfied_rules } => {
-                        (OutcomeKind::Recorded, unsatisfied_rules)
-                    }
-                    TicketProgress::AllRulesApproved => (OutcomeKind::Approved, 0),
+                ) {
+                    Ok(key) => key,
+                    Err(err) => return Err(DeskError::Ticket(err)),
                 };
-                AssertionOutcome {
-                    outcome,
-                    unsatisfied_rules,
-                    fast_decision: held.ticket.fast_decision_flagged(),
-                    spc_used: prepared.spc_used,
+                match held.ticket.record_assertion(
+                    verified,
+                    prepared.entry_code.as_deref(),
+                    Some(&key),
+                    registry,
+                    &held.exclusions,
+                    now,
+                ) {
+                    Ok(progress) => {
+                        sign_counts.insert(credential_id, next);
+                        let (outcome, unsatisfied_rules) = match progress {
+                            TicketProgress::StillPending { unsatisfied_rules } => {
+                                (OutcomeKind::Recorded, unsatisfied_rules)
+                            }
+                            TicketProgress::AllRulesApproved => (OutcomeKind::Approved, 0),
+                        };
+                        AssertionOutcome {
+                            outcome,
+                            unsatisfied_rules,
+                            fast_decision: held.ticket.fast_decision_flagged(),
+                            spc_used: prepared.spc_used,
+                        }
+                    }
+                    Err(err) => {
+                        if held.ticket.is_challenge_used(challenge_id) {
+                            sign_counts.insert(credential_id, next);
+                        }
+                        return Err(DeskError::Ticket(err));
+                    }
                 }
             }
             Signed::Denial(verified) => {
-                held.ticket
+                match held
+                    .ticket
                     .deny_signed(&verified, registry, &held.exclusions, now)
-                    .map_err(DeskError::Ticket)?;
-                AssertionOutcome {
-                    outcome: OutcomeKind::Denied,
-                    unsatisfied_rules: held.ticket.holds().len(),
-                    fast_decision: held.ticket.fast_decision_flagged(),
-                    spc_used: prepared.spc_used,
+                {
+                    Ok(()) => {
+                        sign_counts.insert(credential_id, next);
+                        AssertionOutcome {
+                            outcome: OutcomeKind::Denied,
+                            unsatisfied_rules: held.ticket.holds().len(),
+                            fast_decision: held.ticket.fast_decision_flagged(),
+                            spc_used: prepared.spc_used,
+                        }
+                    }
+                    Err(err) => {
+                        if held.ticket.is_challenge_used(challenge_id) {
+                            sign_counts.insert(credential_id, next);
+                        }
+                        return Err(DeskError::Ticket(err));
+                    }
                 }
             }
         };
@@ -1001,7 +1177,9 @@ impl LocalDesk {
             let approved = tickets.remove(ticket).ok_or(DeskError::Unavailable)?;
             let expires = approved.ticket.subject().expires_at;
             let status = Self::ticket_status(&approved, now);
-            inner.reserved.insert(ticket.clone());
+            inner
+                .reserved
+                .insert(ticket.clone(), ReservationKind::Handoff);
             let mut reservation = Reservation {
                 desk: self,
                 id: ticket.clone(),

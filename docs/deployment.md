@@ -177,7 +177,7 @@ Every dependency defines a strict deadline and explicit failure mode. *(Fault-in
 | **Deep-path service** | 1,000 ms inline / 2,000 ms hold | **Fail-closed** | Slow → pending ticket. Down → high-impact routes fall back to human approval while queue permits, else `503`. Never waved through |
 | **Approval Broker** | Off path | Degrades | No routing/reminders; approvers open tickets directly from Token Service notice |
 | **Approval Verifier** | Off path | **Fail-closed** | Approvals cannot be signed → pending calls expire denied; other calls unaffected |
-| **Revocation service** | 1 s heartbeat | **Degradation ladder** | Writes and high-impact calls stop at 5 s (see below) |
+| **Revocation service** | 1 s heartbeat | **Degradation ladder** | Every Release 1a call stops at 5 s (see below) |
 | **Valkey (security)** | 10 ms | Degrades safe | Falls back to per-node rate shares; high-impact totals safe in PostgreSQL; unknown taint = tainted |
 | **Receipt WAL** | 15 ms | **Fail-closed** | High-impact calls, approvals, and mints return `503` |
 | **Audit Ledger** | Off path | Spool → **Fail-closed** | Spools locally; late checkpoints flagged; high-impact returns `503` when spool fills |
@@ -202,13 +202,13 @@ stateDiagram-v2
     Warning --> Fresh: Verified heartbeat restored
 ```
 
-> **Warning: Release 1a strict rule ([D16](kernel/deviations.md)).** In `tatarus-pep` today (`Freshness::permits_without_stale_writes`, verified in [`fail_closed.rs`](../crates/tatarus-pep/tests/fail_closed.rs)), **no write of any kind** is forwarded once a node reaches **5 s staleness** — only internal reads on already-live trees continue. The specification target below (`Freshness::permits`, pinned in [`freshness.rs`](../crates/tatarus-revocation/tests/freshness.rs)) allows additive internal writes on live trees until 15 minutes; Release 1a has no partition mode and no override.
+> **Release 1a follows [ADR 0036](adr/0036-release-1a-requires-a-current-heartbeat.md).** The [standalone gateway](../crates/tatarus-extproc-server/src/deployment/ports.rs) refuses every call, including an existing-session read, at 5 seconds or without a verified heartbeat. It has no partition override. The diagram and table describe the broader design in the [shared library](../crates/tatarus-revocation/tests/freshness.rs).
 
 | Staleness | State | Specification target: allowed | Specification target: refused |
 |-----------|-------|-------------------------------|-------------------------------|
 | `< 2.5 s` | **Fresh** | Everything | Nothing |
 | `2.5 s` | **Warning** *(alert)* | Everything | Nothing |
-| `5 s` | **Restricted** | Internal reads & additive `internal_record` writes on live trees *(Release 1a `D16`: reads only)* | High-impact calls, destructive writes, new trees, new delegations |
+| `5 s` | **Restricted** | Internal reads & additive `internal_record` writes on live trees | High-impact calls, destructive writes, new trees, new delegations |
 | `30 s` | **Sustained partition** *(page)* | Same as Restricted | Same as Restricted |
 | `15 min` | **Contained** | `internal_record` reads on live trees until token expiry | High-impact calls, every write, new trees, new delegations |
 
@@ -295,7 +295,7 @@ All runbooks live under `docs/how-to/` (master index: [`docs/how-to/runbooks.md`
 | [Node compromise](how-to/recover-node-state.md) | Integrity alert, reconciliation mismatch, abnormal exchanges | Platform security | Contain 5 min; re-sign 15 min/tenant | Affected trees tainted; trees renewable in last 15 min killed |
 | [Tenant re-key](how-to/rekey-a-tenant.md) | Suspected key exposure, offboarding | 2 custodians + platform security | 1 h | Tenant vault releases & stored content pause; third-party grants revoked |
 | [Emergency issuer re-key](how-to/emergency-issuer-rekey.md) | Token Service key exposure | 2 custodians + IC | 1 h | All tokens under old key die ≤ 60 s; brief `503`s during re-exchange |
-| [Revocation partition](how-to/revocation-partition.md) | 30 s staleness page | Platform on-call | 15 min decision (repair / failover / 2-admin partition mode) | Writes, high-impact calls, and new delegations in affected cluster |
+| [Revocation partition](how-to/revocation-partition.md) | 30 s staleness page | Platform on-call | 15 min decision (repair / failover / 2-admin partition mode) | All Release 1a calls in affected cluster |
 | [Key manager outage](how-to/key-manager-outage.md) | Failed working-key renewal | Platform on-call + custodian | 15 min failover to 2nd region | None for 15 min, then vault releases & stored-content reads |
 | [Database failover](how-to/database-failover.md) | Primary loss | Auto → platform on-call | 60 s | New trees, approvals, Registry changes; live trees tainted |
 | [Regional failover](how-to/regional-failover.md) | Region loss | Incident commander | 15 min traffic / 30 min stores | Lost cluster's trees & pending approvals; residency-pinned tenants wait |

@@ -1,16 +1,18 @@
 # Size a retained revocation history
 
-The default authority and subscribers keep at most 10,000 signed entries. Every
+The default authority and subscribers keep at most 63,200 signed entries. Every
 entry remains in the journal, including superseded session cutoffs. No command
 in this procedure deletes a kill, resets a cursor or replaces a journal.
 
 An authority that will run the production RC-6 campaign needs room for 43,200
 new commits, plus existing history, emergency operator kills and normal intake.
 Decide that capacity before freezing the candidate. For an otherwise empty
-history, this explicit plan holds the campaign and 2,000 additional entries:
+history, this explicit plan holds the campaign, the 8,000-entry automated pool
+and the 2,000-entry emergency reserve. The default leaves another 10,000
+slots. The CLI accepts 10,000 through 65,536 entries.
 
 ```json
-{"max_entries":45200,"reserved_bytes":370278400}
+{"max_entries":53200,"reserved_bytes":435814400}
 ```
 
 Each retained entry reserves 8,192 bytes. A plan must reserve at least that
@@ -32,13 +34,11 @@ existing journal, all its consumers, restart and repair:
 - Add the object as `revocation.journal_budget` in the Token Service's JSON
   configuration.
 
-Omitting a plan preserves the default 10,000-entry limit. The CLI authority
-continues to reserve 2,000 entries from automated intake, and retains the
-1,000-entry effective automated quota per tenant. The library's
-`AuthorityCapacity::with_budget` accepts explicit quotas when a deployment
-requires another reviewed split. Operator-origin drills may use the complete
-journal; their planned emergency allowance must therefore be additional to the
-drill count. Existing history and concurrent intake consume capacity too.
+Omitting a plan preserves the default 63,200-entry limit. The CLI authority
+caps automated intake at 8,000 physical entries and retains the 1,000-entry
+effective automated quota per tenant. Operator drills must leave the 2,000
+emergency slots available. Existing history and concurrent intake also consume
+capacity. Check available drill slots before scheduling the campaign.
 
 A consumer with a smaller plan refuses new entries at its boundary and loses
 freshness; it never discards earlier kills to fit. Reducing a plan below existing

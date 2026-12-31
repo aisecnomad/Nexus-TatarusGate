@@ -3,9 +3,17 @@
 The `Coverage` workflow measures the locked default test suite of the
 workspace, on the pinned toolchain, every Wednesday at 03:41 UTC and on
 manual dispatch (`gh workflow run coverage.yml`). It also runs on pull requests
-that change the baseline, comparator, comparator tests, workflow or pinned
-instrumentation. Review a red result before merging. The lane does not
-change branch protection.
+that change a workspace crate, the Cargo configuration or toolchain, shared
+Rust test fixtures, or the coverage tooling. A new revision cancels the
+previous run for the same pull request. Scheduled and manual runs can finish.
+Review a red result before merging. Coverage is an advisory check.
+
+For a pull request, the workflow measures the merge candidate using the
+instrumentation from the pull request's base commit. A separate job reads the
+JSON exports and applies the base commit's comparator and baseline. For a
+scheduled or manual run, the workflow uses the selected revision for both
+the measurement and the policy. To validate proposed changes to the policy
+or instrumentation, review them and run the workflow manually on that branch.
 
 ## Reading a run
 
@@ -29,10 +37,11 @@ Read the number inside its scope, or it misleads:
 
 ## The ratchet
 
-While `tools/ci/coverage-baseline.json` has a null `lines_percent`, the
-workflow checks out a literal Git commit beside the candidate. The plan
-must match that reviewed pin in `coverage.yml` and `source.commit`. The
-workflow checks the actual Git revision again before running the build.
+While the selected policy's `tools/ci/coverage-baseline.json` has a null
+`lines_percent`, the workflow checks out a literal Git commit beside the
+candidate. The plan must match that reviewed pin in `coverage.yml` and
+`source.commit`. The workflow checks the actual Git revision again before
+running the build.
 It measures both workspaces on the same runner with the same
 toolchain and instrumentation. The first run can therefore detect a drop.
 A missing or mismatched reference fails the comparison. The step recomputes
@@ -46,11 +55,12 @@ build. The recorded percentage must exceed the allowed tolerance.
 - **Raising the floor.** On a passing bootstrap or an improvement, the step
   prints the exact JSON to commit over `tools/ci/coverage-baseline.json`
   (with the commit and run URL filled in). Open a pull request with just
-  that file; the lane then enforces the higher floor.
+  that file. The updated floor applies to subsequent pull requests targeting
+  the new base.
 - **Lowering the floor.** Only together with the change that removes the
   covered code (for example, dead code deleted with its tests), in the same
-  pull request, with the reason in the body. A bare baseline-lower PR is the
-  smell the ratchet exists to catch.
+  pull request, with the reason in the body. The pull request still displays
+  any regression against its original floor for review.
 
 ## Reproducing locally
 
@@ -60,7 +70,7 @@ reference worktree lives in a temporary directory outside the repository.
 ```bash
 set -euo pipefail
 unset NETWORK RUST_LOG LOG_FORMAT
-export CARGO_INCREMENTAL=0 RUSTFLAGS=""
+export CARGO_INCREMENTAL=0 RUSTFLAGS="" RUSTUP_TOOLCHAIN=1.100.0
 rustup toolchain install 1.100.0 --profile minimal --component llvm-tools-preview
 out="$(mktemp -d)"
 bash tools/ci/fetch_cargo_llvm_cov.sh "$out/tool"

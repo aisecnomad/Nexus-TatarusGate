@@ -16,7 +16,7 @@ trust roots, the full historical stream roster, the sealing key and both volumes
 ## Inputs and custody
 
 Run the receiver as a dedicated ordinary UID, distinct from the processor. The
-chart uses processor UID 10011, OPA UID 10016 and ledger UID 10017. Only the ledger
+chart uses processor UID 10011, OPA UID 10018 and ledger UID 10019. Only the ledger
 can write its socket directory. The processor's socket mount is read-only and
 its kernel UID is checked before HTTP is read. The socket group can grant
 traversal and connection permission; it grants no admission authority.
@@ -25,7 +25,7 @@ Prepare a private configuration with schema `tatarusgate/audit-receiver/v1`:
 
 | Member | Source and meaning |
 |---|---|
-| `socket` | Absolute socket path, such as `/run/ledger/private/ledger.sock`; parent owned by receiver, no group/other write permission. Every path component must be a real protected directory as described below. |
+| `socket` | Absolute socket path, such as `/run/receipt-ledger/private/ledger.sock`; parent owned by receiver, no group/other write permission. Every path component must be a real protected directory as described below. |
 | `processor_uid` | Exact kernel UID allowed to deliver; root, nobody and the receiver UID are refused. |
 | `identity`, `partition` | Ledger SPIFFE identity and stable enrolment-partition name. |
 | `workload_identity` | Live commands require `{"certificate_chain": "/absolute/tls.crt", "private_key": "/absolute/tls.key", "trust_bundle": "/absolute/ca.crt", "trust_bundle_sha256": "<64 lowercase hexadecimal characters>"}`. The independently reviewed digest covers the exact CA PEM file bytes. The verified SVID must name `identity`. |
@@ -128,6 +128,11 @@ Keep historical stream identities in `members`; expired historical certificates
 are recovered from the authenticated journal at their recorded admission times.
 An expired certificate never authorizes new live receipt admission.
 
+A retry of a flushed close is idempotent. The first authenticated contiguous
+receipt or checkpoint after a clean close reopens the stream and records the
+new event in one journal frame. Retain upgraded readers for replay and export.
+Older binaries cannot read the `ResumeReceipt` and `ResumeCheckpoint` events.
+
 Checkpoint evidence may be durably acknowledged while the hardware key is
 temporarily unavailable. It remains explicitly pending, not countersigned. The
 receiver bounds pending work and retries it every ten seconds, including while
@@ -182,9 +187,11 @@ reconciliation remain future work.
 
 ## Composite chart
 
-Enable `securitySidecars` with independently verified `opaImage` by digest,
-`opaConfigMap`, `ledgerConfigMap`, `ledgerSecret`, `ledgerDataClaim` and
-`ledgerHeadClaim`. The two ledger claims must be different and must not alias
+Arm the adapters with `securityAdaptersConfig` and set `securitySidecars.enabled`
+to true. Provide `ledgerConfigMap`, `ledgerSecret`, `ledgerDataClaim` and
+`ledgerHeadClaim` under `securitySidecars`. Leave `existingClaims.receipt-ledger`
+unset. The encrypted receiver uses a different journal format from the default
+`tatarusctl receipt-ledger` receiver. The two ledger claims must be different and must not alias
 another workload's retained state. The ConfigMap must hold `ledger.json` and
 `trust-roots.json`; the dedicated Secret supplies the sealing key and PIN. The
 vendor module must be present in the reviewed service image. Paths inside
@@ -194,16 +201,15 @@ one-time job with those same mounts and identities before normal resume. The
 dedicated ledger Secret supplies its own SVID/key/bundle as well as the sealing
 key and PIN; it must not reuse another workload's identity Secret.
 
-OPA is an independently supplied image providing `/opa` and the chart's local
-Unix-socket flags. Stage `opa.yaml` and `policy.rego` in its ConfigMap; disable
-remote bundle/discovery and unneeded plugins. Its response can only restrict a
+Use the distribution's verified `images.opa` platform image and stage the Rego
+policy in `opaPolicyConfigMap`. Its response can only restrict a
 Cedar permit. The processor adapter file must name OPA socket
-`/run/opa/private/opa.sock`, UID 10016, and ledger socket
-`/run/ledger/private/ledger.sock`, UID 10017. No network listener is exposed by
+`/run/opa/private/opa.sock`, UID 10018, and ledger socket
+`/run/receipt-ledger/private/ledger.sock`, UID 10019. No network listener is exposed by
 either sidecar.
 
-Build the distribution with `TATARUS_OPA_IMAGE` set to the same verified digest.
-The image inventory then names both sidecars and their init containers. A
+The distribution verifies the OPA index and selects its Linux amd64 manifest.
+The image inventory names both sidecars and their init containers. A
 collector refuses a deployment whose image inventory and sidecar values differ.
 These binaries, renders and inventory checks still require a live rehearsal with
 the selected OPA image, hardware module, filesystem and independent observer.

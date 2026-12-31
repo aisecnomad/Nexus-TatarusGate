@@ -37,14 +37,24 @@ duplicate JSON keys, missing inputs and changed signed membership fail.
 | `checkpoint_pkcs11` | Hardware roots only. An object containing the trusted absolute `module` path, exact `token_label` and private `pin_file` path. |
 | `witness_dir` | Pre-created owner-only directory, normally mode `0700`, retained independently of WAL data and scan output. Protect it from deletion, rollback and substitution. |
 | `receipt_stream` | Protected JSON array of signed receipt events described below; defaults to at most 16 MiB and 10,000 events. An explicit `capacity_plan` can set larger finite bounds. |
-| `max_copies` | Counts every replica copy, including duplicates. Defaults permit 1 through 10,000; larger counts require an explicit [capacity plan](#plan-a-larger-complete-scan). Exceeding the chosen count or byte reservation fails the scan. |
-| `deadline_ms` | One network scan deadline; 1 through 120,000 ms by default, up to 1,800,000 ms with an explicit plan. Missing replicas cannot be silently omitted. |
+| `max_copies` | Counts every replica copy, including duplicates. Defaults permit 1 through 10,000; larger counts require [explicit limits](#plan-a-larger-complete-scan). Exceeding the chosen count or byte reservation fails the scan. |
+| `require_free_copies` | Optional. Defaults to zero. Reserves this many copies from `max_copies` when checking the sum of the replica heads. A positive reservation requires the current full history to fit in the remaining budget. |
+| `deadline_ms` | One network scan deadline; 1 through 120,000 ms by default, up to 1,800,000 ms with `capacity_plan` or 3,600,000 ms with `large_scan_max_bytes`. Missing replicas cannot be silently omitted. |
 | `test_environment_evaluation_custody` | Defaults to `false`. Only the [test-environment approval pilot](qualify-test-environment-1a.md) uses `true`. Use a separate witness directory and check the profile in the report. A production checkpoint cannot continue a test history. |
 
 The configuration and trusted files must be owned by the audit account
 and protected from group or other writes. Configure exactly one checkpoint
 source. The auditor checks its public key against the active pinned ledger
 roots and verifies the resulting signature before advancing the witness.
+
+Before a planned workload, count its expected WAL records across all
+replicas, including copies of the same record, and set
+`require_free_copies` for a preflight scan. A scan with insufficient
+headroom fails before reading record pages and leaves the output and
+witness pin untouched. Use the regular audit configuration during the
+workload. The preflight measures current headroom and does not hold it
+against concurrent appends. The receipt stream, output size and scan
+deadline have separate limits.
 
 For hardware custody, provision a dedicated P-256 signing pair labelled
 `tatarus.root.ledger_checkpoint` in a separate partition for the audit
@@ -158,8 +168,9 @@ keys, missing inputs and changed signed membership fail.
 | `access`, `deployment` | Signed WAL access document and the exact deployment it authorizes. |
 | `replicas` | Array of `host`, `port` and `identity` objects containing every replica in the signed membership, exactly once. A quorum subset is insufficient. |
 | `state_dir` | Pre-created owner-only directory, mode `0700`, kept between runs and used by one run at a time. It holds the access-document version guard, so a later run refuses an older access document. Protect it from deletion, rollback and substitution. Do not share the auditor's witness directory. |
-| `max_copies` | Counts every replica copy, including duplicates. Defaults permit 1 through 10,000; larger counts require an explicit [capacity plan](#plan-a-larger-complete-scan). Exceeding the chosen count or byte reservation fails the read. |
-| `deadline_ms` | One network read deadline; 1 through 120,000 ms by default, up to 1,800,000 ms with an explicit plan. Missing replicas cannot be silently omitted. |
+| `max_copies` | Counts every replica copy, including duplicates. Defaults permit 1 through 10,000; larger counts require [explicit limits](#plan-a-larger-complete-scan). Exceeding the chosen count or byte reservation fails the read. |
+| `require_free_copies` | Optional. Defaults to zero. Applies the same planned-copy headroom check as `reconcile-wal`. |
+| `deadline_ms` | One network read deadline; 1 through 120,000 ms by default, up to 1,800,000 ms with `capacity_plan` or 3,600,000 ms with `large_scan_max_bytes`. Missing replicas cannot be silently omitted. |
 | `test_environment_evaluation_custody` | Optional. Defaults to `false`. Only a reader of the [test-environment approval pilot](qualify-test-environment-1a.md) uses `true`. Roots that declare hardware custody refuse it. Give that deployment its own `state_dir` and check the `profile` of the listing. |
 
 The configuration, the root document and the access document must be
@@ -292,7 +303,16 @@ source and tests are in
 
 ## Plan a larger complete scan
 
-Both commands accept an optional `capacity_plan` object in their configuration.
+For either command choose one of two options. Supplying both fails validation.
+Both permit at most 750,000 copies and 4 GiB of WAL input. Both still enforce
+`require_free_copies` before reading pages.
+
+The existing `large_scan_max_bytes` option accepts 1 to 4,294,967,296 bytes of
+WAL input with a deadline up to one hour. It scales stream, event and export
+limits with the byte allowance, up to 256 MiB, 150,000 events and 384 MiB.
+This mode does not bound retained memory separately.
+
+To budget retained memory directly, set the optional `capacity_plan` object.
 All four fields are required. For example, a reviewed plan can set:
 
 ```json
@@ -308,9 +328,9 @@ Set `max_copies` and `deadline_ms` separately for the observed replica volumes
 and measured verification time. With an explicit plan a deadline may be at most
 30 minutes. The hard limits are 4 GiB of accounted memory, 256 MiB for the
 receipt stream, 1,000,000 receipt events and 256 MiB for the complete output.
-`export-wal` accepts the same object but reads no receipt stream. Without an
-object, the count, stream, event, output and deadline limits stay at their
-previous defaults; a 512 MiB accounting reservation also bounds retained data.
+`export-wal` accepts the same object but reads no receipt stream. Without either
+option, the count, stream, event, output and deadline limits stay at their
+previous defaults. A 512 MiB accounting reservation also bounds retained data.
 
 The reader charges a fixed 16 MiB for bounded network-page, canonicalization
 and verification work. Before fetching pages it charges every reported copy

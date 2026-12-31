@@ -29,10 +29,13 @@ const STREAM: &str = "revocation-stream-v1";
 const RECORD_DOMAIN: &str = "nexus-tatarusgate/revocation-entry/v1";
 const HEARTBEAT_DOMAIN: &str = "nexus-tatarusgate/revocation-heartbeat/v1";
 const ACK_DOMAIN: &str = "nexus-tatarusgate/revocation-ack/v1";
-/// Default total signed revocation records retained in one local journal.
-pub const MAX_ENTRIES: usize = 10_000;
-/// Default journal slots reserved exclusively for manual operator kills (V22).
-pub const DEFAULT_OPERATOR_RESERVE: usize = 2_000;
+/// One full legacy history plus 30 days of minute drills, the original
+/// automated pool and emergency headroom. No entry is ever retired.
+pub const MAX_ENTRIES: usize = 63_200;
+/// Extra operator capacity is never available to automated callers (V22).
+pub const DEFAULT_OPERATOR_RESERVE: usize = MAX_ENTRIES - 8_000;
+/// Slots a default-policy operator drill must leave for real incidents.
+pub const EMERGENCY_RESERVE: usize = 2_000;
 /// Default per-tenant cap on automated revocation entries (V22).
 pub const DEFAULT_PER_TENANT_AUTOMATED_CAP: usize = 1_000;
 /// Automated quota at or above this share of the pool, or of one tenant's cap, is alerted.
@@ -70,7 +73,7 @@ pub struct JournalBudget {
 }
 
 impl JournalBudget {
-    /// Existing deployments keep the 10,000-entry plan unless explicitly changed.
+    /// Default journal plan, including a complete 30-day drill window.
     pub const DEFAULT: Self = Self {
         max_entries: MAX_ENTRIES,
         reserved_bytes: MAX_ENTRIES as u64 * JOURNAL_BYTES_PER_ENTRY,
@@ -118,7 +121,7 @@ pub struct AuthorityCapacity {
 }
 
 impl AuthorityCapacity {
-    /// Default: 10,000 total, 2,000 operator-reserved, 1,000 per automated tenant.
+    /// 63,200 rows, including at most 8,000 automated and 1,000 per tenant.
     pub const DEFAULT: Self = Self {
         max_entries: MAX_ENTRIES,
         reserved_bytes: JournalBudget::DEFAULT.reserved_bytes,
@@ -126,7 +129,7 @@ impl AuthorityCapacity {
         per_tenant_automated_cap: DEFAULT_PER_TENANT_AUTOMATED_CAP,
     };
 
-    /// Validate a custom quota within the legacy 10,000-entry reservation.
+    /// Validate a custom quota within the default journal reservation.
     pub fn new(
         max_entries: usize,
         operator_reserve: usize,
@@ -141,6 +144,17 @@ impl AuthorityCapacity {
             operator_reserve,
             per_tenant_automated_cap,
         )
+    }
+
+    /// Keep the standard automated pool and emergency headroom for any CLI budget.
+    pub fn for_journal(budget: JournalBudget) -> Result<Self> {
+        let automated_pool = Self::DEFAULT.automated_pool_limit();
+        let reserve = budget.max_entries.saturating_sub(automated_pool);
+        ensure!(
+            reserve >= EMERGENCY_RESERVE,
+            "journal cannot fit the automated pool and emergency reserve"
+        );
+        Self::with_budget(budget, reserve, DEFAULT_PER_TENANT_AUTOMATED_CAP)
     }
 
     /// Adopt an explicit reservation without deleting history or changing quotas.
@@ -388,7 +402,8 @@ pub struct Kill {
     pub selector: Selector,
     /// Operator or issuer identifier recorded with the statement.
     pub owner: String,
-    /// Stable operator- or issuer-supplied reason.
+    /// Stable operator- or issuer-supplied reason. The default authority
+    /// restricts operator writes marked exactly `drill` to protect emergencies.
     pub reason_code: String,
     /// Write origin class governing journal admission quotas (V22).
     ///
@@ -642,6 +657,8 @@ pub struct Authority {
     freshness_key: SigningKey,
     capacity: AuthorityCapacity,
     entries: Vec<Record<Kill>>,
+    // Physical usage, including expired or superseded session cutoffs.
+    automated_written: usize,
     revoked: HashMap<Selector, SelectorState>,
 }
 
@@ -704,6 +721,11 @@ fn require_distinct_keys(entry: &PublicKey, freshness: &PublicKey) -> Result<()>
         "revocation entry and freshness keys must be distinct"
     );
     Ok(())
+}
+
+fn drill_slots(free: usize, automated_remaining: usize) -> usize {
+    free.saturating_sub(automated_remaining)
+        .saturating_sub(EMERGENCY_RESERVE)
 }
 
 impl Authority {
@@ -815,6 +837,7 @@ impl Authority {
             );
         }
         let mut entries = Vec::new();
+        let mut automated_written = 0_usize;
         let mut revoked: HashMap<Selector, SelectorState> = HashMap::new();
         let journal = Journal::open(
             path,
@@ -836,6 +859,9 @@ impl Authority {
                         record_index,
                     },
                 );
+                if record.body.payload.origin == KillOrigin::Automated {
+                    automated_written = automated_written.saturating_add(1);
+                }
                 entries.push(record);
                 Ok(())
             },
@@ -852,6 +878,7 @@ impl Authority {
             freshness_key,
             capacity,
             entries,
+            automated_written,
             revoked,
         })
     }
@@ -876,13 +903,27 @@ impl Authority {
     /// real journal rows. The reserve must survive a restart and logout churn.
     #[must_use]
     pub fn remaining_automated_pool_slots(&self) -> usize {
-        let written = self
-            .entries
-            .iter()
-            .filter(|entry| entry.body.payload.origin == KillOrigin::Automated)
-            .count();
-        let pool = self.capacity.automated_pool_limit().saturating_sub(written);
+        let pool = self
+            .capacity
+            .automated_pool_limit()
+            .saturating_sub(self.automated_written);
         self.remaining_operator_slots().min(pool)
+    }
+
+    /// Capacity for operator kills with reason `drill` at the current head.
+    /// Keep the unused automated pool and emergency slots under the standard
+    /// admission policy, including when the retained history size is customized.
+    #[must_use]
+    pub fn remaining_drill_slots(&self) -> usize {
+        if self.capacity.automated_pool_limit() != AuthorityCapacity::DEFAULT.automated_pool_limit()
+            || self.capacity.per_tenant_automated_cap != DEFAULT_PER_TENANT_AUTOMATED_CAP
+        {
+            return self.remaining_operator_slots();
+        }
+        drill_slots(
+            self.remaining_operator_slots(),
+            self.remaining_automated_pool_slots(),
+        )
     }
 
     /// Return remaining automated slots available to `tenant` under V22 pool and per-tenant
@@ -956,7 +997,15 @@ impl Authority {
             "revocation journal capacity exhausted"
         );
         match kill.origin {
-            KillOrigin::Operator => Ok(()),
+            KillOrigin::Operator => {
+                // The reason can only narrow operator admission. It never
+                // upgrades an automated request or affects verified replay.
+                ensure!(
+                    kill.reason_code != "drill" || self.remaining_drill_slots() > 0,
+                    "revocation drill budget exhausted"
+                );
+                Ok(())
+            }
             KillOrigin::Automated => {
                 ensure!(
                     self.remaining_automated_pool_slots() > 0,
@@ -995,7 +1044,8 @@ impl Authority {
     /// Returns the existing commit idempotently when the selector is already persistently
     /// revoked or already covered by an equal or newer session cutoff.
     ///
-    /// An operator kill is admitted while the journal has room. An automated write is
+    /// A non-drill operator kill is admitted while the journal has room.
+    /// See [`Self::remaining_drill_slots`] for the drill constraint. An automated write is
     /// admitted while the automated pool has a free slot and its tenant is under
     /// [`AuthorityCapacity::per_tenant_automated_cap`].
     ///
@@ -1049,6 +1099,9 @@ impl Authority {
                 record_index,
             },
         );
+        if record.body.payload.origin == KillOrigin::Automated {
+            self.automated_written = self.automated_written.saturating_add(1);
+        }
         self.entries.push(record.clone());
         Ok((record, committed_at))
     }
@@ -1638,5 +1691,33 @@ impl Replica {
         } else {
             Err(Block::Unavailable)
         }
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::{AuthorityCapacity, EMERGENCY_RESERVE, MAX_ENTRIES, drill_slots};
+
+    #[test]
+    fn a_full_legacy_journal_still_fits_thirty_days_of_minute_drills() {
+        let capacity = AuthorityCapacity::DEFAULT;
+        assert_eq!(capacity.automated_pool_limit(), 8_000);
+        assert_eq!(capacity.per_tenant_automated_cap, 1_000);
+        assert_eq!(EMERGENCY_RESERVE, 2_000);
+        let mut free = MAX_ENTRIES.saturating_sub(10_000);
+        for remaining in (1..=43_200).rev() {
+            assert_eq!(drill_slots(free, 8_000), remaining);
+            free = free.saturating_sub(1);
+        }
+        assert_eq!(drill_slots(free, 8_000), 0);
+        // Spending the automated allowance cannot reopen the drill budget.
+        for automated in (0..=8_000).rev() {
+            assert_eq!(drill_slots(free, automated), 0);
+            if automated > 0 {
+                free = free.saturating_sub(1);
+            }
+        }
+        assert_eq!(free, EMERGENCY_RESERVE);
+        assert_eq!(drill_slots(0, 8_000), 0);
     }
 }

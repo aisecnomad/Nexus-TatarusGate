@@ -1,6 +1,6 @@
 # TatarusGate engineering chart
 
-Version `0.1.0-pre.1a.1` installs a stock Envoy gateway for one buffered `POST /mcp` route, the external processor, the connector and its record store, the Token Service, three receipt WAL replicas and the revocation authority. The standalone binaries support the governed read pilot and the opt-in processor write-authority and Token Service Approval Desk paths. The pre-release chart supplies engineering wiring; it does not qualify a deployed write or replace the external identity, notification and custody services. [Release 1a contract](../../../docs/release-contract.md) · [Annotation pilot](../../../docs/how-to/qualify-the-read-pilot.md#enroll-the-optional-annotation-task)
+Version `0.1.0-pre.1a.1` installs a stock Envoy gateway for one buffered `POST /mcp` route, the external processor, the connector and its record store, the Token Service, three receipt WAL replicas and the revocation authority. The base chart configures a governed read path that requires commissioned identities and admitted callers; the standalone binaries also support the governed read pilot and an opt-in multi-pod write-ceremony profile (`processor.writeAuthority`, `tokend.approvalDesk`, `approvalVerifier.useTokendDesk`). Full multi-pod write qualification still awaits external IdP, notification, and hardware-custody verification. [Processor write authority](#processor-write-authority) · [Release 1a contract](../../../docs/release-contract.md) · [Annotation pilot](../../../docs/how-to/qualify-the-read-pilot.md#enroll-the-optional-annotation-task)
 
 ## What runs
 
@@ -9,7 +9,7 @@ This chart creates eight single-port ClusterIP Services. Replace `NAME` with the
 | Service | Workload and containers | Persistent state |
 | --- | --- | --- |
 | `NAME-gateway:8443` | Deployment with stock Envoy (UID 10010) listening with mutual TLS. | None. Its staged identities use a memory volume. |
-| `NAME-processor:9443` | StatefulSet with the external processor (10011). Optional same-Pod OPA (10016) and durable receipt receiver (10017). | Version guards, accepted policy floor and signed outcome journal under `/var/lib/tatarus/private`. Armed adapters require separately initialized durable accounting. Ledger data and head use separate existing claims. |
+| `NAME-processor:9443` | StatefulSet with the external processor (10011). Armed adapters add same-Pod OPA (10018) and a receipt receiver (10019). | Version guards, accepted policy floor and signed outcome journal under `/var/lib/tatarus/private`. Armed adapters require separately initialized durable accounting. The encrypted receiver uses separate existing data and head claims. |
 | `NAME-connector:8443` | StatefulSet with the connector (10012) and backend (10013) sharing only the local socket at `/run/backend/private/records.sock`. The backend owns the socket directory and grants traversal to GID 12000. | The backend alone mounts the volume containing `/var/lib/tatarus/store`. |
 | `NAME-tokend:8443` | Token Service StatefulSet (10014). | Version guards and replay state as configured. The software key store is evaluation custody. |
 | `NAME-revocation:8443` | Revocation StatefulSet (10015) with an mTLS reader and private operator socket. | `/var/lib/tatarus/private/journal` and the private operator directory. |
@@ -35,25 +35,26 @@ symlink or a private directory owned by another UID; it does not change
 ownership, erase state or reset accounting. Correct ownership offline before
 starting a restored claim.
 
-`securitySidecars.enabled=true` adds OPA and the durable receiver without exposing
-either on TCP. Supply its verified `opaImage` by digest, distinct `opaConfigMap`,
-`ledgerConfigMap` and `ledgerSecret`, and independently protected `ledgerDataClaim`
-and `ledgerHeadClaim`. The processor can connect through read-only socket mounts;
-it receives no ledger keys or storage mounts. Sidecar inputs are copied as private
-files under their own UIDs. See [receipt receiver commissioning](../../../docs/how-to/run-a-receipt-ledger.md)
+`securityAdaptersConfig` adds the local OPA and `tatarusctl receipt-ledger`
+containers. To run the encrypted receiver in the same ledger role, also set
+`securitySidecars.enabled=true`. Supply `ledgerConfigMap`, `ledgerSecret`,
+`ledgerDataClaim` and `ledgerHeadClaim` under `securitySidecars`. The claims
+must have independent custody. Leave `existingClaims.receipt-ledger` unset
+in this mode. The two journal formats are distinct. Preserve the old writer's
+journal and verify continuity before switching modes. The chart performs no
+automatic migration. See [receiver commissioning](../../../docs/how-to/run-a-receipt-ledger.md)
 for hardware custody, roster, explicit initialization, capacity planning and export.
-The default ledger memory limit is3GiB; review the configured reservation and
+Review the 3 GiB default memory limit against the configured reservation and
 runtime headroom before installation.
 
-Sidecar Pods use `fsGroup: 12001`. Kubelet's setgid volume roots let the staged
-socket directories inherit that shared group. OPA owns its `private` socket
-directory as UID `10016`, and the ledger owns its socket directory as UID
-`10017`, each mode `0750`. Their runtime mounts, including the processor's
-read-only peer mounts, expose only this `private` subpath. The ledger similarly
-mounts the `private` subpath of each journal claim at the existing
-`/var/lib/ledger/data/private` and `/var/lib/ledger/head/private` paths, owned by
-UID `10017` with mode `0700`. These writable state and socket volume roots are
-visible only during staging.
+The armed processor Pod uses `fsGroup: 12001`. Kubelet's setgid volume roots
+let the staged socket directories inherit that shared group. The OPA and
+ledger UIDs own their respective socket directories with mode `0710`. The
+runtime containers mount only the `private` subpaths. The processor mounts
+both read-only and has no access to ledger keys or data. The encrypted ledger
+mounts the `private` subpath of each journal claim at
+`/var/lib/ledger/data/private` and `/var/lib/ledger/head/private`, owned by
+UID `10019` with mode `0700`. Only the init container sees their volume roots.
 This layout keeps writable `fsGroup` roots out of the runtime paths checked by
 the accounting and receiver guards. Keep the image's `/run` and `/var/lib`
 ancestors owned by root with no group/world write permission; unsafe images or
@@ -84,10 +85,10 @@ ledger Secret must also be separate from the enabled reconciler's identity and
 checkpoint key, the approval verifier's identity and origin, and the Approval
 Desk's code master. The chart checks both default names and explicit overrides.
 
-Build with `TATARUS_OPA_IMAGE` to include the same digest and all four additional
-container roles in `distribution.json`. Installed sidecar values must match that
-inventory. The chart does not independently verify the external OPA image's
-signature or vendor module; retain that verification with the candidate.
+Use the generated `image-values.yaml` with the verified OPA platform manifest.
+The four additional container roles are listed in `distribution.json` in
+`security_adapter_containers`. Retain independent verification of the OPA
+image signature and vendor module with the candidate.
 
 For a larger revocation history, `revocationJournalBudget` names a reviewed plan
 in the authority and processor ConfigMaps. Set the Token Service's inline
@@ -226,7 +227,10 @@ Because the chart configures three receipt WAL replicas, you must set `walAccess
 
 By default `evaluationAdapters` is `false` and `securityAdaptersConfig` is empty, so rendering fails closed until you choose one mode explicitly:
 
-- **Armed security adapters:** Place your adapter configuration file (for example `security-adapters.json`) in ConfigMap `NAME-processor-config` — which `stage-inputs` copies to `/run/tatarus/config/` with mode `0400` owned by UID `10011` — and set `securityAdaptersConfig: security-adapters.json` and supply the required local sockets, sealing key and external peer access through a separately reviewed deployment overlay. Selecting the configuration file alone provides none of these resources. A [release qualification](../../../docs/how-to/qualify-release-1a.md#the-cluster-record) refuses the containers that such an overlay adds, so a deployment in this mode cannot be qualified yet.
+- **Armed security adapters:** Place your adapter configuration file (for example `security-adapters.json`) in ConfigMap `NAME-processor-config` — which `stage-inputs` copies to `/run/tatarus/config/` with mode `0400` owned by UID `10011` — stage your Rego policy bundle in `opaPolicyConfigMap` (default `NAME-opa-policy`), and set `securityAdaptersConfig: security-adapters.json` (with `evaluationAdapters: false`). The chart automatically adds two UID-isolated sidecars to the processor Pod under shared GID `12001`:
+  - `opa` (UID `10018`, digest-pinned static distroless `images.opa`) listening on `/run/opa/private/opa.sock` (`0660`), mounting only `opa-policy-source` read-only and its socket directory (zero Secrets).
+  - `receipt-ledger` (UID `10019`, by default `tatarusctl receipt-ledger serve`) listening on `/run/receipt-ledger/private/ledger.sock` (`0660`, verified `SO_PEERCRED` for UID `10011`), persisting verified hash-chained receipts to its own `receipt-ledger-state` PVC (overrideable via `existingClaims.receipt-ledger`) with zero processor identity Secrets. The [encrypted mode](#security-services-and-durable-initialization) replaces this command and volume with its own configuration and separate data and head claims.
+  Point `security-adapters.json` at `/run/opa/private/opa.sock` (UID `10018`) and `/run/receipt-ledger/private/ledger.sock` (UID `10019`), and use the distribution's `image-values.yaml` so `images.services`, `images.envoy`, and `images.opa` match the exact `linux/amd64` manifests checked by [release qualification](../../../docs/how-to/qualify-release-1a.md#the-cluster-record). External OpenFGA and Vault peers are admitted via `externalDependencies.openfga` and `externalDependencies.vault`.
 - **Isolated engineering evaluation:** Set `evaluationAdapters: true` (never combined with `securityAdaptersConfig`) when exercising the governed read pilot without OPA, OpenFGA, receipt spool, or Vault adapters.
 
 For an isolated revocation exercise, set `revocationDrillTiming: true` alongside `evaluationAdapters: true`. The revocation authority then logs the journal head and a local monotonic timestamp for each new durable kill. Timing is off by default. A commit timestamp alone cannot establish when a gateway stopped processing the transaction.
@@ -243,7 +247,7 @@ device access. See [Hardware audit signing](../../../docs/how-to/run-the-token-s
 
 ## Optional parts that need services of your own
 
-The approval verifier, hosted Desk, task-grant counter and scheduled reconciliation are off by default. A successful chart render or TCP probe does not establish approval or a successful write. The processor still needs a trusted intake client, and approval-bound minting requires hardware custody for the receipt WAL.
+The approval verifier, hosted Desk, processor write authority, task-grant counter and scheduled reconciliation are off by default. Qualification of the write claims requires an approved write through deployed services.
 
 Keep the verifier and the reconciliation off in a deployment that you [qualify](../../../docs/how-to/qualify-release-1a.md#the-cluster-record). The checker refuses every Pod in the release namespace that the image inventory of the build does not list, including the finished Pod of a job.
 
@@ -266,13 +270,19 @@ Set `tokend.approvalDesk.enabled` to true and configure the [Token Service](../.
 - Provision a distinct Secret named by `tokend.approvalDesk.codeMasterSecret` (default `<release>-tokend-approval-code-master`). The chart stages its `code-master.key` at `/run/tatarus/approval/code-master.key`. Supply 32 random bytes or 64 hex characters.
 - Set the namespace and Pod selectors and port in `externalDependencies.notifier`. Pin the independent notifier identity in the service configuration.
 - For a shared counter, configure `externalDependencies.postgres` with both selectors and the PostgreSQL port. Keep processor access off unless its grant writer also needs this database.
-- Configure `tokend.approvalDesk.intakeCallers` with both `namespaceLabels` and `podLabels`. The separate `allowProcessorIntake` switch grants network access only. Leave it off unless the processor needs that access.
+- For external intake callers, configure `tokend.approvalDesk.intakeCallers` with both `namespaceLabels` and `podLabels`. The separate `allowProcessorIntake` switch grants the processor network access to the Desk. Authorize its mTLS identity for intake in the Token Service configuration when using processor write authority.
 - For the chart's browser verifier, set `approvalVerifier.useTokendDesk` to true and leave the separate Desk service, identity and external selectors empty. For an external verifier, set both selectors in `tokend.approvalDesk.ceremonyCallers`.
 - In production, select each external caller namespace by `kubernetes.io/metadata.name`. Keep intake, ceremony, token entry, WAL readers and the release in distinct namespaces. Match the caller identities to their mTLS roles. Keep each ticket on one Token Service instance through redemption.
 
+### Processor write authority
+
+Enable `processor.writeAuthority.enabled` together with `tokend.approvalDesk.enabled` and `tokend.approvalDesk.allowProcessorIntake`. The processor installs signed task grants, submits approval holds to the Desk, and stages a write only after it confirms the human approval. Use an HTTPS relying-party origin and set `processor.writeAuthority.approvalRpId` to its host. Configure separate mTLS identities and both namespace and Pod selectors for the task-grant and ceremony callers. These callers reach the dedicated write-authority listener on port 9444 by default. The processor serves Envoy separately on port 9443.
+
+Provide a trusted grant issuer, approval verifier, independent notification service and durable counters for the deployment. Approval-bound minting through these standalone services requires hardware-custody receipt signing in both the processor and the Token Service. The processor keeps installed grants and pending ceremonies in memory. Reinstall grants and begin fresh ceremonies after restarting it. [Approval service setup](../../../docs/how-to/service-approval-ceremony.md#standalone-verifier-service-and-token-servicehosted-desk) · [Hardware audit keys](#hardware-audit-keys) · [Task-grant limits](../../../docs/kernel/known-limits.md#task-grants)
+
 ### Task-grant counter
 
-`grantCounter.mode` chooses where the processor counts what a task grant has used up: `dir` in a private directory on its own volume, for a single writer, or `postgres` in a database that several processors share. The chart installs no signed annotation task and no annotation authority. The processor accepts only a task grant that fixes every argument to one value, so no call reaches the counter today and neither mode is evidence that a limit was enforced.
+`grantCounter.mode` selects `dir` for a single writer on a private volume or `postgres` for processors that share a database. The write-authority listener accepts signed grants from the configured grant issuer. When a granted call uses a cumulative limit, the processor charges it against the configured counter. Reinstalling a grant after a restart keeps its prior charges. [Task-grant limits](../../../docs/kernel/known-limits.md#task-grants)
 
 For `postgres`, first apply [`replay.sql`](../../../crates/tatarus-exchange-proof/sql/replay.sql) and then [`grant_counter.sql`](../../../crates/tatarus-exchange-proof/sql/grant_counter.sql) as the migration owner ([token proof replay](../../../docs/how-to/token-proof-replay.md)). Give the processor its own role with nothing but schema usage and execute on `debit_grant`. For WebAuthn, give the [authenticator counter](../../../docs/how-to/service-approval-ceremony.md) its own writer role distinct from both the replay and grant writers. A failed or uncertain transaction refuses the operation. The next request may reconnect, without replaying the transaction.
 

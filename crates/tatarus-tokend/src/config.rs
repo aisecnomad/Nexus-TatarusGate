@@ -253,7 +253,7 @@ struct RevocationFiles {
     /// The 32-byte Ed25519 public key that signs freshness heartbeats. It must differ from
     /// `entry_key`, which the replica enforces.
     freshness_key: PathBuf,
-    /// Explicit retained history plan; omitted plans retain the legacy 10,000 limit.
+    /// Explicit retained history plan; omitted plans retain the default 63,200 limit.
     #[serde(default)]
     journal_budget: JournalBudget,
 }
@@ -695,6 +695,7 @@ impl Config {
             "test-environment delegation check requires evaluation custody"
         );
         WalProfile::for_deployment(&roots, self.test_environment_evaluation_custody)?;
+        self.require_production_intent_readers(&roots)?;
         let catalog = SignedEntryCatalog::load_from_bytes(
             &read_policy_file(&self.entry_catalog, "entry catalog")?,
             &roots,
@@ -1238,6 +1239,26 @@ impl WalFiles {
             None => WalClient::new(replication, transport),
             Some(ms) => WalClient::with_deadline(replication, transport, Duration::from_millis(ms)),
         })
+    }
+}
+
+impl Config {
+    /// Hardware custody with more than one Receipt WAL replica must read every
+    /// member. Evaluation custody, including the test-environment profile, may
+    /// keep the older single-reader selector.
+    fn require_production_intent_readers(&self, roots: &TrustRoots) -> Result<()> {
+        let Some(feed) = &self.intent_feed else {
+            return Ok(());
+        };
+        if roots.custody() == KeyCustody::Hardware
+            && self.receipt_wal.replicas.len() > 1
+            && !feed.all_replicas
+        {
+            bail!(
+                "hardware-custody deployments with several Receipt WAL replicas must set intent_feed.all_replicas"
+            );
+        }
+        Ok(())
     }
 }
 

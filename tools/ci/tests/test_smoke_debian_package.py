@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import signal
 import sys
 import time
 from tempfile import TemporaryDirectory
@@ -156,11 +155,9 @@ class ProcessBounds(unittest.TestCase):
 
     def test_exited_parent_cannot_leave_a_descendant_holding_stdout(self):
         log = self.root / "descendant.log"
-        ready = self.root / "descendant.ready"
-        parent = ("import subprocess,sys; from pathlib import Path; "
+        parent = ("import subprocess,sys; "
                   "child=subprocess.Popen([sys.executable,'-I','-c','import time; time.sleep(30)']); "
-                  "print(child.pid,flush=True); "
-                  f"Path({str(ready)!r}).write_text(str(child.pid))")
+                  "print(child.pid,flush=True)")
         real_popen = smoke.subprocess.Popen
         processes = []
 
@@ -174,7 +171,8 @@ class ProcessBounds(unittest.TestCase):
             while time.monotonic() < deadline:
                 exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
                 if exited is not None:
-                    self.assertTrue(ready.exists(), "fixture parent exited before readiness")
+                    self.assertEqual(exited.si_code, os.CLD_EXITED)
+                    self.assertEqual(exited.si_status, 0, "fixture parent failed to spawn its descendant")
                     return process
                 time.sleep(0.01)
             self.fail("fixture parent did not finish spawning its descendant")
@@ -183,28 +181,29 @@ class ProcessBounds(unittest.TestCase):
             with patch.object(smoke.subprocess, "Popen", side_effect=start_ready):
                 with self.assertRaisesRegex(ValueError, "time budget"):
                     smoke.execute([sys.executable, "-I", "-c", parent], log, timeout=0.2)
-            child = int(log.read_text().strip())
+            pid = log.read_text().strip()
+            self.assertTrue(pid.isdecimal(), "fixture did not report the child PID")
+            path = Path("/proc") / pid / "stat"
             deadline = time.monotonic() + 1
             while time.monotonic() < deadline:
-                path = Path("/proc") / str(child) / "stat"
-                if not path.exists() or path.read_text().split()[2] == "Z":
+                try:
+                    state = path.read_text().split()[2]
+                except (FileNotFoundError, ProcessLookupError):
+                    # Reaping the child between polls also proves it stopped.
+                    break
+                if state == "Z":
                     break
                 time.sleep(0.01)
             else:
                 self.fail("descendant survived cleanup after its parent exited")
         finally:
-            # Check execute's cleanup above, before this fallback can hide a
-            # defect. Cleanup also runs if readiness or any assertion fails.
+            # A failed readiness assertion can leave a process group outside
+            # execute's try/finally. Never signal a PID after reaping it.
             for process in processes:
                 if process.returncode is None:
                     smoke.stop(process)
                 if process.stdout is not None:
                     process.stdout.close()
-            if ready.exists():
-                try:
-                    os.kill(int(ready.read_text()), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
 
     def test_ambient_secrets_are_not_forwarded(self):
         with patch.dict(os.environ, {"GH_TOKEN": "fixture-secret-not-a-credential", "DPKG_ROOT": "/wrong"}):

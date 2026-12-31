@@ -2,6 +2,7 @@
 //! integration. These are protocol fixtures, not production IdP/notifier claims.
 
 use super::*;
+use std::sync::OnceLock;
 use tatarus_extproc_server::approval_host::adapters::{
     ApprovalAdaptersConfig, PeerConfig, RemoteNotifier, SessionAuthenticator, SessionConfig,
 };
@@ -11,6 +12,7 @@ pub(super) struct Adapters {
     pub(super) authenticator: SessionAuthenticator,
     pub(super) notifier: RemoteNotifier,
     confirmed: Arc<AtomicUsize>,
+    delivered: Arc<OnceLock<Sha256Digest>>,
     stopped: Vec<oneshot::Sender<()>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -22,6 +24,7 @@ impl Adapters {
         clock: Arc<tatarus_core::ManualClock>,
     ) -> Self {
         let confirmed = Arc::new(AtomicUsize::new(0));
+        let delivered = Arc::new(OnceLock::new());
         let mut peers = Vec::new();
         let mut stopped = Vec::new();
         let mut tasks = Vec::new();
@@ -46,10 +49,12 @@ impl Adapters {
             let (stop, receiver) = oneshot::channel();
             stopped.push(stop);
             let confirmed = confirmed.clone();
+            let delivered = delivered.clone();
             let clock = clock.clone();
             let handler = move |request: http::Request<hyper::body::Incoming>,
                                 peer: Arc<tatarus_net::PeerIdentity>| {
                 let confirmed = confirmed.clone();
+                let delivered = delivered.clone();
                 let clock = clock.clone();
                 async move {
                     assert_eq!(peer.spiffe_id(), &engine());
@@ -72,9 +77,15 @@ impl Adapters {
                     } else {
                         assert_eq!(body["delivery"]["recipient"], "person:requester");
                         assert_eq!(body["notice"]["code"]["mode"], "compare");
+                        let ready = confirmed.load(Ordering::SeqCst) == 1;
+                        if ready {
+                            let notice = &body["notice"];
+                            let digest = delivery_digest(notice, &notice["code"]["value"]);
+                            assert!(delivered.set(digest).is_ok(), "multiple approval notices");
+                        }
                         serde_json::json!({
                             "schema":"tatarus.approval.delivery.v1",
-                            "status": if confirmed.load(Ordering::SeqCst) == 1 { "delivered" } else { "queued" },
+                            "status": if ready { "delivered" } else { "queued" },
                             "delivery":body["delivery"], "delivered_at":clock.now(),
                         })
                     };
@@ -116,6 +127,7 @@ impl Adapters {
             authenticator,
             notifier,
             confirmed,
+            delivered,
             stopped,
             tasks,
         }
@@ -123,6 +135,14 @@ impl Adapters {
 
     pub(super) fn confirm_delivery(&self) {
         self.confirmed.store(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn check_delivery(&self, page: &serde_json::Value) {
+        let digest = delivery_digest(page, &page["compare_code"]);
+        assert!(
+            self.delivered.get() == Some(&digest),
+            "signing page differs from delivered notice"
+        );
     }
 
     pub(super) async fn stop(self) {
@@ -141,4 +161,18 @@ impl Adapters {
             task.await.unwrap();
         }
     }
+}
+
+/// Compare the fields common to the two channels without logging a code.
+fn delivery_digest(view: &serde_json::Value, code: &serde_json::Value) -> Sha256Digest {
+    assert!(!code.as_str().unwrap().is_empty());
+    let fields = [
+        &view["ticket_id"],
+        &view["h"],
+        &view["tool"],
+        &view["target"],
+        &view["scopes"],
+        code,
+    ];
+    sha256(&serde_json::to_vec(&fields).unwrap())
 }

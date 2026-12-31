@@ -6,27 +6,23 @@ import unittest
 
 import cluster_record as cluster
 import deployment_manifest as manifest
-from test_qualify_1a import ENVOY, SERVICES, distribution, inventory, values
+import renewal_evidence
+from test_qualify_1a import ENVOY, OPA, SERVICES, distribution, inventory, set_sources, values
 
 
-OPA = "registry.invalid/opa@sha256:" + "c3" * 32
-OPA_ARGS = ["run", "--server", "--disable-telemetry",
-            "--addr=unix:///run/opa/private/opa.sock", "--unix-socket-perm=0660",
-            "--config-file=/run/tatarus/config/opa.yaml", "/run/tatarus/config/policy.rego"]
+OPA_ARGS = ["run", "--server", "--addr=unix:///run/opa/private/opa.sock",
+            "--unix-socket-perm=660", "--skip-version-check", "/run/opa/policy"]
 LEDGER_ARGS = ["audit-ledger", "serve", "--config", "/run/tatarus/config/ledger.json"]
 
 
 def build():
-    image = copy.deepcopy(distribution())
-    image["containers"] = manifest.build_record.containers(SERVICES, ENVOY, opa=OPA)
-    return image
+    return copy.deepcopy(distribution())
 
 
 def settings():
     configured = values(armed=True)
     configured["securitySidecars"] = {
-        "enabled": True, "opaImage": OPA, "opaConfigMap": "opa-config",
-        "ledgerConfigMap": "ledger-config", "ledgerSecret": "ledger-keys",
+        "enabled": True, "ledgerConfigMap": "ledger-config", "ledgerSecret": "ledger-keys",
         "ledgerDataClaim": "ledger-data", "ledgerHeadClaim": "ledger-head",
     }
     return configured
@@ -45,18 +41,17 @@ def deployment(image=None, configured=None):
 
 def observed():
     nodes, pods = inventory(armed=True)
-    pod = pods["items"][3]
-    for name, image, command, args, group in (
-        ("stage-opa", SERVICES, "/usr/local/bin/tatarusctl", ["stage-runtime"], "initContainer"),
-        ("stage-ledger", SERVICES, "/usr/local/bin/tatarusctl", ["stage-runtime"], "initContainer"),
-        ("opa", OPA, "/opa", OPA_ARGS, "container"),
-        ("ledger", SERVICES, "/usr/local/bin/tatarus-extproc-server", LEDGER_ARGS, "container"),
-    ):
-        pod["spec"][group + "s"].append({"name": name, "image": image,
-                                         "command": [command], "args": list(args)})
-        state = {"terminated": {"exitCode": 0}} if group == "initContainer" else {"running": {}}
-        pod["status"][group + "Statuses"].append({"name": name, "imageID": image,
-                                                   "state": state, "ready": True})
+    set_sources(pods, settings())
+    spec = pods["items"][3]["spec"]
+    ledger = next(c for c in spec["containers"] if c["name"] == "receipt-ledger")
+    stage = next(c for c in spec["initContainers"] if c["name"] == "stage-receipt-ledger")
+    ledger["command"] = ["/usr/local/bin/tatarus-extproc-server"]
+    for name in ("data", "head"):
+        volume = "ledger-" + name
+        path = "/var/lib/ledger/" + name
+        spec["volumes"].append({"name": volume, "persistentVolumeClaim": {"claimName": volume}})
+        stage["volumeMounts"].append({"name": volume, "mountPath": path})
+        ledger["volumeMounts"].append({"name": volume, "mountPath": path + "/private", "subPath": "private"})
     return nodes, pods
 
 
@@ -66,14 +61,16 @@ class SecuritySidecarInventory(unittest.TestCase):
         nodes, pods = observed()
         checked = cluster.check(nodes, pods, deployment=expected)
         self.assertEqual(set(checked["containers"]["processor"]),
-                         {"stage-inputs", "processor", "stage-opa", "stage-ledger", "opa", "ledger"})
-        self.assertEqual(checked["containers"]["processor"]["opa"], "sha256:" + "c3" * 32)
+                         {"stage-inputs", "processor", "stage-opa", "stage-receipt-ledger", "opa", "receipt-ledger"})
+        self.assertEqual(checked["containers"]["processor"]["opa"], OPA.partition("@")[2])
 
     def test_values_and_inventory_must_agree_on_opa_and_armed_mode(self):
         for change in (
-            {"securitySidecars": {"enabled": False, "opaImage": OPA}},
-            {"securitySidecars": {"enabled": True, "opaImage": SERVICES}},
-            {"securitySidecars": {"enabled": True, "opaImage": "registry.invalid/opa@sha256:" + "d4" * 32}},
+            {"securitySidecars": {"enabled": "true"}},
+            {"securitySidecars": {"enabled": True}},
+            {"securitySidecars": settings()["securitySidecars"] | {"ledgerDataClaim": "ledger-head"}},
+            {"images": settings()["images"] | {"opa": SERVICES}},
+            {"images": settings()["images"] | {"opa": "registry.invalid/opa@sha256:" + "d4" * 32}},
             {"securityAdaptersConfig": "", "evaluationAdapters": True},
         ):
             configured = settings() | change
@@ -81,9 +78,9 @@ class SecuritySidecarInventory(unittest.TestCase):
                 deployment(configured=configured)
 
     def test_inventory_cannot_omit_or_add_security_containers(self):
-        for name in ("stage-opa", "stage-ledger", "opa", "ledger"):
+        for name in ("stage-opa", "stage-receipt-ledger", "opa", "receipt-ledger"):
             image = build()
-            del image["containers"]["processor"][name]
+            del image["security_adapter_containers"][name]
             with self.subTest(name=name), self.assertRaises(ValueError):
                 deployment(image=image)
         image = build()
@@ -95,8 +92,8 @@ class SecuritySidecarInventory(unittest.TestCase):
         for image_name in (SERVICES, ENVOY, "registry.invalid/opa:latest",
                            "registry.invalid/opa@sha256:" + "0" * 64):
             image, configured = build(), settings()
-            image["containers"]["processor"]["opa"] = image_name
-            configured["securitySidecars"]["opaImage"] = image_name
+            image["security_adapter_containers"]["opa"] = image["opa_image"] = image_name
+            configured["images"]["opa"] = image_name
             with self.subTest(image=image_name), self.assertRaises(ValueError):
                 deployment(image, configured)
 
@@ -114,13 +111,13 @@ class SecuritySidecarInventory(unittest.TestCase):
     def test_ledger_command_pins_serve_mode_configuration_and_exact_arguments(self):
         expected = deployment()
         command = ["/usr/local/bin/tatarus-extproc-server"]
-        self.assertEqual(cluster.check_command("processor", "ledger", {"command": command, "args": LEDGER_ARGS},
+        self.assertEqual(cluster.check_command("processor", "receipt-ledger", {"command": command, "args": LEDGER_ARGS},
                                               expected, "production"), [])
         for args in (["audit-ledger", "initialize", *LEDGER_ARGS[2:]],
                      [*LEDGER_ARGS, "--help"], [*LEDGER_ARGS, "serve"],
                      [*LEDGER_ARGS[:3], "/other/ledger.json"]):
             with self.subTest(args=args):
-                self.assertTrue(cluster.check_command("processor", "ledger", {"command": command, "args": args},
+                self.assertTrue(cluster.check_command("processor", "receipt-ledger", {"command": command, "args": args},
                                                       expected, "production"))
 
     def test_armed_accounting_path_is_required_once_and_initialization_is_never_evidence(self):
@@ -136,6 +133,89 @@ class SecuritySidecarInventory(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertTrue(cluster.check_command("processor", "processor", {**image, "args": args},
                                                       expected, "production"))
+
+    def test_renewal_binds_accounting_to_the_reviewed_processor_claim(self):
+        for configured, claim in (
+            (values(armed=True), "state-gateway-processor-0"),
+            (settings() | {"existingClaims": {"processor": "retained-processor"}}, "retained-processor"),
+        ):
+            expected = deployment(configured=configured)
+            sources = renewal_evidence.pod_sources(renewal_evidence.effective_references(configured, "gateway"))
+            _, pods = observed() if expected.encrypted_ledger else inventory(armed=True)
+            spec = pods["items"][3]["spec"]
+            state = next(v for v in spec["volumes"] if v["name"] == "state")
+            state["persistentVolumeClaim"]["claimName"] = claim
+            renewal_evidence.installed_sources(pods, expected, sources, configured)
+            changed = copy.deepcopy(pods)
+            changed["items"][3]["spec"]["volumes"].remove(state)
+            with self.subTest(claim=claim), self.assertRaisesRegex(ValueError, "state"):
+                renewal_evidence.installed_sources(changed, expected, sources, configured)
+            for replacement in ({"emptyDir": {}}, {"persistentVolumeClaim": {"claimName": "wrong"}},
+                                {"persistentVolumeClaim": {"claimName": claim, "readOnly": True}}):
+                changed = copy.deepcopy(pods)
+                volumes = changed["items"][3]["spec"]["volumes"]
+                volumes[volumes.index(state)] = {"name": "state", **replacement}
+                with self.subTest(claim=claim, replacement=replacement), self.assertRaisesRegex(ValueError, "state"):
+                    renewal_evidence.installed_sources(changed, expected, sources, configured)
+            for owner, field, change in (
+                ("stage-inputs", "initContainers", {"name": "other"}),
+                ("processor", "containers", {"subPath": "another"}),
+                ("processor", "containers", {"readOnly": True}),
+            ):
+                changed = copy.deepcopy(pods)
+                container = next(c for c in changed["items"][3]["spec"][field] if c["name"] == owner)
+                next(m for m in container["volumeMounts"] if m["name"] == "state").update(change)
+                with self.subTest(claim=claim, owner=owner, change=change), self.assertRaises(ValueError):
+                    renewal_evidence.installed_sources(changed, expected, sources, configured)
+            processor = next(c for c in spec["containers"] if c["name"] == "processor")
+            processor["volumeMounts"].append({"name": "other", "mountPath": "/var/lib/tatarus/private/accounting"})
+            with self.subTest(claim=claim), self.assertRaisesRegex(ValueError, "overlays"):
+                renewal_evidence.installed_sources(pods, expected, sources, configured)
+
+    def test_encrypted_receiver_cannot_reuse_the_accounting_claim(self):
+        configured = settings() | {"existingClaims": {"processor": "ledger-head"}}
+        sources = renewal_evidence.pod_sources(renewal_evidence.effective_references(configured, "gateway"))
+        _, pods = observed()
+        state = next(v for v in pods["items"][3]["spec"]["volumes"] if v["name"] == "state")
+        state["persistentVolumeClaim"]["claimName"] = "ledger-head"
+        with self.assertRaisesRegex(ValueError, "shares the processor state claim"):
+            renewal_evidence.installed_sources(pods, deployment(configured=configured), sources, configured)
+
+    def test_renewal_requires_private_socket_and_ledger_mounts(self):
+        expected = deployment()
+        sources = renewal_evidence.pod_sources(renewal_evidence.effective_references(settings(), "gateway"))
+        _, pods = observed()
+        renewal_evidence.installed_sources(pods, expected, sources, settings())
+        for name in ("ledger-data", "ledger-head", "receipt-ledger-socket"):
+            _, pods = observed()
+            live = pods["items"][3]["spec"]["containers"]
+            ledger = next(c for c in live if c["name"] == "receipt-ledger")
+            next(m for m in ledger["volumeMounts"] if m["name"] == name).pop("subPath")
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                renewal_evidence.installed_sources(pods, expected, sources, settings())
+        _, pods = observed()
+        volumes = pods["items"][3]["spec"]["volumes"]
+        next(v for v in volumes if v["name"] == "ledger-secret")["secret"]["secretName"] = "other"
+        with self.assertRaisesRegex(ValueError, "another staged source"):
+            renewal_evidence.installed_sources(pods, expected, sources, settings())
+
+    def test_modes_cannot_substitute_for_one_another(self):
+        for expected, source in ((deployment(), inventory(armed=True)),
+                                 (deployment(configured=values(armed=True)), observed())):
+            with self.assertRaisesRegex(ValueError, "receipt-ledger"):
+                cluster.check(*source, deployment=expected)
+
+    def test_revocation_capacity_must_match_both_roles(self):
+        expected = deployment(configured=settings() | {"revocationJournalBudget": "budget.json"})
+        nodes, pods = observed()
+        with self.assertRaisesRegex(ValueError, "journal-budget"):
+            cluster.check(nodes, pods, deployment=expected)
+        for index, option in ((3, "--revocation-journal-budget"), (7, "--journal-budget")):
+            pod = pods["items"][index]
+            pod["spec"]["containers"][0]["args"] += [option, "/run/tatarus/config/budget.json"]
+        cluster.check(nodes, pods, deployment=expected)
+        with self.assertRaisesRegex(ValueError, "journal-budget"):
+            cluster.check(nodes, pods, deployment=deployment())
 
     def test_requested_and_running_sidecar_images_both_have_to_match(self):
         expected = deployment()

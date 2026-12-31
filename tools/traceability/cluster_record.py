@@ -41,15 +41,15 @@ IMAGE = re.compile(r"[^\s@]+@(sha256:[0-9a-f]{64})")
 # A shared services image alone does not identify the program. These are the
 # commands and first arguments in the chart's workloads.yaml and tg.roleArgs.
 COMMANDS = {
-    "gateway": ("envoy", "-c"),
-    "processor": ("tatarus-extproc-server", "serve"),
-    "connector": ("tatarus-connector", "serve"),
-    "backend": ("tatarus-connector", "backend"),
-    "tokend": ("tatarus-tokend", "serve"),
-    "revocation": ("tatarusctl", "serve"),
-    "wal": ("tatarus-wald", "serve"),
-    "ledger": ("tatarus-extproc-server", "audit-ledger"),
-    "opa": ("opa", "run"),
+    "gateway": ("/usr/local/bin/envoy", "-c"),
+    "processor": ("/usr/local/bin/tatarus-extproc-server", "serve"),
+    "opa": ("/opa", "run"),
+    "receipt-ledger": ("/usr/local/bin/tatarusctl", "receipt-ledger"),
+    "connector": ("/usr/local/bin/tatarus-connector", "serve"),
+    "backend": ("/usr/local/bin/tatarus-connector", "backend"),
+    "tokend": ("/usr/local/bin/tatarus-tokend", "serve"),
+    "revocation": ("/usr/local/bin/tatarusctl", "serve"),
+    "wal": ("/usr/local/bin/tatarus-wald", "serve"),
 }
 PILOT = "--engineering-approval-pilot"
 TEST_OPTIONS = {PILOT, "--test-environment-approval-listen", "--test-environment-evaluation-custody"}
@@ -240,11 +240,14 @@ def containers(pod: dict) -> dict[str, dict]:
 
 def given(args: list[str], option: list[str]) -> bool:
     """Whether a program is started with this option, once and with this value."""
-    names = {option[0]}
-    if option[0] in ("--security-adapters", "--evaluation-adapters"):
+    flag = option[0].partition("=")[0]
+    names = {flag}
+    if flag in ("--security-adapters", "--evaluation-adapters"):
         names = {"--security-adapters", "--evaluation-adapters"}
-    if option[0] in ("--node-key", "--node-pkcs11"):
+    if flag in ("--node-key", "--node-pkcs11"):
         names = {"--node-key", "--node-pkcs11"}
+    if option[0] in ("--grant-counter-dir", "--grant-counter-postgres"):
+        names = {"--grant-counter-dir", "--grant-counter-postgres"}
     positions = [i for i, arg in enumerate(args) if arg.partition("=")[0] in names]
     return len(positions) == 1 and args[positions[0]:positions[0] + len(option)] == option
 
@@ -252,21 +255,48 @@ def given(args: list[str], option: list[str]) -> bool:
 def check_command(name: str, container: str, image: dict, deployment, qualification: str) -> list[str]:
     """Check the program, its mode and the options pinned by this deployment."""
     refusals = []
-    binary, first = ("tatarusctl", "stage-runtime") if container.startswith("stage-") else COMMANDS[container]
+    binary, first = ("/usr/local/bin/tatarusctl", "stage-runtime") if container.startswith("stage-") else COMMANDS[container]
+    encrypted = container == "receipt-ledger" and deployment.encrypted_ledger
+    if encrypted:
+        binary, first = "/usr/local/bin/tatarus-extproc-server", "audit-ledger"
     args = image["args"]
     # The chart passes literal arguments. Kubelet expands $(VAR) before
     # exec, so an inventory containing it cannot identify the options.
     if not isinstance(args, list) or not all(isinstance(arg, str) and "$(" not in arg for arg in args):
         args = []
-    executable = "/opa" if container == "opa" else f"/usr/local/bin/{binary}"
-    if image["command"] != [executable] or args[:1] != [first]:
+    if image["command"] != [binary] or args[:1] != [first]:
         refusals.append(f"{name}/{container} is not started with the chart's command")
-    if container == "opa" and args != ["run", "--server", "--disable-telemetry",
-            "--addr=unix:///run/opa/private/opa.sock", "--unix-socket-perm=0660",
-            "--config-file=/run/tatarus/config/opa.yaml", "/run/tatarus/config/policy.rego"]:
-        refusals.append("OPA does not use the chart's pinned local-only command")
-    if container == "ledger" and args != ["audit-ledger", "serve", "--config", "/run/tatarus/config/ledger.json"]:
-        refusals.append("ledger does not use the chart's exact receiver command")
+    if container == "opa" and args != [
+        "run",
+        "--server",
+        "--addr=unix:///run/opa/private/opa.sock",
+        "--unix-socket-perm=660",
+        "--skip-version-check",
+        "/run/opa/policy",
+    ]:
+        refusals.append(f"{name}/opa passes unexpected arguments")
+    if encrypted:
+        if args != ["audit-ledger", "serve", "--config", "/run/tatarus/config/ledger.json"]:
+            refusals.append(f"{name}/receipt-ledger passes unexpected arguments")
+    elif container == "receipt-ledger":
+        expected_flags = {
+            "--socket",
+            "--processor-uid",
+            "--socket-group",
+            "--state-dir",
+            "--trust-roots",
+            "--trust-roots-sha256",
+            "--node-chain",
+            "--ledger-identity",
+        }
+        seen_flags = [arg.partition("=")[0] for arg in args[2::2]]
+        if (
+            args[:2] != ["receipt-ledger", "serve"]
+            or len(args) != 2 + 2 * len(expected_flags)
+            or set(seen_flags) != expected_flags
+            or any("=" in arg for arg in args[2::2])
+        ):
+            refusals.append(f"{name}/receipt-ledger passes unexpected arguments")
     flags = {arg.partition("=")[0] for arg in args}
     if "--initialize-accounting" in flags:
         refusals.append("accounting initialization must finish before collecting deployment evidence")
@@ -304,6 +334,10 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
             refusals.append(f"{name}/{container} declares write authority outside the manifest")
     if "--expected-desk-port" in flags and not any(opt[0] == "--expected-desk-port" for opt in options):
         refusals.append(f"{name}/{container} declares an approval Desk outside the manifest")
+    for sensitive in ("--write-authority-listen", "--grant-counter-dir", "--grant-counter-postgres",
+                      "--accounting-dir", "--revocation-journal-budget", "--journal-budget"):
+        if sensitive in flags and not any(opt[0] == sensitive for opt in options):
+            refusals.append(f"{name}/{container} declares {sensitive} outside the manifest")
     refusals += [f"{name} is not started with the manifest's {option[0]}"
                  for option in options if option[0] not in CALLER_FLAGS and not given(args, option)]
     return refusals

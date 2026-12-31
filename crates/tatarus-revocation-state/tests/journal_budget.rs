@@ -19,6 +19,45 @@ fn plan(entries: usize) -> anyhow::Result<JournalBudget> {
 }
 
 #[test]
+fn cli_budgets_preserve_automated_and_emergency_headroom() -> anyhow::Result<()> {
+    assert_eq!(
+        AuthorityCapacity::for_journal(JournalBudget::DEFAULT)?,
+        AuthorityCapacity::DEFAULT
+    );
+    assert!(AuthorityCapacity::for_journal(plan(9_999)?).is_err());
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("journal");
+    Authority::initialize(&path)?;
+    let capacity = AuthorityCapacity::for_journal(plan(10_001)?)?;
+    let mut authority = Authority::open_with_checkpoint_and_capacity(
+        &path,
+        "budget",
+        signing_key_from_seed(&[61; 32])?,
+        signing_key_from_seed(&[62; 32])?,
+        None,
+        capacity,
+    )?;
+    let kill = |value: &str, reason: &str| {
+        Kill::operator(
+            Selector {
+                tenant: "acme".into(),
+                kind: Kind::Backend,
+                value: value.into(),
+            },
+            "operator",
+            reason,
+        )
+    };
+    assert_eq!(authority.remaining_drill_slots(), 1);
+    authority.kill(kill("first", "drill"))?;
+    assert_eq!(authority.remaining_drill_slots(), 0);
+    assert!(authority.kill(kill("second", "drill")).is_err());
+    assert_eq!(authority.remaining_automated_pool_slots(), 8_000);
+    authority.kill(kill("second", "emergency"))?;
+    Ok(())
+}
+
+#[test]
 fn a_large_history_requires_an_explicit_sufficient_finite_reservation() -> anyhow::Result<()> {
     assert_eq!(JournalBudget::DEFAULT.max_entries, MAX_ENTRIES);
     assert!(AuthorityCapacity::new(MAX_ENTRIES + 1, 2_000, 1_000).is_err());
@@ -195,11 +234,13 @@ fn a_thirty_day_history_replays_without_truncation_and_keeps_an_operator_reserve
     // Downgrading to the old plan must refuse, never silently drop history.
     drop(restored);
     assert!(
-        Authority::open(
+        Authority::open_with_checkpoint_and_capacity(
             &path,
             "budget",
             signing_key_from_seed(&[51; 32])?,
-            signing_key_from_seed(&[52; 32])?
+            signing_key_from_seed(&[52; 32])?,
+            None,
+            AuthorityCapacity::for_journal(plan(10_000)?)?,
         )
         .is_err()
     );

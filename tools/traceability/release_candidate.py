@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "ci")]
 import acceptance  # noqa: E402
 import check_main_ruleset  # noqa: E402
+import cluster_record  # noqa: E402
 import deployment_manifest  # noqa: E402
 import qualify_1a  # noqa: E402
 import qualification_profile as profile  # noqa: E402
@@ -72,7 +73,8 @@ def main_ruleset_digest(trust: Path) -> str:
 
 
 def review_record(build: dict, dashboard: dict, deployment: deployment_manifest.Deployment,
-                  environment: str, proofs: Path, trust: Path, qualification: str) -> bytes:
+                  environment: str, proofs: Path, trust: Path, qualification: str,
+                  image_inventory: bytes) -> bytes:
     candidate = {
         "commit": build["commit"],
         "deployment_sha256": deployment.sha256,
@@ -94,7 +96,8 @@ def review_record(build: dict, dashboard: dict, deployment: deployment_manifest.
     # the exact report or signed evidence index for each claim as well.
     # The maintainers also sign which node and Pod inventory was accepted as
     # the deployment, so a later review reads the same cluster record.
-    checked = qualify_1a.collect(proofs, candidate, deployment, claims, qualification=qualification)
+    checked = qualify_1a.collect(proofs, candidate, deployment, claims,
+                                 qualification=qualification, image_inventory=image_inventory)
     if checked["programs"] != build["sha256"]:
         raise ValueError("the deployed image holds other programs than the reviewed binaries")
     return encode({
@@ -110,9 +113,13 @@ def check(args: argparse.Namespace) -> bytes:
     if args.action == "inventory":
         return encode(build)
     qualification = profile.require_profile(getattr(args, "profile", None))
-    deployment = deployment_manifest.load(args.deployment, args.image_inventory)
+    image_inventory = cluster_record.read(args.image_inventory)
+    try:
+        deployment = deployment_manifest.check(cluster_record.read(args.deployment), image_inventory)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"deployment manifest refused: {error}") from error
     reviewer_input = review_record(build, acceptance.load(), deployment, args.environment,
-                                   args.proofs, args.trust, qualification)
+                                   args.proofs, args.trust, qualification, image_inventory)
     builder = verify_role("builder", args.trust, args.proofs, encode(build), BUILD)
     if args.action == "review":
         return reviewer_input

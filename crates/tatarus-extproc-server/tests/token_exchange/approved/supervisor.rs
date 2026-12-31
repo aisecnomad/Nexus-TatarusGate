@@ -82,12 +82,22 @@ async fn supervisor_confirms_the_displayed_annotation_and_persists_the_counter()
         "params": {"name": WRITE.name(), "arguments": args}
     }))
     .unwrap();
+    let args = from_serde_json(&args).unwrap();
+    let scope = registry
+        .tool_at(
+            &BackendName::parse(CONNECTOR_NAME).unwrap(),
+            &ToolName::parse(WRITE.name()).unwrap(),
+            NOW,
+        )
+        .unwrap()
+        .scope
+        .clone();
     let annotation = live::task(&root, &body, gateway);
     let (admission, count) = signed_scope(
         &registry,
         &root,
         &user_key,
-        &from_serde_json(&args).unwrap(),
+        &args,
         &body,
         annotation.clone(),
         gateway,
@@ -143,63 +153,17 @@ async fn supervisor_confirms_the_displayed_annotation_and_persists_the_counter()
     }
     let adapters =
         network_adapters::Adapters::start(&ca, source.clone(), world.clock.clone()).await;
-    adapters.confirm_delivery();
     let next = count.checked_add(1).unwrap();
-    let (server, client) = UnixStream::pair().unwrap();
-    let supervisor = async {
-        Supervisor::from_stream(server)
-            .await
-            .unwrap()
-            .confirm(
-                host,
-                &admission,
-                &preview,
-                adapters.config.clone(),
-                tatarus_net::Client::new(source),
-            )
-            .await
-            .unwrap();
-    };
-    let application = async {
-        let mut stream = BufReader::new(client);
-        send(
-            stream.get_mut(),
-            json!({
-                "origin": webauthn::ORIGIN, "session": "opaque-browser-session", "proof": proof,
-            }),
-        )
-        .await;
-        let page = receive(&mut stream).await;
-        assert_eq!(page["tool"], WRITE.name());
-        assert_eq!(page["target"], CONNECTOR_RESOURCE);
-        assert_eq!(page["credentials"], json!([credential.as_str()]));
-        assert_eq!(page["preview"]["digest"], sha256(&preview).to_prefixed());
-        assert_eq!(
-            page["preview"]["summary"],
-            std::str::from_utf8(&preview).unwrap()
-        );
-        assert_eq!(page["preview"]["enforced_at_commit"], true);
-        assert!(!page["compare_code"].as_str().unwrap().is_empty());
-        assert_eq!(page["arguments"].as_array().unwrap().len(), 3);
-        for argument in page["arguments"].as_array().unwrap() {
-            let name = argument["name"].as_str().unwrap();
-            assert_eq!(argument["canonical_value"], args[name].to_string());
-        }
-        world
-            .clock
-            .advance(tatarus_approval::DEFAULT_MIN_READ_DURATION);
-        let response = assertion(
-            page["challenge"].as_str().unwrap(),
-            &credential,
-            &user_key,
-            next,
-        );
-        send(stream.get_mut(), response).await;
-        assert_eq!(receive(&mut stream).await, json!({"approved": true}));
-    };
-    tokio::time::timeout(GENEROUS, async { tokio::join!(supervisor, application) })
-        .await
-        .expect("the single approval ceremony must complete");
+    SigningClient {
+        key: &user_key,
+        credential: &credential,
+        counter: next,
+        args: &args,
+        scope: scope.as_str(),
+        clock: &world.clock,
+    }
+    .confirm(host, &admission, &preview, &proof, source, &adapters)
+    .await;
     assert_eq!(
         DurableCounters::open(dir.path())
             .unwrap()
@@ -212,4 +176,95 @@ async fn supervisor_confirms_the_displayed_annotation_and_persists_the_counter()
     );
     adapters.stop().await;
     tokens.stop().await;
+}
+
+/// A disposable test authenticator. All input to its assertion must arrive
+/// on the supervisor channel or the independent authenticated notifier.
+/// This exercise supplies no human approval or release attestation.
+pub(super) struct SigningClient<'a> {
+    pub(super) key: &'a SigningKey,
+    pub(super) credential: &'a CredentialId,
+    pub(super) counter: u32,
+    pub(super) args: &'a Value,
+    pub(super) scope: &'a str,
+    pub(super) clock: &'a tatarus_core::ManualClock,
+}
+
+impl SigningClient<'_> {
+    pub(super) async fn confirm(
+        &self,
+        host: ApprovalHost<TokenServiceExchange>,
+        admission: &AnnotationAdmission,
+        preview: &[u8],
+        proof: &str,
+        source: Arc<IdentitySource>,
+        adapters: &network_adapters::Adapters,
+    ) -> Sha256Digest {
+        adapters.confirm_delivery();
+        let (server, client) = UnixStream::pair().unwrap();
+        let supervisor = async {
+            Supervisor::from_stream(server)
+                .await
+                .unwrap()
+                .confirm(
+                    host,
+                    admission,
+                    preview,
+                    adapters.config.clone(),
+                    tatarus_net::Client::new(source),
+                )
+                .await
+                .unwrap();
+        };
+        let application = async {
+            let mut stream = BufReader::new(client);
+            send(
+                stream.get_mut(),
+                json!({
+                    "origin": webauthn::ORIGIN, "session": "opaque-browser-session", "proof": proof,
+                }),
+            )
+            .await;
+            let page = receive(&mut stream).await;
+            assert!(!page["ticket_id"].as_str().unwrap().is_empty());
+            assert_eq!(page["tool"], WRITE.name());
+            assert_eq!(page["backend"], CONNECTOR_NAME);
+            assert_eq!(page["scopes"], json!([self.scope]));
+            assert_eq!(page["target"], CONNECTOR_RESOURCE);
+            assert_eq!(page["credentials"], json!([self.credential.as_str()]));
+            assert_eq!(page["preview"]["digest"], sha256(preview).to_prefixed());
+            assert_eq!(
+                page["preview"]["summary"],
+                std::str::from_utf8(preview).unwrap()
+            );
+            assert_eq!(page["preview"]["enforced_at_commit"], true);
+            let h = Sha256Digest::from_prefixed(page["h"].as_str().unwrap()).unwrap();
+            adapters.check_delivery(&page);
+            let mut expected = self.args.as_object().unwrap().clone();
+            for argument in page["arguments"].as_array().unwrap() {
+                let name = argument["name"].as_str().unwrap();
+                assert_eq!(
+                    argument["canonical_value"],
+                    to_canonical_string(&expected.remove(name).unwrap())
+                );
+            }
+            assert!(expected.is_empty());
+            self.clock
+                .advance(tatarus_approval::DEFAULT_MIN_READ_DURATION);
+            let response = assertion(
+                page["challenge"].as_str().unwrap(),
+                self.credential,
+                self.key,
+                self.counter,
+            );
+            send(stream.get_mut(), response).await;
+            assert_eq!(receive(&mut stream).await, json!({"approved": true}));
+            h
+        };
+        let ((), h) =
+            tokio::time::timeout(GENEROUS, async { tokio::join!(supervisor, application) })
+                .await
+                .expect("the single approval ceremony must complete");
+        h
+    }
 }

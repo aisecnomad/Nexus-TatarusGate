@@ -241,6 +241,9 @@ pub fn reconcile_verified_records(
     let wal_findings = verified.reconcile(&summary, unverified, now);
 
     let mut alerts = Vec::new();
+    // Index both WAL findings and later mint-only alerts. Rescanning the
+    // growing alert list for each mint is quadratic after a receipt outage.
+    let mut missing_receipts = BTreeSet::new();
     for finding in &wal_findings {
         // Dedicated alert classes have one-to-one WAL mappings. Every other finding
         // still raises an alert and retains its precise WAL summary and record digests.
@@ -265,6 +268,11 @@ pub fn reconcile_verified_records(
         .into_iter()
         .find_map(|(kind, alert)| (kind == finding.kind).then_some(alert))
         .unwrap_or(AuditAlertKind::StructuralDiscrepancy);
+        if alert_kind == AuditAlertKind::RequestWithoutReceipt
+            && let Some(operation) = &finding.operation_id
+        {
+            missing_receipts.insert(operation);
+        }
         alerts.push(AuditAlert {
             kind: alert_kind,
             operation_id: finding.operation_id.clone(),
@@ -345,20 +353,18 @@ pub fn reconcile_verified_records(
                             && r.actor == mint.actor
                     })
                 });
-                if intents_by_op.contains_key(op_id) && settled && !matched {
-                    let already_flagged = alerts.iter().any(|a| {
-                        a.kind == AuditAlertKind::RequestWithoutReceipt
-                            && a.operation_id.as_ref() == Some(op_id)
+                if intents_by_op.contains_key(op_id)
+                    && settled
+                    && !matched
+                    && missing_receipts.insert(op_id)
+                {
+                    alerts.push(AuditAlert {
+                        kind: AuditAlertKind::RequestWithoutReceipt,
+                        operation_id: Some(op_id.clone()),
+                        jti: Some(mint.jti.clone()),
+                        wal_record_digests: vec![attested_mint.digest()],
+                        summary: "A request attested by the mint log and dispatch intent has no matching receipt in the Audit Ledger.",
                     });
-                    if !already_flagged {
-                        alerts.push(AuditAlert {
-                            kind: AuditAlertKind::RequestWithoutReceipt,
-                            operation_id: Some(op_id.clone()),
-                            jti: Some(mint.jti.clone()),
-                            wal_record_digests: vec![attested_mint.digest()],
-                            summary: "A request attested by the mint log and dispatch intent has no matching receipt in the Audit Ledger.",
-                        });
-                    }
                 }
             }
         }

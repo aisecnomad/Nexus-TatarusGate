@@ -937,7 +937,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("revocation-budget.json");
         let write = |bytes: &[u8]| std::fs::write(&path, bytes);
-        assert_eq!(load_revocation_journal_budget(None)?.max_entries, 10_000);
+        assert_eq!(load_revocation_journal_budget(None)?.max_entries, 63_200);
         write(br#"{"max_entries":45200,"reserved_bytes":370278400}"#)?;
         assert_eq!(
             load_revocation_journal_budget(Some(&path))?.max_entries,

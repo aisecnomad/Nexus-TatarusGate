@@ -43,6 +43,9 @@ class Identity(unittest.TestCase):
             "values": {
                 "tokend": values()["tokend"],
                 "images": values()["images"], "trustRootsSha256": ROOTS,
+                "trustDomain": "drill.example", "issuer": values()["issuer"],
+                "resource": values()["resource"], "revocationCluster": values()["revocationCluster"],
+                "identities": values()["identities"],
                 "walAccess": {"version": 3, "sha256": ACCESS}, "securityAdaptersConfig": "",
                 "evaluationAdapters": True, "storage": {"size": "1Gi"},
                 "bootstrap": {"backend": False, "revocation": False},
@@ -340,8 +343,6 @@ class WriteAuthority(unittest.TestCase):
             "externalDependencies": {"notifier": dict(selector("notifier"), port=8443)},
         }
         self.extra = [
-            "--listen", "0.0.0.0:9443", "--trust-domain", "drill.example", "--envoy", self.roles["gateway"],
-            "--token-service", self.roles["tokenService"], "--token-service-address", "gateway-tokend:8443",
             "--write-authority-listen", "0.0.0.0:9445", "--approval-desk-address", "gateway-tokend:8445",
             "--approval-origin", "https://approve.drill.example:9448", "--approval-rp-id", "approve.drill.example",
             "--task-grant-caller", self.issuers[0], "--task-grant-caller", self.issuers[1],
@@ -349,7 +350,8 @@ class WriteAuthority(unittest.TestCase):
         ]
 
     def deployment(self, *, armed=False):
-        return manifest.check(describe(**(values(armed=armed) | self.settings)), encoded(distribution()))
+        extra = {"grantCounter": {"mode": "dir"}} if armed else {}
+        return manifest.check(describe(**(values(armed=armed) | self.settings | extra)), encoded(distribution()))
 
     def test_processor_and_desk_must_bind_the_exact_ports_and_enrolled_callers(self):
         for armed in (True, False):
@@ -357,6 +359,12 @@ class WriteAuthority(unittest.TestCase):
             nodes, pods = inventory(armed=armed)
             processor = pods["items"][3]["spec"]["containers"][0]
             desk = pods["items"][6]["spec"]["containers"][0]
+            if armed:
+                processor["args"] += ["--grant-counter-dir", "/var/lib/tatarus/private/grant-counters"]
+            for flag, value in (("--trust-domain", "drill.example"),
+                                ("--envoy", self.roles["gateway"]),
+                                ("--token-service", self.roles["tokenService"])):
+                processor["args"][processor["args"].index(flag) + 1] = value
             processor["args"] += self.extra
             desk["args"] += ["--expected-desk-port", "8445"]
             cluster.check(nodes, pods, "test-environment", installed)
@@ -426,6 +434,7 @@ class WriteAuthority(unittest.TestCase):
     def test_only_evaluation_selectors_can_share_a_namespace(self):
         self.control["taskGrantCallers"] = self.control["writeCeremonyCallers"]
         self.deployment()
+        self.settings["grantCounter"] = {"mode": "dir"}
         with self.assertRaisesRegex(ValueError, "distinct caller namespaces"):
             self.deployment(armed=True)
 
@@ -453,6 +462,28 @@ class CommandLine(unittest.TestCase):
         deployment = manifest.load(self.root / "deployment", self.root / "images")
         self.assertEqual(deployment.sha256, hashlib.sha256(out.encode()).hexdigest())
         cluster.check(self.inputs["nodes"], self.inputs["pods"], deployment=deployment)
+
+    def test_a_restaged_cluster_matches_the_pinned_candidate(self):
+        initial, pinned, error = self.run_cli()
+        self.assertEqual((initial, error), (0, ""))
+        (self.root / "deployment").write_text(pinned)
+        self.inputs["values"].update({
+            "configMaps": {"processor": "processor-config-v2", "connector": "connector-config-v2"},
+            "identitySecrets": {"processor": "processor-identity-v2", "tokend": "tokend-identity-v2"},
+            "inputRevision": "2",
+        })
+        for item in self.inputs["pods"]["items"]:
+            item["metadata"]["name"] += "-replacement"
+        self.assertEqual(self.run_cli("--expected-manifest", str(self.root / "deployment")), (0, pinned, ""))
+
+        self.inputs["values"]["trustRootsSha256"] = "a" * 64
+        for item in self.inputs["pods"]["items"]:
+            for container in item["spec"]["containers"]:
+                if container["name"] in ("processor", "connector"):
+                    container["args"] = ["a" * 64 if arg == ROOTS else arg for arg in container["args"]]
+        status, out, error = self.run_cli("--expected-manifest", str(self.root / "deployment"))
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("deployment candidate changed since the pinned manifest", error)
 
     def test_it_describes_no_cluster_that_runs_something_else(self):
         self.inputs["values"]["walAccess"]["version"] = 4
@@ -486,6 +517,46 @@ class CommandLine(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "^deployment manifest refused: "):
             manifest.load(self.root / "deep", self.root / "images")
 
+    def test_production_refuses_software_wal_signing_and_undeclared_write_authority(self):
+        # Downgrading a manifest-pinned PKCS#11 WAL signer to software --node-key is refused.
+        self.inputs.update(
+            values={**values(armed=True), "processorWalPkcs11Config": "wal-hsm.json"},
+            pods=inventory(armed=True)[1],
+        )
+        processor = self.inputs["pods"]["items"][3]["spec"]["containers"][0]
+        node_key_idx = processor["args"].index("--node-key")
+        code, _, err = self.run_cli("--profile", "production")
+        self.assertEqual(code, 1)
+        self.assertIn("--node-pkcs11", err)
+        processor["args"][node_key_idx:node_key_idx + 2] = ["--node-pkcs11", "/run/tatarus/config/wal-hsm.json"]
+        self.assertEqual(self.run_cli("--profile", "production")[0], 0)
+
+        # Undeclared --write-authority-listen on a live processor pod is refused.
+        self.inputs.update(values=values(armed=True), pods=inventory(armed=True)[1])
+        processor = self.inputs["pods"]["items"][3]["spec"]["containers"][0]
+        processor["args"] += ["--write-authority-listen", "0.0.0.0:9444"]
+        code, _, err = self.run_cli("--profile", "production")
+        self.assertEqual(code, 1)
+        self.assertIn("outside the manifest", err)
+
+        # Enabling processor.writeAuthority without armed adapters or durable grantCounter is refused.
+        wa = {
+            "enabled": True, "port": 9444,
+            "approvalOrigin": "https://approve.example.com", "approvalRpId": "approve.example.com",
+            "taskGrantSpiffeIds": ["spiffe://example.org/ns/orch/sa/orch"],
+            "writeCeremonySpiffeIds": ["spiffe://example.org/ns/client/sa/client"],
+        }
+        bad_vals = {
+            **values(armed=True),
+            "tokend": {"approvalDesk": {"enabled": True, "port": 8444, "allowProcessorIntake": True}},
+            "processor": {"writeAuthority": wa},
+        }
+        self.inputs.update(values=bad_vals, pods=inventory(armed=True)[1])
+        code, _, err = self.run_cli("--profile", "production")
+        self.assertEqual(code, 1)
+        self.assertIn("durable grantCounter.mode", err)
+
 
 if __name__ == "__main__":
     unittest.main()
+

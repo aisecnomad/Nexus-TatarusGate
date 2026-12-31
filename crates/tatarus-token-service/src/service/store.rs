@@ -218,6 +218,7 @@ impl TransactionalStore {
             backend,
             tool,
             record,
+            writer,
             written_at,
         } = offered;
         let expired = intent.call_deadline <= now;
@@ -270,6 +271,7 @@ impl TransactionalStore {
                 backend,
                 tool,
                 record,
+                writer,
                 witnesses: witness.map(|(replica, quorum)| IntentWitnesses {
                     quorum,
                     pending: Some(vec![replica.clone()]),
@@ -416,6 +418,7 @@ impl From<&Attested<DispatchIntent>> for OfferedIntent {
             backend: statement.backend.clone(),
             tool: statement.tool.clone(),
             record: intent.digest(),
+            writer: Some(intent.writer().clone()),
             written_at: statement.time,
         }
     }
@@ -781,7 +784,7 @@ impl TokenService {
         outcome: &Attested<DispatchOutcome>,
     ) -> OutcomeRegistration {
         self.store
-            .observe_outcome(outcome.statement(), None)
+            .observe_outcome(outcome.statement(), Some(outcome.writer()), None)
             .unwrap_or(OutcomeRegistration::Contradicted)
     }
 }

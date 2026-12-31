@@ -1,31 +1,64 @@
 # Connect the receipt spool to a local Audit Ledger receiver
 
 The standalone processor uses an authenticated Unix socket when
-`--security-adapters` enables receipt recording. The service image now includes
-a [durable receiver process](run-a-receipt-ledger.md) in `audit-ledger` mode.
-A deployment can instead supply its own compatible ledger or a local relay
-that waits for the ledger's durable acknowledgement. The protocol test peer
-remains a test fixture and cannot store or verify a ledger.
+`--security-adapters` enables receipt recording. The repository ships a
+durable, `SO_PEERCRED`-authenticated receiver in `tatarusctl receipt-ledger`
+(`serve`, `export`, and `verify`), wired automatically into the processor Pod
+by default when the composite Helm chart sets `securityAdaptersConfig`.
+With `securitySidecars.enabled=true`, the same UID and socket serve the
+[encrypted receiver](run-a-receipt-ledger.md) with its own initialization,
+storage, hardware checkpoint key and offline export. A deployment may
+also supply its own receiver or relay implementing the v1 wire contract below.
 
-## Provision the receiver
+## Run the shipped receiver (`tatarusctl receipt-ledger`)
 
-1. Enrol the processor's Ed25519 audit key and bind its SPIFFE ID and pod UID
-   to the correct ledger stream. Restrict access to the socket directory and
-   dedicate one OS account to the receiver. Configure the receiver to check
-   the processor's kernel peer credentials and authorize that stream.
-2. Add `ledger_socket` and `ledger_uid` to the existing `receipt_spool` object
-   alongside `directory`, `capacity` and `sealing_key`. For example, use
-   `"/run/tatarus/ledger/receiver.sock"` and `10020` if that is the receiver's
-   absolute path and numeric effective UID in the processor's user namespace.
-   Never grant an unrelated process access to that UID. A process running
-   under it can acknowledge records and cause the spool to reclaim storage.
-3. Mount the socket where the processor can connect to it. Keep the signing
-   key and spool encryption key private to the processor. Use authenticated,
-   encrypted transport for any further hop. Do not log request bodies.
-4. Verify a complete receipt, checkpoint and flush through the receiver and
-   compare the durable chain after a ledger restart. Repeat with a lost
-   acknowledgement and confirm the same chain is recovered. The processor
-   can start during a receiver outage. Check the ledger's recorded position
+1. When `securityAdaptersConfig` is set in the composite Helm chart, the
+   processor Pod runs `receipt-ledger` under UID `10019` (shared GID `12001`),
+   listening on `/run/receipt-ledger/private/ledger.sock` and writing its
+   hash-chained durable journal (`ledger.v1.jsonl`, mode `0600`) to a dedicated
+   `receipt-ledger-state` PVC that the processor container never mounts.
+2. Point `receipt_spool.ledger_socket` to `/run/receipt-ledger/private/ledger.sock`
+   and `receipt_spool.ledger_uid` to `10019` alongside `directory`, `capacity`
+   and `sealing_key` in your `securityAdaptersConfig` file. Never grant an
+   unrelated process access to UID `10019`: any process running under it can
+   acknowledge records and cause the spool to reclaim storage.
+3. For standalone operation outside Helm, start the receiver with pinned trust
+   roots and enrolled node chain(s) (`SIGHUP` reloads chains live):
+
+   ```sh
+   tatarusctl receipt-ledger serve \
+     --socket /run/receipt-ledger/private/ledger.sock \
+     --processor-uid 10011 \
+     --socket-group 12001 \
+     --state-dir /var/lib/tatarus/receipt-ledger/private \
+     --trust-roots /run/tatarus/config/trust-roots.json \
+     --trust-roots-sha256 "<64-hex-sha256>" \
+     --node-chain /run/tatarus/config/node-chain.json \
+     --ledger-identity "spiffe://tatarus.example/ns/audit/sa/receipt-ledger"
+   ```
+
+4. To verify the durable journal and export a `ReceiptEvent` JSON array
+   accepted directly by `tatarusctl reconcile-wal` for RC-9:
+
+   ```sh
+   tatarusctl receipt-ledger verify \
+     --state-dir /var/lib/tatarus/receipt-ledger/private \
+     --trust-roots /run/tatarus/config/trust-roots.json \
+     --trust-roots-sha256 "<64-hex-sha256>" \
+     --ledger-identity "spiffe://tatarus.example/ns/audit/sa/receipt-ledger"
+
+   tatarusctl receipt-ledger export \
+     --state-dir /var/lib/tatarus/receipt-ledger/private \
+     --trust-roots /run/tatarus/config/trust-roots.json \
+     --trust-roots-sha256 "<64-hex-sha256>" \
+     --ledger-identity "spiffe://tatarus.example/ns/audit/sa/receipt-ledger" \
+     --output /var/lib/audit/receipt-stream.json
+   ```
+
+   Keep the signing key and spool encryption key private to the processor. The
+   receiver holds no `LedgerCheckpoint` private key (checkpoints are verified
+   and stored as `PendingCountersignature` for external auditor countersigning).
+   Verify a complete receipt, checkpoint and flush across a receiver restart
    before considering the deployment operational.
 
 ## Wire contract, version 1

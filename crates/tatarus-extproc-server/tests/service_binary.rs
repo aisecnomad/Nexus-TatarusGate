@@ -743,6 +743,7 @@ fn armed_security_adapters_require_persistent_accounting_before_loading_the_adap
         "{said}"
     );
     assert!(!said.contains("serving on"), "{said}");
+    assert!(files.state_files().is_empty());
 }
 
 #[cfg(unix)]

@@ -9,6 +9,45 @@ backend arrival records. Keep a synchronized time source and document clock
 error, in-flight work, the route deadline and whether a backend operation can
 be cancelled. A local CLI denial measurement alone cannot establish RC-6.
 
+## Check journal headroom and subscriber versions
+
+The revocation journal now accepts at most 63,200 signed entries. Automated
+writes still have an 8,000-entry lifetime pool; raising the total bound did not
+expand that quota. The production series needs 43,200 distinct commits. Budget
+all 8,000 possible automated writes and at least 2,000 further operator kills:
+before the first drill, a conservative verified head is **at most 10,000**
+(`63,200 − 43,200 − 8,000 − 2,000`). Reduce that starting bound if the plan
+expects more non-drill operator writes. A test-environment series needs 60
+commits. A covered or repeated kill does not append and cannot fill a minute.
+
+Use `tatarusctl revocation-checkpoint` with the commissioned authority's Unix
+socket, cluster and pinned entry and freshness public keys to obtain a verified
+`sequence` and `hash`. Pass the independently retained prior head with
+`--checkpoint` when one exists. Preserve the output separately. For a newly
+initialized empty journal, the head is zero by construction; this command
+returns a head only after the first signed entry. Subtract the verified
+sequence from 63,200 and record the calculation in the reviewed collection
+plan. Repeat the check during the series and alert well before the remaining
+slots reach the number of minutes left plus the 8,000 automated and 2,000
+additional operator writes budgeted above. The
+collector itself does not check journal capacity.
+
+Drills issued through `tatarusctl kill` have **operator origin**. They consume
+the same finite slots as emergency kills, including the 55,200 slots protected
+from automated writes; under the default policy, the authority refuses
+`reason_code == "drill"` writes that would consume the final 2,000 emergency
+slots. Non-drill operator kills do not have that guard. Do not replace a
+journal to make room: the replacement would omit old kills.
+
+Upgrade every authority, subscriber and operator CLI to the 63,200-entry build
+**before** the journal reaches sequence 10,001. The previous build's replicas reject a
+record beyond 10,000 and withhold freshness; a mixed-version fleet cannot
+complete the series. Verify that each upgraded subscriber has replayed the
+complete signed history and has a fresh heartbeat before advancing beyond
+the old limit. The new build accepts retained heads from the old range, but
+this is not a tested zero-downtime rolling upgrade. A restart still replays
+the whole journal, so measure startup time and memory on the chosen nodes.
+
 ## Start a series
 
 Use Python 3.12 with the [traceability dependencies](../../tools/ci/requirements-traceability.txt)
@@ -24,6 +63,35 @@ configuration.
 Choose the profile before collecting measurements. Use `production` for
 30 days or `test-environment` for the [60-minute test](qualify-test-environment-1a.md).
 Set `PROFILE` to that exact name. Each profile needs its own store.
+
+Before scheduling new drills, check the journal that will record them. Set
+`REQUIRED_FREE_SLOTS` to the number of planned minutes plus the space you need
+for other kills during the window. A new production window requires at least
+43,200 slots. A new test-environment window requires at least 60. Run the check
+as the authority's operator, using its local socket directory and independently
+pinned public keys. The example uses the default journal budget. If the
+authority uses a [custom journal budget](size-revocation-history.md), add
+`--journal-budget "$JOURNAL_BUDGET"` to the command below, setting
+`JOURNAL_BUDGET` to the same plan file used by `tatarusctl serve`. The
+authority refuses a capacity preflight when the entry limits differ.
+
+```sh
+tatarusctl revocation-checkpoint --dir "$REVOCATION_SOCKET_DIR" \
+  --cluster "$REVOCATION_CLUSTER" --key "$REVOCATION_ENTRY_PUBLIC_KEY" \
+  --freshness-key "$REVOCATION_FRESHNESS_PUBLIC_KEY" \
+  --require-free-slots "$REQUIRED_FREE_SLOTS"
+```
+
+The command gives the signed history up to 30 seconds to replay. When the plan
+fits, it reports the verified `head`, total `capacity`, `free_slots`,
+`required_free_slots`, `automated_pool`, `emergency_reserve`, and
+`conservative_drill_slots`. The default `tatarusctl serve` journal caps at
+63,200 records (8,000 automated pool, 2,000 emergency reserve, leaving 53,200
+drill slots on an empty journal), so an empty journal fits a 30-day
+43,200-minute drill window. Because `revocation-checkpoint` reads only the
+verified `head` sequence, `conservative_drill_slots` assumes the automated pool
+is untouched. Keep the existing journal and its durable kills. Other writes can
+consume slots after the check. Automated kills have separate admission pools.
 
 ```sh
 set -eu
@@ -68,7 +136,7 @@ heartbeat age. Use opaque labels and keep secrets out of these files.
 | --- | --- | --- |
 | `tatarus.drill-roster.v1` | `effective_ms`, unique inventory label `roster` and nonempty array `gateways` of distinct gateway labels | Authenticated fleet inventory, including disconnected members |
 | `tatarus.drill-minute.v1` | `deadline_ns` and a single `drill` object | One durable drill commit joined to every gateway and the resource |
-| `tatarus.drill-boundary.v1` | `observed_ms` within the selected period and the `boundary` object | Separate stale and never-verified heartbeat checks |
+| `tatarus.drill-boundary.v2` | `observed_ms` within the selected period and the `boundary` object | Per-gateway read probes and separate stale and never-verified checks |
 
 The [drill row and boundary definitions](qualify-release-1a.md#rc-6-drill-series)
 apply unchanged. A `drill` contains `commit_ms`, `roster`, `last_mint_ns` and
@@ -186,8 +254,44 @@ After importing the last closed minute, use a new destination and the
 separately authenticated heartbeat boundary file. Repeat the export to
 a fresh location for a later rolling window.
 
+Production also requires `REVIEWED_RENEWALS`, a canonical UTF-8 JSON file no
+larger than 32 MiB with schema `tatarus.renewal-evidence.v1`, the exact
+`candidate`, `scope: "measured"`, `profile: "production"` and an ordered
+`states` array of at most 512 objects. Each state has `observed_ms`, the
+`values`, `nodes` and `pods` inventories collected at that time,
+`staged_inputs`, and `review`. The first observation is no more than one minute
+before the first drill. Gaps between observations may not exceed six hours;
+the final observation must follow the last drill, occur within six hours of
+the window end, and cannot be in the future. Keep the source inventories
+and their independently authenticated provenance with the review record.
+The file uses sorted JSON keys, no extra whitespace and one final LF, as
+`renewal_evidence.encode` writes it. Duplicate members and non-finite numbers
+are refused.
+
+`staged_inputs` maps **each** active Secret or ConfigMap source, including
+chart default names omitted from Helm values, to the SHA-256 of its reviewed
+staged input; for example,
+`identitySecrets.processor` and `configMaps.processor` are separate keys.
+`inputRevision` is a restart marker and has no input digest. Each `review`
+object has `reviewer` and `record_sha256`, the digest of a separately retained
+review record. A changed input digest or source name needs a distinct review
+record. The tool checks these bindings, the relevant Pod volume mounts and
+stage copy arguments, and requires a new consuming Pod UID after a source
+change. It also checks that each reported deployment matches the candidate.
+The last snapshot must exactly match the final hash-pinned Node and
+Pod inventories in the cluster record. It does not authenticate the reviewer,
+the cluster inventory or the input contents. An independent reviewer must
+verify the source records and signatures. Include only names and digests for
+Secrets: never place a credential or key in this file, Helm values or Pod
+inventories.
+
 ```sh
-rc6 export --boundary "$REVIEWED_BOUNDARY" --output "$PRIVATE/rc6-window-$PROFILE"
+if [ "$PROFILE" = production ]; then
+  rc6 export --boundary "$REVIEWED_BOUNDARY" --output "$PRIVATE/rc6-window-$PROFILE" \
+    --renewals "$REVIEWED_RENEWALS" --deployment "$DEPLOYMENT" --image-inventory "$IMAGES"
+else
+  rc6 export --boundary "$REVIEWED_BOUNDARY" --output "$PRIVATE/rc6-window-$PROFILE"
+fi
 ```
 
 The command runs the release evaluator before publishing `RC-6.capture`
@@ -195,8 +299,8 @@ and its ordered data files. The capture and its `observations` both record
 the profile. Both profiles enforce the mint and arrival bounds, both
 heartbeat cases and a dispatch p99 strictly below one second.
 
-- Production publishes `RC-6.00` through `RC-6.29`, counts disconnected
-  gateways and computes the p99 across all connected pairs.
+- Production publishes `RC-6.00` through `RC-6.29` and `RC-6.renewals`, counts
+  disconnected gateways and computes the p99 across all connected pairs.
 - The test environment publishes one file, `RC-6.00`. Every gateway must
   have a connected sample in all 60 minutes. The p99 for each gateway is
   its slowest sample. The result reports `supports_thirty_day_claim: false`.

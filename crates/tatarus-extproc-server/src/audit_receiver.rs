@@ -24,8 +24,8 @@ use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use tatarus_audit_ledger::chain::journal::{AuditStorageError, DurableAuditLedger};
 use tatarus_audit_ledger::{
-    CheckpointPayload, CheckpointStatus, NodeInstanceId, ReceiptEnvelopePayload, SignedCheckpoint,
-    SignedReceipt,
+    CheckpointPayload, CheckpointStatus, NodeInstanceId, NodeStreamState, ReceiptEnvelopePayload,
+    SignedCheckpoint, SignedReceipt,
 };
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
 use tatarus_core::{Clock, Sha256Digest, SystemClock};
@@ -323,7 +323,14 @@ impl Receiver<'_> {
                 }
             }
         }
-        if message.operation != Operation::Position {
+        let mut resume = self
+            .journal
+            .ledger()?
+            .stream_state_for_instance(&message.stream)
+            == Some(NodeStreamState::FlushedClosed);
+        // A retried close consumes no extra frame, including at full capacity.
+        let close = message.operation == Operation::CloseFlushed && !resume;
+        if message.operation == Operation::Deliver || close {
             // Each transition is bounded by the journal's 8 MiB sealed frame
             // ceiling. Keep retry space for existing pending checkpoints and
             // every new checkpoint in case hardware becomes unavailable. A
@@ -347,18 +354,35 @@ impl Receiver<'_> {
             }
             match entry {
                 Entry::Receipt(receipt) => {
-                    self.journal.append_receipt(receipt, self.clock.now())?;
+                    if resume {
+                        self.journal
+                            .resume_with_receipt(receipt, self.clock.now())?;
+                    } else {
+                        self.journal.append_receipt(receipt, self.clock.now())?;
+                    }
                 }
                 Entry::Checkpoint(checkpoint) => {
                     if self.pending()? >= MAX_BATCH {
                         return Err(Refusal::Unavailable);
                     }
-                    self.journal
-                        .submit_checkpoint(checkpoint, self.manager, self.clock.now())?;
+                    if resume {
+                        self.journal.resume_with_checkpoint(
+                            checkpoint,
+                            self.manager,
+                            self.clock.now(),
+                        )?;
+                    } else {
+                        self.journal.submit_checkpoint(
+                            checkpoint,
+                            self.manager,
+                            self.clock.now(),
+                        )?;
+                    }
                 }
             }
+            resume = false;
         }
-        if message.operation == Operation::CloseFlushed {
+        if close {
             if !(self.identity_valid)(self.clock.now()) {
                 return Err(Refusal::Unavailable);
             }
@@ -1104,6 +1128,99 @@ mod tests {
             &message(Operation::CloseFlushed, Some(ack.position), vec![]),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn flushed_stream_resumes_only_with_valid_contiguous_evidence_and_replays() {
+        let f = Fixture::new();
+        let (_, signer, enrolled) = f.world.enrol_node("processor", T0);
+        let mut journal = DurableAuditLedger::create(f.config()).unwrap();
+        let minimum = journal.head().unwrap();
+        journal.register_node_chain(enrolled.chain, T0).unwrap();
+        let mut receiver = f.receiver(journal);
+        let (first, checkpoint) = initial_evidence(&signer);
+        let zero = Head {
+            receipts: 0,
+            checkpoints: 0,
+        };
+        let one = Head {
+            receipts: 1,
+            checkpoints: 0,
+        };
+        let close = message(Operation::CloseFlushed, Some(zero), vec![]);
+        apply(&mut receiver, &close).unwrap();
+        let closed = receiver.journal.head().unwrap();
+        receiver.max_journal_bytes = closed.bytes;
+        apply(&mut receiver, &close).unwrap();
+        assert_eq!(receiver.journal.head().unwrap(), closed);
+        receiver.max_journal_bytes = 1024 * 1024 * 1024;
+        let mut invalid = first.clone();
+        invalid.envelope.signatures.clear();
+        let bad = message(
+            Operation::Deliver,
+            Some(zero),
+            vec![Entry::Receipt(invalid)],
+        );
+        assert!(matches!(apply(&mut receiver, &bad), Err(Refusal::Invalid)));
+        assert_eq!(receiver.journal.head().unwrap(), closed);
+        assert_eq!(
+            receiver
+                .journal
+                .ledger()
+                .unwrap()
+                .stream_state_for_instance(&Fixture::stream()),
+            Some(NodeStreamState::FlushedClosed)
+        );
+        let delivery = message(Operation::Deliver, Some(zero), vec![Entry::Receipt(first)]);
+        assert_eq!(apply(&mut receiver, &delivery).unwrap().position, one);
+        apply(
+            &mut receiver,
+            &message(Operation::CloseFlushed, Some(one), vec![]),
+        )
+        .unwrap();
+        drop(receiver);
+
+        let mut receiver = f.receiver(DurableAuditLedger::open(f.config(), minimum).unwrap());
+        let mut invalid = checkpoint.clone();
+        invalid.envelope.signatures.clear();
+        let bad = message(
+            Operation::Deliver,
+            Some(one),
+            vec![Entry::Checkpoint(invalid)],
+        );
+        assert!(matches!(apply(&mut receiver, &bad), Err(Refusal::Invalid)));
+        assert_eq!(
+            receiver
+                .journal
+                .ledger()
+                .unwrap()
+                .stream_state_for_instance(&Fixture::stream()),
+            Some(NodeStreamState::FlushedClosed)
+        );
+        let delivery = message(
+            Operation::Deliver,
+            Some(one),
+            vec![Entry::Checkpoint(checkpoint)],
+        );
+        let position = apply(&mut receiver, &delivery).unwrap().position;
+        assert_eq!(
+            position,
+            Head {
+                receipts: 1,
+                checkpoints: 1
+            }
+        );
+        drop(receiver);
+        let receiver = f.receiver(DurableAuditLedger::open(f.config(), minimum).unwrap());
+        assert_eq!(receiver.position(&Fixture::stream()).unwrap(), position);
+        let mut exported = Vec::new();
+        receiver
+            .journal
+            .write_receipt_stream(&mut exported)
+            .unwrap();
+        let events: Vec<serde_json::Value> = serde_json::from_slice(&exported).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["kind"], "receipt");
     }
 
     #[test]

@@ -1,12 +1,15 @@
-# ADR0036: Persist gateway accounting and make history capacity explicit
+# 0041. Persist gateway accounting and make history capacity explicit
+
+Status: Proposed.
 
 ## Context
 
 The standalone gateway's in-memory counters granted fresh budget after restart,
-and multiple replicas counted independently. The packaged audit path had no
-receipt receiver. Fixed 10,000-record CLI and revocation ceilings also made the
-documented operational campaigns impossible even when operators provisioned
-enough storage and memory. Coverage measurement could lag ordinary source PRs.
+and multiple replicas counted independently. The existing receipt receiver
+keeps a hash-chained journal. Some deployments also require encrypted storage
+and independently retained heads. Long campaigns require explicit planning
+of memory for full-history scans and capacity for revocation records.
+Coverage measurement could lag ordinary source PRs.
 
 None of these gaps is resolved by declaring a deployment qualified or by
 silently increasing a constant. Independent review and live measurements remain

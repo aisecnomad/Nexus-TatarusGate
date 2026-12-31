@@ -1044,8 +1044,15 @@ impl DecisionEngine {
                 .collect(),
         )?;
         self.open_by_tree.clear();
+        let mut claimed = BTreeSet::new();
         for ((tenant, _), open) in &self.open_operations {
-            if self.budgets.reserved_units(open.reservation).is_none() {
+            // Each operation owns exactly one hold. Closing it must never
+            // release another operation's budget after a restart.
+            if !claimed.insert(open.reservation.0)
+                || !self
+                    .budgets
+                    .reservation_matches(open.reservation, tenant, &open.tree)
+            {
                 return Err(crate::AccountingError::Invalid);
             }
             let count = self
@@ -1770,6 +1777,13 @@ impl Rules {
                     approvers,
                     approver_count,
                 }) => {
+                    // Only the user in `sub` may satisfy `@approvers("self")`;
+                    // mirror `tatarus-policy`'s `SelfApprovalWithoutUser` deny
+                    // so an advisor hold cannot be cleared or parked on a
+                    // non-user subject.
+                    if approvers == Approvers::SelfUser && req.sub.as_user().is_none() {
+                        return Break(req.deny(Reason::PolicyError, Stage::Authorize));
+                    }
                     // A verified approval for this rule satisfies its hold (POL-049).
                     if !req.approved_rules.contains(&rule_id) {
                         advisor_hold = Some(Box::new(AdvisorHold {

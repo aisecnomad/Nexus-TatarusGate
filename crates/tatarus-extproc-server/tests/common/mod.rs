@@ -133,6 +133,7 @@ fn access_policy() -> AccessPolicy {
 }
 
 pub struct Pki {
+    now: UnixMillis,
     _dir: TempDir,
     pub roots: Arc<TrustRoots>,
     enrolment_key: SigningKey,
@@ -146,6 +147,10 @@ pub struct Node {
 
 impl Pki {
     pub fn new(custody: KeyCustody) -> Self {
+        Self::new_at(custody, NOW)
+    }
+
+    pub fn new_at(custody: KeyCustody, now: UnixMillis) -> Self {
         let dir = TempDir::new().unwrap();
         let policy = access_policy();
         let store = SoftwareKeyStore::create(&dir.path().join("keys"), policy.clone()).unwrap();
@@ -165,8 +170,8 @@ impl Pki {
         .map(|class| TrustRoot {
             class,
             key: manager.root_public_key(class).unwrap(),
-            not_before: NOW.minus(day),
-            not_after: NOW.plus(day.saturating_mul(100)),
+            not_before: now.minus(day),
+            not_after: now.plus(day.saturating_mul(100)),
         })
         .collect();
         let domain = TrustDomain::parse(DOMAIN).unwrap();
@@ -183,14 +188,15 @@ impl Pki {
                 key: enrolment_key.public_key(),
                 subject: spiffe("tatarus-system", "enrolment"),
                 pod_uid: None,
-                issued_at: NOW.minus(HOUR.saturating_mul(2)),
-                not_before: NOW.minus(HOUR.saturating_mul(2)),
-                not_after: NOW.plus(HOUR.saturating_mul(10)),
+                issued_at: now.minus(HOUR.saturating_mul(2)),
+                not_before: now.minus(HOUR.saturating_mul(2)),
+                not_after: now.plus(HOUR.saturating_mul(10)),
             },
         )
         .unwrap();
         Self {
             _dir: dir,
+            now,
             roots,
             enrolment_key,
             enrolment_cert,
@@ -198,7 +204,11 @@ impl Pki {
     }
 
     pub fn node(&self, subject: &SpiffeId) -> Node {
-        self.node_with_window(subject, NOW.minus(HOUR), NOW.plus(HOUR.saturating_mul(9)))
+        self.node_with_window(
+            subject,
+            self.now.minus(HOUR),
+            self.now.plus(HOUR.saturating_mul(9)),
+        )
     }
 
     /// A node audit key whose certificate names no pod.
@@ -267,9 +277,9 @@ impl Pki {
                 key,
                 subject: subject.clone(),
                 pod_uid: pod.cloned(),
-                issued_at: NOW.minus(HOUR),
-                not_before: NOW.minus(HOUR),
-                not_after: NOW.plus(HOUR.saturating_mul(9)),
+                issued_at: self.now.minus(HOUR),
+                not_before: self.now.minus(HOUR),
+                not_after: self.now.plus(HOUR.saturating_mul(9)),
             },
         )
         .unwrap()
@@ -282,7 +292,7 @@ impl Pki {
             KeyCustody::Hardware,
             node.chain.clone(),
             &self.roots,
-            NOW,
+            self.now,
         )
         .unwrap()
     }
@@ -325,6 +335,7 @@ pub enum Event {
 }
 
 pub struct Replicas {
+    now: UnixMillis,
     identities: Vec<SpiffeId>,
     modes: Mutex<Vec<Mode>>,
     /// Records each replica holds, by digest: a replica holds a digest once.
@@ -339,6 +350,7 @@ pub struct Replicas {
 // The exchange pilot uses the real store and its sync-before-acknowledge
 // rule. Transport failure injection stays outside the persistence boundary.
 pub(super) struct DiskReplicas {
+    now: UnixMillis,
     roots: Arc<TrustRoots>,
     stores: Vec<Arc<tokio::sync::Mutex<Option<WalStore>>>>,
     dir: TempDir,
@@ -390,7 +402,7 @@ impl DiskReplicas {
     }
     fn verify(&self, record: &WalRecord) -> VerifiedRecord {
         let verified = record
-            .verify_with_chain(record.chain().unwrap(), &self.roots, NOW)
+            .verify_with_chain(record.chain().unwrap(), &self.roots, self.now)
             .unwrap();
         assert!(writers().may_write(verified.subject(), verified.statement()));
         verified
@@ -410,6 +422,7 @@ impl Replicas {
                 })
                 .collect();
             DiskReplicas {
+                now: self.now,
                 roots: roots.clone(),
                 stores,
                 dir,
@@ -448,8 +461,13 @@ impl Replicas {
     }
 
     pub fn new(modes: Vec<Mode>) -> Arc<Self> {
+        Self::new_at(modes, NOW)
+    }
+
+    pub fn new_at(modes: Vec<Mode>, now: UnixMillis) -> Arc<Self> {
         let count = modes.len();
         Arc::new(Self {
+            now,
             identities: (0..count).map(replica_id).collect(),
             modes: Mutex::new(modes),
             held: Mutex::new(vec![BTreeMap::new(); count]),
@@ -575,7 +593,7 @@ impl Replicas {
         all.into_values()
             .map(|record| {
                 let chain = record.chain().unwrap().clone();
-                record.verify_with_chain(&chain, roots, NOW).unwrap()
+                record.verify_with_chain(&chain, roots, self.now).unwrap()
             })
             .collect()
     }
@@ -644,7 +662,7 @@ impl Replicas {
         let mut answers = Vec::new();
         for record in acknowledged {
             let chain = record.chain().unwrap().clone();
-            let verified = record.verify_with_chain(&chain, roots, NOW).unwrap();
+            let verified = record.verify_with_chain(&chain, roots, self.now).unwrap();
             answers.push(store.append(&verified).await);
         }
         answers

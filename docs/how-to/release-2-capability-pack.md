@@ -33,8 +33,11 @@ access and renewal of a token issued before payment protection was enabled.
   network-namespace workflow, not by this pack.
   `live::an_unmodified_mcp_client_reads_through_stock_envoy` needs the pinned
   client packages in [examples/mcp-client](../../examples/mcp-client/requirements.txt);
-  it is classified here and run by the stock Envoy workflow. A new or missing
-  ignored case fails the run.
+  it is classified here and run by the stock Envoy workflow.
+  `approved::processes::approved_write_survives_a_backend_process_restart`
+  needs the packaged connector and backend. The engineering distribution
+  workflow runs it in the [isolated kind Pod](../../deploy/rehearsal/commission/README.md#run-the-isolated-write-pilot).
+  A new or missing ignored case fails the run.
 
 ## Run the external cases
 

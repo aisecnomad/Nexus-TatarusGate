@@ -10,6 +10,7 @@ mod audit_capacity;
 mod export;
 mod network;
 mod policy;
+mod receipt_ledger;
 mod reconcile;
 mod stage;
 mod transport;
@@ -19,7 +20,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -28,13 +29,15 @@ use tatarus_crypto::{PublicKey, SignatureAlgorithm, SigningKey, random};
 use tatarus_revocation_state::local_file;
 use tatarus_revocation_state::receipt::{self, DecisionReceipt, Spool};
 use tatarus_revocation_state::revocation::{
-    Authority, AuthorityCapacity, Head, JournalBudget, Kill, KillRequest, Kind, Replica, Selector,
-    unix_ms,
+    Authority, AuthorityCapacity, EMERGENCY_RESERVE, Head, JournalBudget, Kill, KillRequest, Kind,
+    Replica, Selector, unix_ms,
 };
 use tatarus_revocation_state::signing_key_from_seed;
 use tokio::io::BufReader;
 use transport::{Endpoint, Frame};
 use zeroize::Zeroizing;
+
+const REVOCATION_CAPACITY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
 #[command(about, version)]
@@ -51,10 +54,13 @@ enum Command {
     ExportWal(export::Args),
     /// Stage read-only runtime files and optional time-bounded first-start journal bootstrap.
     StageRuntime(stage::StageArgs),
-    /// Verify that a path is a Unix domain socket (used by distroless readiness probes).
+    /// Verify Unix sockets and optionally a local TCP listener for readiness.
     CheckSocket {
-        #[arg(long)]
-        path: PathBuf,
+        #[arg(long = "path", required = true)]
+        paths: Vec<PathBuf>,
+        /// Require a TCP listener on 127.0.0.1 at this port.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        tcp_loopback_port: Option<u16>,
     },
     /// Print the verified AWS-LC module version and startup self-test status.
     #[cfg(feature = "fips")]
@@ -175,6 +181,9 @@ enum Command {
         /// Explicit retained-history plan shared by the authority and subscribers.
         #[arg(long)]
         journal_budget: Option<PathBuf>,
+        /// Check that this tatarusctl authority has room for this many new operator kills.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        require_free_slots: Option<u64>,
     },
     /// Append a JSON decision receipt from a local file.
     ReceiptAppend {
@@ -205,6 +214,11 @@ enum Command {
     Policy {
         #[command(subcommand)]
         action: policy::PolicyCommand,
+    },
+    /// Authenticated local Unix-socket Audit Ledger receiver (`serve`, `export`, `verify`).
+    ReceiptLedger {
+        #[command(subcommand)]
+        action: receipt_ledger::Subcommand,
     },
 }
 
@@ -307,18 +321,21 @@ fn read_journal_budget(path: Option<&Path>) -> Result<JournalBudget> {
         .validate()
 }
 
-async fn capture_checkpoint(dir: &Path, mut replica: Replica) -> Result<Head> {
-    let mut io = transport::subscribe(dir, replica.head()).await?;
+async fn capture_checkpoint(
+    dir: &Path,
+    mut replica: Replica,
+    required_capacity: Option<usize>,
+) -> Result<Head> {
+    let mut io = transport::subscribe(dir, replica.head(), required_capacity).await?;
     loop {
         match transport::read(&mut io).await? {
             Frame::Entry(entry) => replica.apply_entry(&entry)?,
             Frame::Heartbeat(heartbeat) => {
                 replica.apply_heartbeat(&heartbeat, unix_ms()?, Instant::now())?;
-                ensure!(
-                    replica.head().sequence > 0,
-                    "journal has no revocation entries"
-                );
                 return Ok(replica.head().clone());
+            }
+            Frame::Rejected if required_capacity.is_some() => {
+                bail!("authority refused the capacity preflight or checkpoint")
             }
             Frame::Rejected | Frame::More | Frame::Committed(_) => {
                 bail!("unexpected message on subscription")
@@ -395,7 +412,7 @@ async fn main() -> Result<()> {
                 signing_key(&key)?,
                 signing_key(&freshness_key).context("load freshness signing key")?,
                 checkpoint.as_ref(),
-                AuthorityCapacity::with_budget(budget, 2_000, 1_000)?,
+                AuthorityCapacity::for_journal(budget)?,
             )?;
             transport::serve(
                 &dir,
@@ -480,17 +497,66 @@ async fn main() -> Result<()> {
             freshness_key,
             checkpoint,
             journal_budget,
+            require_free_slots,
         } => {
+            // Refuse an impossible plan before opening the socket. For a preflight,
+            // require the authority to confirm the same admission capacity.
+            let budget = read_journal_budget(journal_budget.as_deref())?;
+            let capacity = u64::try_from(budget.max_entries)?;
+            let automated_pool = u64::try_from(AuthorityCapacity::DEFAULT.automated_pool_limit())?;
+            let emergency_reserve = u64::try_from(EMERGENCY_RESERVE)?;
+            if let Some(required) = require_free_slots {
+                ensure!(
+                    required <= capacity,
+                    "revocation plan requires {required} free journal slots, but tatarusctl serve holds at most {capacity} records"
+                );
+            }
             let checkpoint = checkpoint.as_deref().map(read_checkpoint).transpose()?;
             let replica = Replica::with_checkpoint_and_budget(
                 &cluster,
                 verifying_key(&key)?,
                 verifying_key(&freshness_key).context("load freshness verification key")?,
                 checkpoint,
-                read_journal_budget(journal_budget.as_deref())?,
+                budget,
             )?;
-            let head = capture_checkpoint(&dir, replica).await?;
-            println!("{}", serde_json::to_string(&head)?);
+            let capture = capture_checkpoint(
+                &dir,
+                replica,
+                require_free_slots.map(|_| budget.max_entries),
+            );
+            let head = if require_free_slots.is_some() {
+                tokio::time::timeout(REVOCATION_CAPACITY_TIMEOUT, capture)
+                    .await
+                    .context("revocation capacity preflight timed out")??
+            } else {
+                capture.await?
+            };
+            if let Some(required) = require_free_slots {
+                let free = capacity.saturating_sub(head.sequence);
+                let conservative_drill_slots = free
+                    .saturating_sub(automated_pool)
+                    .saturating_sub(emergency_reserve);
+                ensure!(
+                    required <= free,
+                    "revocation plan requires {required} free journal slots, but only {free} remain at verified sequence {}",
+                    head.sequence
+                );
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "head": head,
+                        "capacity": capacity,
+                        "free_slots": free,
+                        "required_free_slots": required,
+                        "automated_pool": automated_pool,
+                        "emergency_reserve": emergency_reserve,
+                        "conservative_drill_slots": conservative_drill_slots,
+                    })
+                );
+            } else {
+                ensure!(head.sequence > 0, "journal has no revocation entries");
+                println!("{}", serde_json::to_string(&head)?);
+            }
         }
         Command::ReceiptAppend {
             spool,
@@ -527,10 +593,57 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&head)?);
         }
         Command::Policy { action } => policy::run(action)?,
+        Command::ReceiptLedger { action } => receipt_ledger::run(action).await?,
         Command::ReconcileWal(args) => reconcile::run(args).await?,
         Command::ExportWal(args) => export::run(args).await?,
         Command::StageRuntime(args) => stage::run_stage(args)?,
-        Command::CheckSocket { path } => stage::check_socket(&path)?,
+        Command::CheckSocket {
+            paths,
+            tcp_loopback_port,
+        } => {
+            for path in paths {
+                stage::check_socket(&path)?;
+            }
+            if let Some(port) = tcp_loopback_port {
+                stage::check_tcp_loopback(port)?;
+            }
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn check_socket_requires_paths_and_keeps_each_one() {
+        let args = Args::try_parse_from([
+            "tatarusctl",
+            "check-socket",
+            "--path",
+            "/run/opa.sock",
+            "--path",
+            "/run/ledger.sock",
+            "--tcp-loopback-port",
+            "9443",
+        ])
+        .unwrap();
+        let Command::CheckSocket {
+            paths,
+            tcp_loopback_port,
+        } = args.command
+        else {
+            panic!("expected check-socket");
+        };
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from("/run/opa.sock"),
+                PathBuf::from("/run/ledger.sock")
+            ]
+        );
+        assert_eq!(tcp_loopback_port, Some(9443));
+        assert!(Args::try_parse_from(["tatarusctl", "check-socket"]).is_err());
+    }
 }

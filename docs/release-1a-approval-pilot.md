@@ -65,9 +65,9 @@ this refusal.
 
 ## Configure the private pilot directory
 
-Use a dedicated directory `DIR` owned by the process UID with mode
-`0700`. Use mode `0600` regular input files and a private local filesystem
-with working exclusive locks and durable sync. Leave `DIR/approval.sock`
+Use an absolute path for the dedicated directory `DIR`, owned by the process
+UID with mode `0700`. Use mode `0600` regular input files and a private local
+filesystem with working exclusive locks and durable sync. Leave `DIR/approval.sock`
 absent. Never overwrite a socket or probe it with a test connection.
 
 | Path | What to provision |

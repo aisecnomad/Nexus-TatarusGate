@@ -50,10 +50,12 @@ pub(super) fn identity(
     pod: Option<&PodUid>,
 ) -> Arc<IdentitySource> {
     let current = SystemClock.now();
-    let life = Duration::from_millis(current.0.abs_diff(NOW.0))
+    let life = Duration::from_millis(current.0.abs_diff(world.now.0))
         .saturating_add(GENEROUS.saturating_mul(20));
-    let issued = ca.issue_workload(id, pod, life, current.min(NOW)).unwrap();
-    if matches!(name, "envoy" | "egress" | "agent") {
+    let issued = ca
+        .issue_workload(id, pod, life, current.min(world.now))
+        .unwrap();
+    if matches!(name, "envoy" | "egress" | "agent" | "connector") {
         fs::write(dir.join(format!("{name}.pem")), issued.cert_chain_pem()).unwrap();
         let key = dir.join(format!("{name}.key"));
         fs::write(&key, issued.private_key_pem()).unwrap();
@@ -145,7 +147,7 @@ pub(super) async fn start(
     ]);
     let mut child = Envoy(spawn_written(&mut command).await);
     let port = listener_port(&mut child.0, dir).await;
-    listener_tls_ready(&mut child.0, port, workload).await;
+    listener_tls_ready(&mut child.0, port, workload, common::envoy::envoy()).await;
     (
         child,
         Destination {
@@ -155,13 +157,13 @@ pub(super) async fn start(
     )
 }
 
-/// Starts the copy of Envoy that this test has just written.
+/// Starts an executable that this test has just written.
 ///
 /// A child that another test starts while the copy is open for writing
 /// inherits the write descriptor and keeps it until that child execs. Until
 /// then Linux refuses to run the file (`ETXTBSY`). Retry only that refusal,
 /// for a bounded time. Every other error is final.
-async fn spawn_written(command: &mut Command) -> Child {
+pub(super) async fn spawn_written(command: &mut Command) -> Child {
     tokio::time::timeout(GENEROUS, async {
         loop {
             match command.spawn() {
@@ -236,13 +238,17 @@ async fn listener_port(child: &mut Child, dir: &Path) -> u16 {
 // Confirm the governed listener's pinned peer without making a business call.
 // Admin readiness establishes which child owns the port; the handshake proves
 // that the discovered port is serving the configured workload identity.
-async fn listener_tls_ready(child: &mut Child, port: u16, workload: Arc<IdentitySource>) {
+pub(super) async fn listener_tls_ready(
+    child: &mut Child,
+    port: u16,
+    workload: Arc<IdentitySource>,
+    server: SpiffeId,
+) {
     let deadline = tokio::time::Instant::now().checked_add(GENEROUS).unwrap();
-    let tls = tatarus_net::client_config(workload, ExpectedServer::Exact(common::envoy::envoy()))
-        .unwrap();
+    let tls = tatarus_net::client_config(workload, ExpectedServer::Exact(server.clone())).unwrap();
     loop {
         if let Some(status) = child.try_wait().unwrap() {
-            panic!("Envoy exited before TLS readiness: {status}");
+            panic!("{server} exited before TLS readiness: {status}");
         }
         let ready = tokio::time::timeout_at(deadline, async {
             let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -257,11 +263,11 @@ async fn listener_tls_ready(child: &mut Child, port: u16, workload: Arc<Identity
         let error = match ready {
             Ok(Ok(())) => break,
             Ok(Err(error)) => error,
-            Err(error) => panic!("Envoy TLS startup timed out: {error}"),
+            Err(error) => panic!("{server} TLS startup timed out: {error}"),
         };
         assert!(
             tokio::time::Instant::now() < deadline,
-            "Envoy TLS startup timed out: {error}"
+            "{server} TLS startup timed out: {error}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -841,6 +847,19 @@ pub(super) fn task(
     bytes: &[u8],
     gateway: Sha256Digest,
 ) -> Arc<tatarus_token_service::annotation::AnnotationGrant> {
+    task_at(minted, bytes, gateway, NOW).0
+}
+
+/// Stage the exact same signed task and three public pins for a second process.
+pub(super) fn task_at(
+    minted: &MintedToken,
+    bytes: &[u8],
+    gateway: Sha256Digest,
+    now: tatarus_core::UnixMillis,
+) -> (
+    Arc<tatarus_token_service::annotation::AnnotationGrant>,
+    TempDir,
+) {
     use tatarus_canon::canonical_bytes_of;
     use tatarus_crypto::{SignatureAlgorithm, SigningKey, dsse, sha256};
     use tatarus_token_service::annotation::{AnnotationGrant, AnnotationTask, PAYLOAD_TYPE};
@@ -861,8 +880,8 @@ pub(super) fn task(
             .digest,
         parent: sha256(minted.compact_jws.as_bytes()),
         request: sha256(bytes),
-        issued: NOW,
-        expires: NOW.plus(Duration::from_secs(50)),
+        issued: now,
+        expires: now.plus(Duration::from_secs(50)),
     };
     let payload = canonical_bytes_of(&signed).unwrap();
     let key = || SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
@@ -876,7 +895,7 @@ pub(super) fn task(
     };
     let incomplete = dsse::sign(PAYLOAD_TYPE, &payload, &[&workflow, &sender]).unwrap();
     assert!(
-        AnnotationGrant::verify(&canonical_bytes_of(&incomplete).unwrap(), pins(), NOW).is_err()
+        AnnotationGrant::verify(&canonical_bytes_of(&incomplete).unwrap(), pins(), now).is_err()
     );
     let envelope = dsse::sign(PAYLOAD_TYPE, &payload, &[&workflow, &entitlement, &sender]).unwrap();
     let encoded = canonical_bytes_of(&envelope).unwrap();
@@ -889,14 +908,19 @@ pub(super) fn task(
     {
         fs::write(dir.path().join(name), key.to_spki_der()).unwrap();
     }
-    let valid = AnnotationGrant::load(dir.path(), NOW).unwrap();
+    let valid = AnnotationGrant::load(dir.path(), now).unwrap();
     fs::write(
         dir.path().join("sender.der"),
         workflow.public_key().to_spki_der(),
     )
     .unwrap();
-    assert!(AnnotationGrant::load(dir.path(), NOW).is_err());
-    Arc::new(valid)
+    assert!(AnnotationGrant::load(dir.path(), now).is_err());
+    fs::write(
+        dir.path().join("sender.der"),
+        sender.public_key().to_spki_der(),
+    )
+    .unwrap();
+    (Arc::new(valid), dir)
 }
 
 #[test]

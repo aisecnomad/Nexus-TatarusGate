@@ -489,6 +489,13 @@ class CompositeChartTests(unittest.TestCase):
         self.assertTrue(permits(policies, self.pod("processor"), self.pod("wal"), 8443))
         self.assertFalse(permits(policies, self.pod("processor"), self.pod("gateway"), 8443))
 
+        # The Token Service reaches revocation and every WAL replica, and nothing else new.
+        self.assertTrue(permits(policies, self.pod("tokend"), self.pod("revocation"), 8443))
+        self.assertTrue(permits(policies, self.pod("tokend"), self.pod("wal"), 8443))
+        self.assertFalse(permits(policies, self.pod("tokend"), self.pod("processor"), 9443))
+        self.assertFalse(permits(policies, self.pod("tokend"), self.pod("gateway"), 8443))
+        self.assertFalse(permits(policies, self.pod("tokend"), self.pod("connector"), 8443))
+
         # Connector, revocation, and WAL have zero lateral egress by default.
         for isolated in ("connector", "revocation", "wal"):
             for target, port in (
@@ -519,9 +526,9 @@ class CompositeChartTests(unittest.TestCase):
     def test_pod_security_lockdown_invariants(self) -> None:
         for workload in self.workloads:
             spec = workload["spec"]["template"]["spec"]
-            self.assertFalse(spec.get("hostNetwork", False))
-            self.assertFalse(spec.get("hostPID", False))
-            self.assertFalse(spec.get("hostIPC", False))
+            self.assertIs(spec.get("hostNetwork"), False)
+            self.assertIs(spec.get("hostPID"), False)
+            self.assertIs(spec.get("hostIPC"), False)
             self.assertEqual(
                 spec["securityContext"].get("seccompProfile"),
                 {"type": "RuntimeDefault"},
@@ -2359,21 +2366,26 @@ class CompositeChartTests(unittest.TestCase):
 
     def deployed(self, overrides: dict) -> tuple[bytes, list[str], list[dict]]:
         """Return the deployment manifest of a render, why its Pods are refused, and the render."""
-        # image-values.yaml installs the selected platform manifest, distinct
-        # from the image index in the packaged chart.
+        # image-values.yaml installs the selected platform manifests, distinct
+        # from the image indexes in the packaged chart.
         defaults = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
-        index = defaults["images"]["envoy"]
-        child = index.partition("@")[0] + "@sha256:" + "e" * 64
-        overrides = deep_merge({"images": {"envoy": child}}, overrides)
+        envoy_index = defaults["images"]["envoy"]
+        envoy_child = envoy_index.partition("@")[0] + "@sha256:" + "e" * 64
+        opa_index = defaults["images"]["opa"]
+        opa_child = opa_index.partition("@")[0] + "@sha256:" + "f" * 64
+        overrides = deep_merge({"images": {"envoy": envoy_child, "opa": opa_child}}, overrides)
         documents = render(overrides)
         values = deep_merge(defaults, deep_merge(yaml.safe_load(FIXTURE.read_text(encoding="utf-8")), overrides))
         inventory = json.dumps({
             "version": build_record.VERSION, "binary_source_commit": "a" * 40, "packaging_source_commit": "a" * 40,
             "files": {f"tatarusgate-{build_record.VERSION}.tgz": {"sha256": "c" * 64},
                       **{f"bin/{name}": {"sha256": "d" * 64} for name in build_record.SERVICES}},
-            "oci_image": values["images"]["services"], "envoy_index": index,
+            "oci_image": values["images"]["services"], "envoy_index": envoy_index,
+            "opa_index": opa_index, "opa_image": values["images"]["opa"],
             "programs": {name: "d" * 64 for name in build_record.SERVICES},
             "containers": build_record.containers(values["images"]["services"], values["images"]["envoy"]),
+            "security_adapter_containers": build_record.adapter_containers(
+                values["images"]["services"], values["images"]["opa"]),
         }).encode()
         nodes = {"kind": "List", "items": [{"kind": "Node", "metadata": {"name": "node"}, "spec": {},
                                             "status": {"nodeInfo": {"kubeletVersion": "v1.35.0"}}}]}
@@ -2404,18 +2416,91 @@ class CompositeChartTests(unittest.TestCase):
                 manifests.add(written)
         self.assertEqual(len(manifests), 4)
 
+    def test_armed_security_adapters_isolate_opa_and_receipt_ledger_sidecars(self) -> None:
+        armed = {"securityAdaptersConfig": "security-adapters.json", "evaluationAdapters": False}
+        _, refusals, docs = self.deployed(armed)
+        self.assertEqual(refusals, [])
+        processor = next(
+            d for d in by_kind(docs, "StatefulSet") if d["metadata"]["name"] == "r1a-processor"
+        )
+        pod = processor["spec"]["template"]["spec"]
+        self.assertEqual(pod["securityContext"]["runAsUser"], 10011)
+        self.assertEqual(pod["securityContext"]["runAsGroup"], 12001)
+        self.assertEqual(pod["securityContext"]["fsGroup"], 12001)
+
+        inits = {c["name"]: c for c in pod["initContainers"]}
+        self.assertEqual(set(inits), {"stage-inputs", "stage-opa", "stage-receipt-ledger"})
+        self.assertEqual(inits["stage-opa"]["securityContext"]["runAsUser"], 10018)
+        self.assertEqual({m["name"] for m in inits["stage-opa"]["volumeMounts"]}, {"opa-socket"})
+        self.assertEqual(inits["stage-receipt-ledger"]["securityContext"]["runAsUser"], 10019)
+        self.assertEqual(
+            {m["name"] for m in inits["stage-receipt-ledger"]["volumeMounts"]},
+            {"config-source", "receipt-ledger-config", "receipt-ledger-socket", "receipt-ledger-state"},
+        )
+        # Neither sidecar initContainer touches processor identity or Envoy client Secrets.
+        for name in ("stage-opa", "stage-receipt-ledger"):
+            mounts = {m["name"] for m in inits[name]["volumeMounts"]}
+            self.assertTrue(mounts.isdisjoint({"identity-source", "envoy-client-source", "inputs", "state"}))
+
+        containers = {c["name"]: c for c in pod["containers"]}
+        self.assertEqual(set(containers), {"processor", "opa", "receipt-ledger"})
+        proc_mounts = {m["name"]: m for m in containers["processor"]["volumeMounts"]}
+        self.assertTrue(proc_mounts["opa-socket"]["readOnly"])
+        self.assertTrue(proc_mounts["receipt-ledger-socket"]["readOnly"])
+        self.assertNotIn("receipt-ledger-state", proc_mounts)
+        self.assertNotIn("opa-policy-source", proc_mounts)
+
+        opa = containers["opa"]
+        self.assertEqual(opa["securityContext"]["runAsUser"], 10018)
+        self.assertEqual(opa["command"], ["/opa"])
+        self.assertIn("--addr=unix:///run/opa/private/opa.sock", opa["args"])
+        self.assertIn("--unix-socket-perm=660", opa["args"])
+        self.assertIn("--skip-version-check", opa["args"])
+        self.assertEqual({m["name"] for m in opa["volumeMounts"]}, {"opa-socket", "opa-policy-source"})
+        self.assertTrue(next(m for m in opa["volumeMounts"] if m["name"] == "opa-policy-source")["readOnly"])
+
+        ledger = containers["receipt-ledger"]
+        self.assertEqual(ledger["securityContext"]["runAsUser"], 10019)
+        self.assertEqual(ledger["command"], ["/usr/local/bin/tatarusctl"])
+        self.assertEqual(ledger["args"][:2], ["receipt-ledger", "serve"])
+        self.assertIn("10011", ledger["args"])
+        self.assertIn("12001", ledger["args"])
+        self.assertEqual(
+            {m["name"] for m in ledger["volumeMounts"]},
+            {"receipt-ledger-config", "receipt-ledger-socket", "receipt-ledger-state"},
+        )
+        self.assertEqual(
+            ledger["readinessProbe"]["exec"]["command"],
+            ["/usr/local/bin/tatarusctl", "check-socket", "--path", "/run/receipt-ledger/private/ledger.sock"],
+        )
+
+        pvc_names = {pvc["metadata"]["name"] for pvc in processor["spec"]["volumeClaimTemplates"]}
+        self.assertEqual(pvc_names, {"state", "receipt-ledger-state"})
+
+        # Backend container enforces QL-15 arrival attribution by default in the chart.
+        connector = next(
+            d for d in by_kind(docs, "StatefulSet") if d["metadata"]["name"] == "r1a-connector"
+        )
+        backend = next(c for c in connector["spec"]["template"]["spec"]["containers"] if c["name"] == "backend")
+        self.assertIn("--require-attribution", backend["args"])
+
+        # Anti-adoption and ConfigMap distinctness fail closed for armed sidecars.
+        render({**armed, "opaPolicyConfigMap": "r1a-processor-config"}, success=False)
+        render({**armed, "existingClaims": {"receipt-ledger": "state-r1a-processor-0"}}, success=False)
+        render({**armed, "existingClaims": {"processor": "receipt-ledger-state-r1a-processor-0"}}, success=False)
+
     def test_a_renewal_keeps_the_deployment_manifest(self) -> None:
         roles = build_record.containers("", "").keys()
         renewal = {
             "identitySecrets": {role: f"{role}-identity-v2" for role in roles},
             "configMaps": {role: f"{role}-config-v2" for role in roles - {"gateway"}},
             "backendCredentialSecret": "backend-credential-v2", "backendSeedConfigMap": "backend-seed-v2",
+            "opaPolicyConfigMap": "opa-policy-v2",
             "tokenKeyStoreSecret": "token-keys-v2", "envoyClientSecret": "envoy-client-v2", "inputRevision": "2",
             "tokend.approvalDesk.codeMasterSecret": "approval-code-master-v2",
             "approvalVerifier.identitySecret": "verifier-identity-v2", "approvalVerifier.originSecret": "origin-v2",
             "reconciler.identitySecret": "reconciler-identity-v2", "reconciler.configMap": "reconciler-config-v2",
             "reconciler.checkpointKeySecret": "checkpoint-key-v2",
-            "securitySidecars.opaConfigMap": "opa-config-v2",
             "securitySidecars.ledgerConfigMap": "ledger-config-v2",
             "securitySidecars.ledgerSecret": "ledger-keys-v2",
         }
@@ -2427,8 +2512,8 @@ class CompositeChartTests(unittest.TestCase):
                     overrides = {name: overrides}
                 after, refusals, renewed = self.deployed(overrides)
                 self.assertEqual((after, refusals), (before, []))
-                # Mounted only while the backend is bootstrapped, or in a workload that is off here.
-                if path != "backendSeedConfigMap" and "." not in path:
+                # Mounted only while the backend is bootstrapped, armed, or in a workload that is off here.
+                if path not in ("backendSeedConfigMap", "opaPolicyConfigMap") and "." not in path:
                     self.assertNotEqual(renewed, documents)
 
         # A new chart value that names a Secret or a ConfigMap has to be left out as well.
@@ -2595,6 +2680,7 @@ class CompositeChartTests(unittest.TestCase):
         }
         # A qualified deployment keeps these two parts off, so the build record leaves their containers out.
         listed = {(workload, name) for workload, images in build_record.containers("", "").items() for name in images}
+        listed |= {("processor", name) for name in build_record.adapter_containers("", "")}
         rendered = set()
         for (kind, name), doc in by_kind.items():
             if kind in ("Deployment", "StatefulSet", "CronJob"):
@@ -3023,6 +3109,7 @@ class CompositeChartTests(unittest.TestCase):
         base = {
             "evaluationAdapters": False,
             "securityAdaptersConfig": "security-adapters.json",
+            "grantCounter": {"mode": "dir"},
             "processor": {
                 "writeAuthority": {
                     "enabled": True,
@@ -3108,6 +3195,22 @@ class CompositeChartTests(unittest.TestCase):
         self.assertFalse(permits(policies, grant_caller, self.pod("processor"), 9443))
         self.assertTrue(permits(policies, agent_caller, self.pod("processor"), 9444))
         self.assertFalse(permits(policies, agent_caller, self.pod("processor"), 9443))
+        # The ceremony caller is the agent, which is also a gateway client.
+        # It may share the client namespace. A task-grant issuer may not.
+        shared_client = deep_merge(base, {
+            "client": {
+                "namespaceLabels": {"kubernetes.io/metadata.name": "agents-ns"},
+                "podLabels": {"app": "agent"},
+            },
+        })
+        render(shared_client)
+        grant_in_client = deep_merge(shared_client, {
+            "processor": {"writeAuthority": {"taskGrantCallers": {
+                "namespaceLabels": {"kubernetes.io/metadata.name": "agents-ns"},
+                "podLabels": {"app": "task-grant-issuer"},
+            }}},
+        })
+        render(grant_in_client, success=False)
         self.assertTrue(permits(policies, self.pod("gateway"), self.pod("processor"), 9443))
         self.assertFalse(permits(policies, self.pod("gateway"), self.pod("processor"), 9444))
         self.assertTrue(permits(policies, self.pod("processor"), self.pod("tokend"), 8444))
@@ -3131,6 +3234,7 @@ class CompositeChartTests(unittest.TestCase):
             "podLabels": {},
         }
         bad_cases = [
+            deep_merge(base, {"grantCounter": {"mode": ""}}),
             deep_merge(base, {"tokend": {"approvalDesk": {"enabled": False}}}),
             deep_merge(base, {"tokend": {"approvalDesk": {"allowProcessorIntake": False}}}),
             deep_merge(base, {"processor": {"writeAuthority": {"port": 9443}}}),
@@ -3148,17 +3252,70 @@ class CompositeChartTests(unittest.TestCase):
             missing_tg_callers,
             missing_wc_callers,
             deep_merge(base, {"processor": {"writeAuthority": {"taskGrantCallers": {"namespaceLabels": {"kubernetes.io/metadata.name": "tatarus-system"}, "podLabels": {"app": "task-grant-issuer"}}}}}),
+            deep_merge(base, {"processor": {"writeAuthority": {"taskGrantCallers": {"namespaceLabels": {"kubernetes.io/metadata.name": "approval-ui"}, "podLabels": {"app": "task-grant-issuer"}}}}}),
             deep_merge(base, {"processor": {"writeAuthority": {"writeCeremonyCallers": {"namespaceLabels": {"kubernetes.io/metadata.name": "grants-ns"}, "podLabels": {"app": "agent"}}}}}),
+            deep_merge(base, {"processor": {"writeAuthority": {"writeCeremonyCallers": {"namespaceLabels": {"kubernetes.io/metadata.name": "approval-ui"}, "podLabels": {"app": "agent"}}}}}),
+            deep_merge(base, {
+                "client": {"namespaceLabels": {"kubernetes.io/metadata.name": "approval-ui"}, "podLabels": {"app": "client"}}
+            }),
             deep_merge(base, {
                 "walReader": {
                     "namespaceLabels": {"kubernetes.io/metadata.name": "grants-ns"},
                     "podLabels": {"app": "wal-reader"},
                 }
             }),
+            deep_merge(base, {
+                "client": {
+                    "namespaceLabels": {"kubernetes.io/metadata.name": "clients-ns"},
+                    "podLabels": {"app": "client"},
+                },
+                "approvalVerifier": {
+                    "ingress": {
+                        "namespaceLabels": {"kubernetes.io/metadata.name": "clients-ns"},
+                        "podLabels": {"app": "browser-proxy"},
+                    }
+                },
+            }),
+            deep_merge(base, {
+                "tokenEntry": {
+                    "namespaceLabels": {"kubernetes.io/metadata.name": "entry-ns"},
+                    "podLabels": {"app": "edge-entry"},
+                },
+                "approvalVerifier": {
+                    "ingress": {
+                        "namespaceLabels": {"kubernetes.io/metadata.name": "entry-ns"},
+                        "podLabels": {"app": "browser-proxy"},
+                    }
+                },
+            }),
+            deep_merge(base, {
+                "approvalVerifier": {
+                    "ingress": {
+                        "namespaceLabels": {"kubernetes.io/metadata.name": "grants-ns"},
+                        "podLabels": {"app": "browser-proxy"},
+                    }
+                }
+            }),
+            deep_merge(base, {
+                "approvalVerifier": {
+                    "ingress": {
+                        "namespaceLabels": {"kubernetes.io/metadata.name": "agents-ns"},
+                        "podLabels": {"app": "browser-proxy"},
+                    }
+                }
+            }),
         ]
         for bad in bad_cases:
             with self.subTest(bad=bad):
                 render(bad, success=False)
+        # Template guards must still enforce origin/port validation when --skip-schema-validation is passed.
+        for skip_bad in (
+            deep_merge(base, {"approvalVerifier": {"origin": "http://approve.example.org"}}),
+            deep_merge(base, {"approvalVerifier": {"port": 80}}),
+            deep_merge(base, {"externalDependencies": {"notifier": {"port": 70000}}}),
+        ):
+            with self.subTest(skip_schema=skip_bad):
+                refusal(skip_bad, "--skip-schema-validation")
 
 
 def main(argv: list[str] | None = None) -> int:

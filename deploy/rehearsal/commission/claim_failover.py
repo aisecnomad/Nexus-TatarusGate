@@ -11,8 +11,10 @@ import os
 import re
 import stat
 import subprocess
+import time
 
 import qualify_kind as diagnostic
+from read_smoke import LATENCY_ATTEMPTS, LATENCY_CONCURRENCY, LATENCY_SPACING_NS, PAUSED_BATCH_SIZE, TXN
 
 commission = diagnostic.commission
 
@@ -81,27 +83,35 @@ def _nodes(kube, fixture):
     return nodes
 
 
-def _target(ns, nodes, uids, role):
+def _target(ns, nodes, uids, role, *, restarts=0):
     """Pin both Docker and CRI identities before addressing a task by its full ID."""
-    _require(role in commission.WALS)
+    _require(role in (*commission.WALS, "tokend"))
+    component, binary = ("tokend", "tatarus-tokend") if role == "tokend" else ("wal", "tatarus-wald")
     name = commission.stateful_pod_name(role)
     pod = commission.strict_json(_output(*ns, "get", "pod", name, "-o", "json"))
     meta = pod["metadata"]
     _require(meta["name"] == name and meta["namespace"] == commission.NAMESPACE
              and meta["uid"] == uids[name] and not meta.get("deletionTimestamp")
-             and meta["labels"]["app.kubernetes.io/component"] == "wal"
-             and meta["labels"]["tatarusgate.io/replica"] == role[-1])
+             and meta["labels"]["app.kubernetes.io/component"] == component)
+    if component == "wal":
+        _require(meta["labels"]["tatarusgate.io/replica"] == role[-1])
     spec, = pod["spec"]["containers"]
-    _require(spec["name"] == "wal" and spec["command"] == ["/usr/local/bin/tatarus-wald"])
+    _require(spec["name"] == component and spec["command"] == ["/usr/local/bin/" + binary])
+    if component == "tokend":
+        # With the checked Pod UID these Kubernetes volume bindings are immutable.
+        state, = [v for v in pod["spec"]["volumes"] if v["name"] == "state"]
+        mount, = [m for m in spec["volumeMounts"] if m["mountPath"] == "/var/lib/tatarus"]
+        _require(state["persistentVolumeClaim"]["claimName"] and mount["name"] == "state"
+                 and not mount.get("readOnly") and not state["persistentVolumeClaim"].get("readOnly"))
     node = nodes[pod["spec"]["nodeName"]]
     container, = pod["status"]["containerStatuses"]
     match = re.fullmatch("containerd://([0-9a-f]{64})", container["containerID"])
-    _require(match and container["name"] == "wal" and container["ready"] is True
-             and "running" in container["state"] and container["restartCount"] == 0)
+    _require(match and container["name"] == component and container["ready"] is True
+             and "running" in container["state"] and type(container["restartCount"]) is int and container["restartCount"] == restarts)
     task = match[1]
     info = commission.strict_json(_output("docker", "exec", node, "crictl", "inspect", task))["status"]
     labels = info["labels"]
-    _require(info["id"] == task and info["metadata"]["name"] == "wal" and info["state"] == "CONTAINER_RUNNING"
+    _require(info["id"] == task and info["metadata"]["name"] == component and info["state"] == "CONTAINER_RUNNING"
              and labels["io.kubernetes.pod.uid"] == uids[name]
              and labels["io.kubernetes.pod.name"] == name
              and labels["io.kubernetes.pod.namespace"] == commission.NAMESPACE)
@@ -128,15 +138,41 @@ def _check(ns, role, target, paused):
     _require(response == (b"timeout\n" if paused else b"handshake\n"))
 
 
-def _read(kube, fixture, uids, digest):
+def _read(kube, fixture, uids, digest, *options, timeout=45):
     try:
-        payload, _ = diagnostic.commissioned_client(kube, fixture, uids, "--record-body-sha256", digest)
+        payload, _ = diagnostic.commissioned_client(kube, fixture, uids, "--record-body-sha256", digest,
+                                                    *options, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return False
-    return isinstance(payload, dict) and diagnostic.read_succeeded(commission.read_observation(payload))
+        return None
+    if isinstance(payload, dict) and diagnostic.read_succeeded(commission.read_observation(payload)):
+        return payload
+    return None
 
 
-def run(kube, fixture, uids):
+def read_latency(kube, fixture, uids, digest, *, paused=False):
+    """Only terminal outcomes and their durations can leave the checker."""
+    options = ("--paused-batch",) if paused else ()
+    payload, _ = diagnostic.commissioned_client(
+        kube, fixture, uids, "--record-body-sha256", digest, "--sample-read-latency", *options, timeout=180
+    )
+    _require(isinstance(payload, dict) and payload.keys() == {"samples"})
+    samples = payload["samples"]
+    _require(isinstance(samples, list) and len(samples) == (PAUSED_BATCH_SIZE if paused else LATENCY_ATTEMPTS))
+    for row in samples:
+        _require(isinstance(row, list) and len(row) == 2 and type(row[0]) is int
+                 and 0 < row[0] <= 180_000_000_000 and row[1] in ("ok", "failed", "timeout"))
+    return samples
+
+
+def _summary(samples):
+    # Take the nearest rank over all outcomes, never a percentile of percentiles.
+    _require(len(samples) == LATENCY_ATTEMPTS == 100)
+    durations = sorted(row[0] for row in samples)
+    return {"samples": samples, "successes": sum(row[1] == "ok" for row in samples),
+            "p99_ns": durations[98]}
+
+
+def run(kube, fixture, uids, *, measure_latency=False):
     """Suppress raw process errors and keep only counted, verified results."""
     stage = "disposable kind nodes"
     try:
@@ -151,34 +187,122 @@ def run(kube, fixture, uids):
         stage = "initial TLS response"
         for role, target in targets.items():
             _check(ns, role, target, False)
+        measurements = {}
+        if measure_latency:
+            stage = "healthy read latency"
+            measurements["normal"] = _summary(read_latency(kube, fixture, uids, digest))
+        # A paused process cannot drain the listener's bounded accept queue.
+        # Re-establish identity, reachability and recovery around every batch.
+        batches = LATENCY_ATTEMPTS // PAUSED_BATCH_SIZE if measure_latency else 1
         served = recovered = 0
         for role, target in targets.items():
             node, task = target
-            stage = "task identity before pause"
-            _require(target == _target(ns, nodes, uids, role) and _state(target) == "RUNNING")
-            try:
-                stage = "pause"
-                _tasks(node, "pause", task)
-                stage = "paused service"
-                _check(ns, role, target, True)
-                _require(all(_state(other) == "RUNNING" for other in targets.values() if other != target))
-                stage = "read during pause"
-                served += _read(kube, fixture, uids, digest)
-                _require(all(_state(other) == "RUNNING" for other in targets.values() if other != target))
-                _check(ns, role, target, True)
-            finally:
-                # A timed-out pause can have taken effect. Always attempt to resume
-                # the same task, even when there was no acknowledgement.
-                previous, stage = stage, "resume"
-                _tasks(node, "resume", task)
-                stage = previous
-            stage = "restored service"
-            _check(ns, role, target, False)
-            _require(target == _target(ns, nodes, uids, role))
-            stage = "read after resume"
-            recovered += _read(kube, fixture, uids, digest)
-        return {"scope": "single-wal-pause", "replicas_exercised": len(targets),
+            samples, during, after = [], [], []
+            for _ in range(batches):
+                stage = "task identity before pause"
+                _require(target == _target(ns, nodes, uids, role) and _state(target) == "RUNNING")
+                paused_or_ambiguous = True
+                try:
+                    stage = "pause"
+                    try:
+                        _tasks(node, "pause", task)
+                    except subprocess.TimeoutExpired:
+                        raise
+                    except Exception:
+                        paused_or_ambiguous = _state(target) != "RUNNING"
+                        raise
+                    stage = "paused service"
+                    _check(ns, role, target, True)
+                    _require(all(_state(other) == "RUNNING" for other in targets.values() if other != target))
+                    stage = "read during pause"
+                    during.append(_read(kube, fixture, uids, digest) is not None)
+                    if measure_latency:
+                        stage = "read latency during verified pause"
+                        samples.extend(read_latency(kube, fixture, uids, digest, paused=True))
+                    stage = "other replica states after reads"
+                    _require(all(_state(other) == "RUNNING" for other in targets.values() if other != target))
+                    stage = "paused TLS probe after reads"
+                    _check(ns, role, target, True)
+                finally:
+                    # A timed-out or ambiguous pause can have taken effect. Always
+                    # attempt to resume unless pause failed synchronously and CRI
+                    # confirms the task is still RUNNING.
+                    if paused_or_ambiguous:
+                        previous, stage = stage, "resume"
+                        _tasks(node, "resume", task)
+                        stage = previous
+                stage = "restored service"
+                _check(ns, role, target, False)
+                _require(target == _target(ns, nodes, uids, role))
+                stage = "read after resume"
+                after.append(_read(kube, fixture, uids, digest) is not None)
+            # Each replica counts only if every one of its probes succeeded.
+            served += all(during)
+            recovered += all(after)
+            if measure_latency:
+                measurements[role] = _summary(samples)
+        result = {"scope": "single-wal-pause", "replicas_exercised": len(targets),
                 "reads_during_pause": served, "reads_after_resume": recovered}
+        if measure_latency:
+            result["read_latency"] = {
+                "profile": "fresh-root-session-seeded-read", "concurrency": LATENCY_CONCURRENCY,
+                "spacing_ns": LATENCY_SPACING_NS, "paused_batches_per_replica": batches,
+                "samples_per_pause": PAUSED_BATCH_SIZE,
+                "conditions": measurements,
+            }
+        return result
     except (OSError, subprocess.SubprocessError, KeyError, IndexError, TypeError, ValueError, RuntimeError):
         pass
     raise RuntimeError(f"WAL failover diagnostic failed during {stage}")
+
+
+def token_service_restart(kube, fixture, uids):
+    """Exercise a fresh authorization after one process replacement on its original Pod and disk."""
+    nodes = _nodes(kube, fixture)
+    ns = diagnostic.namespaced(kube)
+    seed = commission.strict_json(diagnostic.read_bounded(fixture / "records.json", 1 << 20))
+    digest = diagnostic.sha256_bytes(seed[0]["body"].encode())
+
+    def read_transaction(timeout):
+        # This client mode also verifies the RPC envelope. The two authenticated
+        # identifiers stay in memory and never enter the receipt or diagnostics.
+        payload = _read(kube, fixture, uids, digest, "--report-transaction", timeout=timeout)
+        if payload is None:
+            return None
+        txn = payload.get("txn")
+        _require(isinstance(txn, str) and TXN.fullmatch(txn))
+        return txn
+
+    node, original = _target(ns, nodes, uids, "tokend")
+    old_txn = read_transaction(45)
+    _require(old_txn is not None)
+    _require(_target(ns, nodes, uids, "tokend") == (node, original))
+    # The full CRI ID targets just this verified process. The kubelet owns
+    # replacement. Never retry an ambiguous stop or delete the Pod or volume.
+    started = time.monotonic_ns()
+    try:
+        _output("docker", "exec", node, "crictl", "stop", "--timeout", "2", original)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        raise RuntimeError("failed to stop the Token Service container") from None
+    deadline = started + 120_000_000_000
+    while time.monotonic_ns() < deadline:
+        try:
+            replacement = _target(ns, nodes, uids, "tokend", restarts=1)
+        except (KeyError, TypeError, ValueError):
+            # Readiness is reported before application-level recovery.
+            time.sleep(1)
+            continue
+        _require(replacement[0] == node and replacement[1] != original)
+        remaining_seconds = (deadline - time.monotonic_ns()) // 1_000_000_000
+        if remaining_seconds < 1:
+            break
+        new_txn = read_transaction(min(45, remaining_seconds))
+        if new_txn is not None:
+            _require(new_txn != old_txn)
+            _require(_target(ns, nodes, uids, "tokend", restarts=1) == replacement)
+            elapsed = time.monotonic_ns() - started
+            _require(0 < elapsed <= 120_000_000_000)
+            return {"same_pod": True, "container_restarts": 1, "fresh_authorized_read": True,
+                    "elapsed_until_verified_ns": elapsed}
+        time.sleep(1)
+    raise RuntimeError("Token Service did not serve a verified fresh read after restart")

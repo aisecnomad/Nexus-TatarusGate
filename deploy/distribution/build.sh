@@ -60,9 +60,10 @@ tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EP
     deploy/rehearsal/commission/kind_read.py deploy/rehearsal/commission/qualify_kind.py \
     deploy/rehearsal/commission/qualify_claims.py deploy/rehearsal/commission/claim_revocation.py \
     deploy/rehearsal/commission/claim_policy.py deploy/rehearsal/commission/claim_review.py \
+    deploy/rehearsal/commission/write_image.py deploy/rehearsal/commission/write_pilot.py \
     deploy/rehearsal/commission/claim_delegation.py deploy/rehearsal/commission/claim_publication.py \
     deploy/rehearsal/commission/claim_installation.py deploy/rehearsal/commission/claim_failover.py \
-    deploy/rehearsal/commission/claim_session.py \
+    deploy/rehearsal/commission/claim_session.py deploy/rehearsal/commission/claim_private.py \
     deploy/rehearsal/commission/claim_captures.py deploy/rehearsal/commission/claim_journal.py \
     deploy/rehearsal/commission/claim_collect.py deploy/rehearsal/commission/claim_write.py \
     deploy/rehearsal/commission/claim_floor.py deploy/rehearsal/commission/calico.lock.json \
@@ -75,14 +76,17 @@ if [[ ! $envoy_index =~ ^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$ ]]; then
     echo "The packaged chart must name the Envoy image by digest." >&2
     exit 1
 fi
-docker buildx imagetools inspect --raw "$envoy_index" > "$stage/envoy-index.json"
-manifest_options=()
-if [[ -n ${TATARUS_OPA_IMAGE:-} ]]; then
-    manifest_options+=(--opa-image "$TATARUS_OPA_IMAGE")
+opa_index=$("$helm" show values "$stage"/out/tatarusgate-*.tgz --jsonpath '{.images.opa}')
+if [[ ! $opa_index =~ ^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$ ]]; then
+    echo "The packaged chart must name the OPA image by digest." >&2
+    exit 1
 fi
+docker buildx imagetools inspect --raw "$envoy_index" > "$stage/envoy-index.json"
+docker buildx imagetools inspect --raw "$opa_index" > "$stage/opa-index.json"
 python3 -I deploy/distribution/manifest.py "$stage/out" --binary-source "$SOURCE_COMMIT" \
     --packaging-source "$SOURCE_COMMIT" \
-    --envoy-image "$envoy_index" --envoy-index "$stage/envoy-index.json" "${manifest_options[@]}"
+    --envoy-image "$envoy_index" --envoy-index "$stage/envoy-index.json" \
+    --opa-image "$opa_index" --opa-index "$stage/opa-index.json"
 (cd "$stage/out" && sha256sum --check --strict SHA256SUMS)
 check_source
 mv -nT -- "$stage/out" "$out"

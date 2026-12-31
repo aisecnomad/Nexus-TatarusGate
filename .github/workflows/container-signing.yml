@@ -36,6 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF_NAME" == "$APPROVED_TAG" ]]
+          git fetch --no-tags --quiet origin main
           tools/ci/release_on_main.sh "$GITHUB_SHA" true
           rustup_home="$RUNNER_TEMP/container-rustup"
           mkdir -m 0700 "$rustup_home"
@@ -89,6 +90,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+          git fetch --no-tags --quiet origin main
           mkdir "$RUNNER_TEMP/trust"
           printf '%s' "$BUILDER" > "$RUNNER_TEMP/trust/builder.pub"
           printf '%s' "$FIRST" > "$RUNNER_TEMP/trust/maintainer-1.pub"
@@ -171,6 +173,7 @@ jobs:
           set -euo pipefail
           umask 077
           [[ "$REQUEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          git fetch --no-tags --quiet origin main
           mkdir "$RUNNER_TEMP/trust"
           printf '%s' "$BUILDER" > "$RUNNER_TEMP/trust/builder.pub"
           printf '%s' "$FIRST" > "$RUNNER_TEMP/trust/maintainer-1.pub"
@@ -215,6 +218,7 @@ jobs:
           REQUEST_SHA256: ${{ vars.TATARUS_CONTAINER_REQUEST_SHA256 }}
         run: |
           set -euo pipefail
+          umask 077
           cd "$RUNNER_TEMP"
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
             --tlsv1.2 --retry 2 --max-time 120 --max-filesize 536870912 --output cosign \
@@ -231,6 +235,9 @@ jobs:
                       raise SystemExit("duplicate JSON key in container signing request")
                   obj[k] = v
               return obj
+
+          def bad_const(token):
+              raise SystemExit(f"non-standard JSON constant {token!r} in container signing request")
 
           def snapshot(src, dst, limit):
               if src.parent.is_symlink():
@@ -249,6 +256,8 @@ jobs:
                               raise SystemExit("file exceeded byte limit")
                           h.update(chunk)
                           writer.write(chunk)
+                  if total != info.st_size:
+                      raise SystemExit("concurrent size mutation during signing snapshot")
                   return h.hexdigest()
               finally:
                   os.close(fd)
@@ -265,7 +274,7 @@ jobs:
               req_copy = work / "container-request.json"
               if snapshot(stage / "container-request.json", req_copy, 1 << 20) != expected_req:
                   raise SystemExit("container-request.json SHA-256 mismatch")
-              req = json.loads(req_copy.read_text(encoding="utf-8"), object_pairs_hook=unique)
+              req = json.loads(req_copy.read_text(encoding="utf-8"), object_pairs_hook=unique, parse_constant=bad_const)
               if req.get("schema") != "container-signing-request-v1@tatarusgate":
                   raise SystemExit("unexpected container signing request schema")
               if (os.environ.get("GITHUB_REF_PROTECTED") != "true"

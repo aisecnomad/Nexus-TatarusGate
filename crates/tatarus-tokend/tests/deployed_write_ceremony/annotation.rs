@@ -285,7 +285,23 @@ async fn confirm(
         },
         exclusions: ExclusionsWire::default(),
     };
-    let client = |id| Client::new(fixture.identity_source(id, None, Arc::new(SystemClock)).0);
+    let desk_pod = |id: &SpiffeId| {
+        if id == &fixture.processor {
+            Some(PodUid::parse("pod-processor-annotation").unwrap())
+        } else if id == &fixture.verifier {
+            Some(PodUid::parse("pod-verifier-annotation").unwrap())
+        } else {
+            None
+        }
+    };
+    let client = |id| {
+        let pod = desk_pod(id);
+        Client::new(
+            fixture
+                .identity_source(id, pod.as_ref(), Arc::new(SystemClock))
+                .0,
+        )
+    };
     let processor = client(&fixture.processor);
     let remote = RemoteDesk::new(
         client(&fixture.verifier),

@@ -270,16 +270,54 @@ class TestWorkflowWiring(unittest.TestCase):
             with self.subTest(needle=needle):
                 self.assertIn(needle, self.code)
 
-    def test_measures_the_pinned_reference_and_keeps_both_exports(self):
+    def test_measures_workspace_changes_without_interrupting_scheduled_or_manual_runs(self):
         self.assertIn("workflow_dispatch:", self.code)
         self.assertIn("workflow_call:", self.code)
         # The required caller selects source PRs; a standalone PR trigger
         # would run a duplicate instrumented workspace build.
         self.assertNotIn("pull_request:", self.code)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}", self.code)
+
+    def test_compares_exports_on_a_fresh_runner_using_the_base_policy(self):
+        measure, compare = self.code.split("\n  compare:\n")
+        self.assertIn(
+            "COVERAGE_POLICY_REF: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}",
+            measure,
+        )
+        for job in (measure, compare):
+            self.assertIn(
+                "ref: ${{ env.COVERAGE_POLICY_REF }}\n"
+                "          persist-credentials: false\n"
+                "          path: policy",
+                job,
+            )
+        self.assertIn("\npermissions:\n  contents: read\n", measure)
+        self.assertNotIn("pull_request_target:", self.code)
+        dynamic_refs = re.findall(r"ref:\s*\$\{\{[^}]*\}\}", self.code)
+        self.assertTrue(dynamic_refs)
+        for expr in dynamic_refs:
+            self.assertEqual(expr, "ref: ${{ env.COVERAGE_POLICY_REF }}")
+        self.assertIn(
+            "working-directory: policy\n        run: bash tools/ci/fetch_cargo_llvm_cov.sh",
+            measure,
+        )
+        self.assertIn("needs: [plan, measure_reference, measure]", compare)
+        self.assertNotIn("path: candidate", compare)
+        self.assertNotIn("llvm-cov --workspace", compare)
+        self.assertIn("working-directory: policy", compare)
+        self.assertIn(
+            'coverage_ratchet.py --current "$RUNNER_TEMP/coverage/current/coverage-full.json"',
+            compare,
+        )
+        _, ref_and_rest = measure.split("\n  measure_reference:\n")
+        measure_ref, _ = ref_and_rest.split("\n  measure:\n")
+        self.assertNotIn("path: candidate", measure_ref)
+        self.assertIn("path: reference", measure_ref)
+
+    def test_measures_the_pinned_reference_and_keeps_both_exports(self):
         refs = re.findall(r"^          ref: ([a-f0-9]{40})$", self.code, flags=re.M)
         self.assertEqual(len(refs), 1)
         self.assertIn("reference_commit=|reference_commit=" + refs[0] + ")", self.code)
-        self.assertNotIn("ref: ${{", self.code)
         baseline = read_baseline(BASELINE)
         if baseline["lines_percent"] is None:
             self.assertEqual(refs[0], baseline["source"]["commit"])
@@ -287,7 +325,7 @@ class TestWorkflowWiring(unittest.TestCase):
         self.assertIn("--reference-commit", self.code)
         self.assertEqual(self.code.count("llvm-cov --workspace --locked --json"), 2)
         self.assertIn("path: coverage-full.json", self.code)
-        self.assertIn("steps.plan.outputs.reference_commit != ''", self.code)
+        self.assertIn("needs.plan.outputs.reference_commit != ''", self.code)
         self.assertIn("path: coverage-reference.json", self.code)
 
     def test_verified_ci_requires_coverage_and_uses_the_base_selector(self):

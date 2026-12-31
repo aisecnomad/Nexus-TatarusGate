@@ -65,7 +65,7 @@ def _line_pair(value, where: str, errors: list[str]) -> None:
     ok = (
         isinstance(value, list)
         and len(value) == 2
-        and all(isinstance(n, int) and n > 0 for n in value)
+        and all(type(n) is int and n > 0 for n in value)
         and value[0] <= value[1]
     )
     if not ok:
@@ -93,7 +93,7 @@ def validate_file(path: Path, seen_ids: dict[str, Path]) -> list[str]:
     if errors:
         return errors
 
-    if doc["schema_version"] != 1:
+    if type(doc["schema_version"]) is not int or doc["schema_version"] != 1:
         errors.append(f"{path.name}: schema_version must be 1")
     prefix = doc["prefix"]
     if not (isinstance(prefix, str) and re.fullmatch(r"[A-Z]{3,4}", prefix)):

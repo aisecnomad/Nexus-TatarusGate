@@ -2,6 +2,7 @@
 images:
   services: registry.invalid/tatarusgate/services@sha256:0000000000000000000000000000000000000000000000000000000000000000
   envoy: docker.io/envoyproxy/envoy@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded
+  opa: docker.io/openpolicyagent/opa@sha256:897ef5d4b6620fdefbf24cc2bcb82d1fddc66d0f89235f4ca723710b722323a2
 imagePullPolicy: IfNotPresent
 trustDomain: tatarus.example
 trustRootsSha256: "0000000000000000000000000000000000000000000000000000000000000000"
@@ -39,6 +40,7 @@ identitySecrets: {}
 configMaps: {}
 backendCredentialSecret: ""
 backendSeedConfigMap: ""
+opaPolicyConfigMap: ""
 bootstrap:
   backend: false
   revocation: false
@@ -68,7 +70,8 @@ tokenEntry:
 walReader:
   namespaceLabels: {}
   podLabels: {}
-# Optional existing PVC by workload suffix (connector holds only backend state).
+# Optional existing PVC by workload suffix (connector holds only backend state;
+# receipt-ledger holds processor's armed Audit Ledger receiver state).
 existingClaims: {}
 tokenKeyStoreSecret: ""
 # Change to trigger a rolling replacement after an operator updates staged inputs.
@@ -83,13 +86,10 @@ walAccess:
 # When empty, evaluationAdapters must be explicitly set to true for isolated evaluation.
 securityAdaptersConfig: ""
 evaluationAdapters: false
-# Optional same-Pod security services. The OPA image must be independently
-# verified and pinned. The ledger uses the service image in audit-ledger mode.
+# Opt into the encrypted audit receiver in the armed processor Pod.
 # Initialize both the accounting and ledger stores explicitly before resuming.
 securitySidecars:
   enabled: false
-  opaImage: ""
-  opaConfigMap: ""
   ledgerConfigMap: ""
   ledgerSecret: ""
   ledgerDataClaim: ""

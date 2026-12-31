@@ -30,7 +30,7 @@ The separate fuzz workflow retains its 60-second PR and 300-second weekly budget
 
 Coverage runs once through Verified CI for source and dependency pull requests,
 merge groups and pushes. It uses the existing pinned compiler and
-`cargo-llvm-cov`, a separate runner with a 150-minute cap, and the reviewed
+`cargo-llvm-cov`, isolated 90-minute measurement jobs, and the reviewed
 87.54% baseline with its 0.5 percentage-point tolerance. It does not update that
 baseline automatically. A failed or cancelled measurement fails Verified CI.
 The standalone coverage workflow retains its manual and Wednesday schedules.
