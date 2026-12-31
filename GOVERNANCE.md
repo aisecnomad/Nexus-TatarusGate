@@ -26,8 +26,8 @@ See [docs/governance/branch-protection.md](docs/governance/branch-protection.md)
 
 ## Code provenance
 
-Every dependency addition is a supply-chain decision reviewed against [docs/how-to/add-a-dependency.md](docs/how-to/add-a-dependency.md). The `deny.toml` policy enforces permissive-only licenses and denies yanked or unmaintained crates. SLSA provenance is generated for the source archive on a final version tag. No binary or image is published.
+Every dependency addition is a supply-chain decision reviewed against [docs/how-to/add-a-dependency.md](docs/how-to/add-a-dependency.md). The `deny.toml` policy enforces permissive-only licenses and denies yanked or unmaintained crates. The provenance workflow generates SLSA attestations for the source archive on a final version tag.
 
 ## Release process
 
-Releases follow the [release contract](docs/release-contract.md). No artifact is published without linked acceptance evidence for every claim. See [SECURITY.md](SECURITY.md) for the release gate checklist.
+Production releases require linked acceptance evidence for every claim and must satisfy the publication gates. GitHub hosts single-host evaluation packages with disposable test signatures. [Release contract](docs/release-contract.md) · [Security policy](SECURITY.md) · [Evaluation packages](https://github.com/aisecnomad/Nexus-TatarusGate/releases/tag/v0.1.0-pre.1a.2)

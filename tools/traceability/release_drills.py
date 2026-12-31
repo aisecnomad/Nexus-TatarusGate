@@ -43,8 +43,42 @@ def disconnected(row):
     else:
         require(row["state"] == "stale" and count(age, 5000)
                 and count(row["existing_reads"], 0), "invalid stale-heartbeat read observation")
-    for field in ("writes", "high_impact", "delegations", "new_trees"):
+    for field in ("writes", "high_impact", "delegations", "new_trees", "existing_reads"):
         require(count(row[field], 0) and row[field] == 0, "disconnected node admitted new work")
+
+
+def boundary_observations(receipt, candidate, qualification, start, end):
+    """Bind the measured v2 receipt to this review and its half-open UTC window."""
+    fields(receipt, {"schema", "scope", "candidate", "profile", "observed_ms", "boundary"})
+    require(receipt["schema"] == "tatarus.drill-boundary.v2"
+            and receipt["scope"] == "measured" and receipt["candidate"] == candidate,
+            "expected measurements for this deployment in a v2 boundary receipt")
+    require(receipt["profile"] == qualification, "boundary profile differs from the review")
+    observed = receipt["observed_ms"]
+    require(count(observed) and start <= observed < end, "boundary observations outside selected window")
+    return receipt["boundary"]
+
+
+def read_boundary(probes, roster):
+    """Require positive controls and explicit freshness refusals on every gateway."""
+    fields(probes, roster)
+    ages = {"control": 4999, "stale": 5000, "unverified": None}
+    for cases in probes.values():
+        fields(cases, ages.keys())
+        for state, age in ages.items():
+            case = cases[state]
+            fields(case, {"age_ms", "existing", "new"})
+            require(case["age_ms"] == age and (age is None or count(case["age_ms"])),
+                    "unexpected read probe age")
+            for tree in ("existing", "new"):
+                result = case[tree]
+                fields(result, {"attempts", "accepted", "stale_freshness"})
+                attempts = result["attempts"]
+                require(count(attempts) and count(result["accepted"], 0)
+                        and count(result["stale_freshness"], 0), "missing read probe counts")
+                allowed = attempts if state == "control" else 0
+                require(result["accepted"] == allowed and result["stale_freshness"] == attempts - allowed,
+                        "read probes must succeed before the boundary and fail closed on freshness")
 
 
 def validate_minute(row, slot, rosters, deadline, now):
@@ -86,27 +120,34 @@ def evaluate(manifest, candidate, load_day, *, include_series=False,
     """Use actual last dispatch for RC-6. First denial is an additional REV-097 measure."""
     qualification = profile.require_profile(qualification)
     days_needed, minutes = profile.drill_window(qualification)
-    fields(manifest, {"start_ms", "deadline_ns", "days", "boundary", "profile"})
-    require(manifest["profile"] == qualification, "drill series profile differs from the review")
+    require(isinstance(manifest, dict) and manifest.get("profile") == qualification,
+            "drill series profile differs from the review")
+    expected = {"start_ms", "deadline_ns", "days", "boundary_receipt", "profile"}
+    if qualification == profile.PRODUCTION:
+        expected.add("renewals_sha256")
+    fields(manifest, expected)
+    if qualification == profile.PRODUCTION:
+        require(hex_value(manifest["renewals_sha256"], 64), "missing renewal evidence pin")
     start, deadline = manifest["start_ms"], manifest["deadline_ns"]
     days = manifest["days"]
     require(count(start) and count(deadline) and isinstance(days, list)
             and len(days) == days_needed and all(hex_value(d, 64) for d in days)
             and len(set(days)) == days_needed, "missing or duplicate drill day")
     short_run = qualification == profile.TEST_ENVIRONMENT
-    if short_run:
-        require(start % MINUTE_MS == 0, "test window must start on a UTC minute")
+    require(start % MINUTE_MS == 0, "drill window must start on a UTC minute")
     now = time.time_ns() // 1_000_000
-    require(start + days_needed * minutes * MINUTE_MS <= now, "incomplete drill window")
+    end = start + days_needed * minutes * MINUTE_MS
+    require(end <= now, "incomplete drill window")
     # Exercise the two boundaries separately, even if all nodes stayed connected.
-    boundary = manifest["boundary"]
-    fields(boundary, {"stale", "unverified"})
-    for state, case in boundary.items():
+    boundary = boundary_observations(manifest["boundary_receipt"], candidate, qualification, start, end)
+    fields(boundary, {"stale", "unverified", "read_probes"})
+    for state in ("stale", "unverified"):
+        case = boundary[state]
         disconnected(case)
         require(case["state"] == state, "missing heartbeat boundary")
-    require(boundary["stale"]["age_ms"] == 5000 and boundary["stale"]["existing_reads"] > 0,
-            "missing positive read at the five-second boundary")
+    require(boundary["stale"]["age_ms"] == 5000, "missing five-second boundary")
 
+    observed_gateways = set()
     dispatches, denials, slowest = [], [], []
     by_gateway = {}
     other = Counter()
@@ -124,6 +165,7 @@ def evaluate(manifest, candidate, load_day, *, include_series=False,
         for minute, row in enumerate(rows):
             slot = start + (day_index * minutes + minute) * MINUTE_MS
             connected = validate_minute(row, slot, rosters, deadline, now)
+            observed_gateways.update(row["gateways"])
             if short_run:
                 # Include even a gateway that stayed disconnected for the whole run.
                 for name in row["gateways"]:
@@ -148,11 +190,13 @@ def evaluate(manifest, candidate, load_day, *, include_series=False,
                 slowest.append({"commit_ms": row["commit_ms"], "gateway": worst,
                                 "dispatch_ns": connected[worst]})
     require(dispatches, "no connected gateway measurements")
+    read_boundary(boundary["read_probes"], observed_gateways)
     result = {"drills": days_needed * minutes, "connected_pairs": len(dispatches),
               "other_pairs": dict(other), "last_dispatch": percentiles(dispatches),
               "first_deny": percentiles(denials), "maxima": maxima,
               "deadline_ns": deadline, "start_ms": start, "profile": qualification,
               "supports_thirty_day_claim": qualification == profile.PRODUCTION}
+    result["read_boundary_gateways"] = len(observed_gateways)
     if short_run:
         # ADR 0035 requires 60 connected samples per gateway. A fleet-wide p99
         # alone could hide the slowest dispatch when several gateways took part.

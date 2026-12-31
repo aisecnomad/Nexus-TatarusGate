@@ -1038,6 +1038,19 @@ pub fn response_headers(status: &str) -> ProcessingRequest {
     }
 }
 
+pub fn response_headers_entries(status: &str, headers: &[(&str, &str)]) -> ProcessingRequest {
+    let mut pairs = Vec::with_capacity(headers.len().saturating_add(1));
+    pairs.push((":status", status));
+    pairs.extend_from_slice(headers);
+    ProcessingRequest {
+        request: Some(EnvoyRequest::ResponseHeaders(headers_message(
+            &pairs, false,
+        ))),
+        observability_mode: false,
+        protocol_config: None,
+    }
+}
+
 pub fn response_body(body: &[u8]) -> ProcessingRequest {
     ProcessingRequest {
         request: Some(EnvoyRequest::ResponseBody(HttpBody {

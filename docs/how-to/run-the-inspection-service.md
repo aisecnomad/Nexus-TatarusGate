@@ -322,7 +322,10 @@ The windows a client sends are normalised: lower-cased, whitespace collapsed,
 stealth, format and control characters removed, confusable characters folded.
 So the stealth-Unicode check in the scanners does not fire for a client's
 windows. The client's own deterministic stage on the raw text catches stealth
-Unicode, and the secret formats with a case-sensitive prefix. The client
+Unicode, and both the client and `tatarus-inspectd` check for secret patterns
+(including lowercased AWS access-key prefixes, PEM private key headers, and
+JWT headers in normalised windows) so locally detected secrets stay inside
+`tatarus-inspectd` and never leave to `upstream_classifier`. The client
 combines both restrict-only, so a `clean` from this service never clears a
 finding made there.
 

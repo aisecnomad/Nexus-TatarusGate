@@ -82,6 +82,10 @@ pub(super) async fn measure(
         let tick = u64::try_from(now.0).unwrap();
         let heartbeat = world.authority.lock().unwrap().heartbeat(tick).unwrap();
         world
+            .mint_view
+            .apply_heartbeat(&heartbeat, tick, std::time::Instant::now())
+            .unwrap();
+        world
             .replica
             .lock()
             .unwrap()

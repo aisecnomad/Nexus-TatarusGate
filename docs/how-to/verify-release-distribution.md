@@ -6,8 +6,11 @@ record containing digests and build identity. Customers can verify that
 record without access to private deployment reports.
 
 **No production release has been published.** GitHub prereleases
-`v0.1.0-pre.1a.1` and `v0.1.0-pre.1a.2` publish evaluation packages. They are
-not a production release and they do not satisfy this procedure. The Git tags
+[`v0.1.0-pre.1a.1`](https://github.com/aisecnomad/Nexus-TatarusGate/releases/tag/v0.1.0-pre.1a.1)
+and
+[`v0.1.0-pre.1a.2`](https://github.com/aisecnomad/Nexus-TatarusGate/releases/tag/v0.1.0-pre.1a.2)
+publish evaluation packages with disposable test signatures. They are not a
+production release and they do not satisfy this procedure. The Git tags
 `v0.1.0-rc.1` and `v0.1.0` mark engineering source tags and nothing more. The
 [provenance workflow](../../.github/workflows/slsa-provenance.yml)
 attests only the source archive by default. Its [opt-in service jobs](#authorize-the-protected-service-jobs)

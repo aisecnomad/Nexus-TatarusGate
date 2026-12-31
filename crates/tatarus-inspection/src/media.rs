@@ -332,9 +332,15 @@ impl MediaInspector<'_> {
         input: MediaInput<'_>,
         worker: &impl ConversionWorker,
     ) -> Result<MediaInspection, MediaError> {
-        self.inspect_labeled(clock, input, worker)
-            .await
-            .map(|(inspection, _)| inspection)
+        let (inspection, scanned) = self.inspect_labeled(clock, input, worker).await?;
+        if inspection.decision.action != InspectionAction::Block
+            && let Some(scan) = &scanned
+        {
+            self.matrix
+                .check_allowed(&scan.detected_classes, self.domain)
+                .map_err(|_| MediaError::Domain)?;
+        }
+        Ok(inspection)
     }
 
     /// Return the exact scan evidence used for the media decision, even

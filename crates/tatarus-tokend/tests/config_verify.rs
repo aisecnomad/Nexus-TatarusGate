@@ -546,6 +546,46 @@ fn intent_feeds_use_only_the_checked_receipt_wal_topology() {
     assert!(state_files(&deployment).is_empty());
 }
 
+#[test]
+fn hardware_custody_with_several_wal_replicas_requires_every_intent_reader() {
+    let deployment = Deployment::under(KeyCustody::Hardware);
+    let mut config = pilot_config(&deployment);
+    let peers: Vec<_> = (0..3u16)
+        .map(|n| {
+            json!({
+                "host": "127.0.0.1", "port": 7000u16.saturating_add(n),
+                "identity": spiffe("tatarus-system", &format!("wal-{n}")),
+            })
+        })
+        .collect();
+    config["receipt_wal"]["replicas"] = json!(peers);
+    config["receipt_wal"]["quorum"] = json!(2);
+    config["intent_feed"]["replica"] = config["receipt_wal"]["replicas"][0].clone();
+    let refused_single = refused(deployment.load(&config).unwrap().check());
+    assert!(
+        refused_single.contains("intent_feed.all_replicas"),
+        "{refused_single}"
+    );
+    config["intent_feed"]["all_replicas"] = json!(true);
+    let later = refused(deployment.load(&config).unwrap().check());
+    assert!(
+        !later.contains("intent_feed.all_replicas"),
+        "all_replicas must clear the multi-reader refusal: {later}"
+    );
+
+    let evaluation = Deployment::new();
+    let mut evaluation_config = pilot_config(&evaluation);
+    evaluation_config["receipt_wal"]["replicas"] = config["receipt_wal"]["replicas"].clone();
+    evaluation_config["receipt_wal"]["quorum"] = json!(2);
+    evaluation_config["intent_feed"]["replica"] =
+        evaluation_config["receipt_wal"]["replicas"][0].clone();
+    evaluation
+        .load(&evaluation_config)
+        .unwrap()
+        .check()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn test_environment_custody_cannot_be_enabled_by_a_standalone_daemon() {
     let deployment = Deployment::new();

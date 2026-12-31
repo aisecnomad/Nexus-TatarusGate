@@ -25,7 +25,7 @@ provides no signature.
 Only the signing job receives an OIDC token. A separate read-only job checks
 both Sigstore bundles and the distribution before retaining the final
 signature artifact. The unverified handoff is kept for one day and is not
-the artifact to download. No release is published.
+the artifact to download. No production release is published.
 
 ## Verify a download
 

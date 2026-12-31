@@ -47,6 +47,7 @@
 mod auth;
 mod backend;
 mod connector;
+pub mod log;
 mod record;
 pub mod tools;
 pub mod uds;
@@ -55,8 +56,9 @@ pub use auth::{
     AuthFailure, Authorized, Authorizer, DecisionVersions, TokenTrust, TrustReloadError,
 };
 pub use backend::{
-    BackendError, BackendFuture, BackendPort, CommitEvidence, JournalEntry, MemoryBackend,
-    WriteContext,
+    ARRIVAL_LOG_FILE, ArrivalAttribution, ArrivalKind, ArrivalRecord, BackendError, BackendFuture,
+    BackendPort, ChainedArrival, CommitEvidence, DEFAULT_MAX_ARRIVAL_BYTES, JournalEntry,
+    MAX_ARRIVAL_BYTES_CEILING, MemoryBackend, WriteContext, verify_arrival_log,
 };
 pub use connector::{
     CommitGuard, Connector, ConnectorLimits, MCP_PATH, OPERATION_ENVELOPE_HEADER,

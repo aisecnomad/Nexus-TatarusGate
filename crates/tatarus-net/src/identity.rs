@@ -1207,12 +1207,13 @@ impl IdentitySource {
     pub fn reload(&self) -> Result<(), IdentityError> {
         let paths = self.paths.as_ref().ok_or(IdentityError::NotFileBacked)?;
         let identity = WorkloadIdentity::from_files(paths)?;
-        if self
-            .pin
-            .as_ref()
-            .is_some_and(|pin| identity.spiffe_id() != pin)
-        {
-            return Err(IdentityError::SpiffeIdChanged);
+        if let Some(pin) = self.pin.as_ref() {
+            if identity.spiffe_id() != pin {
+                return Err(IdentityError::SpiffeIdChanged);
+            }
+            if self.current().pod_uid() != identity.pod_uid() {
+                return Err(IdentityError::PodUidChanged);
+            }
         }
         // Checked here and not in `from_pem`, which has no clock: the clock
         // of this source is the one the certificate will be presented under.
@@ -1577,6 +1578,77 @@ mod tests {
         assert_eq!(
             source.current().certificate_thumbprint(),
             &accepted_thumbprint
+        );
+    }
+
+    #[test]
+    fn pinned_file_reload_rejects_changed_or_dropped_pod_uid() {
+        use std::os::unix::fs::PermissionsExt;
+        use tatarus_core::PodUid;
+
+        let now = UnixMillis(1_800_000_000_000);
+        let clock = Arc::new(ManualClock::new(now));
+        let domain = TrustDomain::parse("dev.example").unwrap();
+        let id = SpiffeId::parse("spiffe://dev.example/ns/agents/sa/worker").unwrap();
+        let pod_a = PodUid::parse("pod-00000000-0000-4000-8000-00000000000a").unwrap();
+        let pod_b = PodUid::parse("pod-00000000-0000-4000-8000-00000000000b").unwrap();
+        let ca = DevCa::generate(&domain).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = IdentityPaths {
+            certificate_chain: dir.path().join("tls.crt"),
+            private_key: dir.path().join("tls.key"),
+            trust_bundle: dir.path().join("ca.crt"),
+        };
+        let write_identity = |pod: Option<&PodUid>| {
+            let issued = ca
+                .issue_unchecked(&LeafTemplate::workload(
+                    &id,
+                    pod,
+                    Duration::from_secs(3600),
+                    now,
+                ))
+                .unwrap();
+            std::fs::write(&paths.certificate_chain, issued.cert_chain_pem()).unwrap();
+            std::fs::write(&paths.private_key, issued.private_key_pem()).unwrap();
+            std::fs::write(&paths.trust_bundle, ca.bundle_pem()).unwrap();
+            std::fs::set_permissions(
+                &paths.certificate_chain,
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            std::fs::set_permissions(&paths.private_key, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            std::fs::set_permissions(&paths.trust_bundle, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        };
+
+        write_identity(Some(&pod_a));
+        let source = IdentitySource::from_files_pinned(paths.clone(), clock).unwrap();
+        let initial_thumbprint = *source.current().certificate_thumbprint();
+
+        // Reloading with a different pod_uid must fail closed.
+        write_identity(Some(&pod_b));
+        assert!(matches!(source.reload(), Err(IdentityError::PodUidChanged)));
+        assert_eq!(
+            source.current().certificate_thumbprint(),
+            &initial_thumbprint
+        );
+
+        // Dropping pod_uid altogether must also fail closed.
+        write_identity(None);
+        assert!(matches!(source.reload(), Err(IdentityError::PodUidChanged)));
+        assert_eq!(
+            source.current().certificate_thumbprint(),
+            &initial_thumbprint
+        );
+
+        // Reloading with the same pod_uid and same SPIFFE ID succeeds.
+        write_identity(Some(&pod_a));
+        assert!(source.reload().is_ok());
+        assert_ne!(
+            source.current().certificate_thumbprint(),
+            &initial_thumbprint
         );
     }
 }

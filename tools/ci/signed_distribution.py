@@ -123,6 +123,21 @@ def differences(left: dict[str, str], right: dict[str, str]) -> str:
     return ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
 
 
+def _strict_json(data: bytes) -> Any:
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            obj[key] = value
+        return obj
+
+    def reject_constant(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant {token!r}")
+
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=reject_constant)
+
+
 def check_record(downloads: Path, found: dict[str, str], commit: str, repository: str, run: str,
                  require_companions: bool = True) -> None:
     """The build recorded the digest of each file it retained. Require exactly those files."""
@@ -131,10 +146,10 @@ def check_record(downloads: Path, found: dict[str, str], commit: str, repository
         if name not in found:
             raise Refused(f"the build has no {name.split('/')[1]}")
     try:
-        record = json.loads(bounded(downloads / (prefix + RECORD), MAX_SUMS_BYTES))
+        record = _strict_json(bounded(downloads / (prefix + RECORD), MAX_SUMS_BYTES))
         bound = (record["source"]["repository"], record["source"]["commit"], record["execution"]["run_id"])
         recorded = dict(record["sha256"])
-        receipt = json.loads(bounded(downloads / (commissioned + REHEARSAL), MAX_SUMS_BYTES))
+        receipt = _strict_json(bounded(downloads / (commissioned + REHEARSAL), MAX_SUMS_BYTES))
         rehearsed = (receipt["source_commit"], receipt["success"])
     except (ValueError, KeyError, TypeError) as error:
         raise Refused(f"{RECORD} or {REHEARSAL} is not a build record") from error
@@ -147,10 +162,19 @@ def check_record(downloads: Path, found: dict[str, str], commit: str, repository
     companions = {name.removeprefix(commissioned): value for name, value in found.items()
                   if name.startswith(commissioned) and name not in (commissioned + REHEARSAL, commissioned + PACKED)}
     recorded_companions = receipt.get("commissioned_sha256")
-    # New signatures bind scan and recovery files in the receipt, including an
-    # explicit empty map when those files are absent. A receipt published before
-    # that field existed stays verifiable: the signed list still covers every file.
-    if require_companions or recorded_companions is not None:
+    # New signatures MUST bind non-empty scan and recovery files in the receipt.
+    # Legacy receipts (only when require_companions=False) remain verifiable
+    # when the field is absent; if present, it must still match exactly.
+    if require_companions:
+        if (not isinstance(recorded_companions, dict)
+                or not recorded_companions
+                or recorded_companions != companions
+                or "backend-recovery.json" not in recorded_companions
+                or not any(k.startswith("commissioned-scans/") for k in recorded_companions)
+                or not all(isinstance(name, str) and isinstance(digest, str)
+                           for name, digest in recorded_companions.items())):
+            raise Refused("commissioned file differs from the rehearsal receipt")
+    elif "commissioned_sha256" in receipt:
         if (not isinstance(recorded_companions, dict) or recorded_companions != companions
                 or not all(isinstance(name, str) and isinstance(digest, str)
                            for name, digest in recorded_companions.items())):
@@ -265,16 +289,50 @@ def check_statement(provenance: bytes, expected: Expected, sums: dict[str, str])
 
 
 class Cosign:
-    """The pinned program. Each call gets a private home and no inherited secrets."""
+    """The pinned program. Each call gets a private home, a private binary snapshot, and no inherited secrets."""
 
     def __init__(self, program: Path, trusted_root: Path | None = None):
-        if sha256(program) != COSIGN_SHA256:
-            raise Refused("unrecognised cosign executable")
-        self.program, self.trusted_root = program.resolve(), trusted_root
+        self._stage = tempfile.TemporaryDirectory(prefix="cosign-bin-")
+        stage_dir = Path(self._stage.name).resolve()
+        staged_program = stage_dir / "cosign"
+        try:
+            with os.fdopen(_open(program), "rb") as src:
+                if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+                    raise Refused("cosign executable is not a regular file")
+                digest = hashlib.sha256()
+                total = 0
+                with staged_program.open("xb") as dst:
+                    while chunk := src.read(1 << 20):
+                        total += len(chunk)
+                        if total > 512 << 20:
+                            raise Refused("cosign executable exceeds limit")
+                        digest.update(chunk)
+                        dst.write(chunk)
+            if digest.hexdigest() != COSIGN_SHA256:
+                raise Refused("unrecognised cosign executable")
+            staged_program.chmod(0o500)
+            staged_root: Path | None = None
+            if trusted_root is not None:
+                staged_root = stage_dir / "trusted_root.json"
+                staged_root.write_bytes(bounded(trusted_root, 4 << 20))
+                staged_root.chmod(0o400)
+        except Exception:
+            self._stage.cleanup()
+            raise
+        self.program, self.trusted_root = staged_program, staged_root
+
+    def close(self) -> None:
+        self._stage.cleanup()
+
+    def __enter__(self) -> Cosign:
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.close()
 
     def _check(self, command: str, identity: str, expected: Expected, *arguments: str | Path) -> None:
         # Without a trusted root, cosign fetches the current one from Sigstore.
-        root = ["--trusted-root", self.trusted_root.resolve()] if self.trusted_root else []
+        root = ["--trusted-root", self.trusted_root] if self.trusted_root else []
         keep = ("PATH", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR")
         environment = {name: os.environ[name] for name in keep if name in os.environ}
         with tempfile.TemporaryDirectory() as home:
@@ -395,13 +453,14 @@ def main() -> int:
                 stream.write(data)
             print(f"listed {data.count(10)} files built from {args.commit}")
             return 0
-        cosign, expected = Cosign(args.cosign, args.trusted_root), Expected.pinned(args.commit)
-        if args.action == "verify":
-            count = len(verify(cosign, expected, args.downloads, args.signatures))
-            print(f"verified {count} files built from {args.commit} on {BRANCH}")
-        else:
-            for name in drill(cosign, expected, args.signatures):
-                print(f"refused as expected: {name}")
+        expected = Expected.pinned(args.commit)
+        with Cosign(args.cosign, args.trusted_root) as cosign:
+            if args.action == "verify":
+                count = len(verify(cosign, expected, args.downloads, args.signatures))
+                print(f"verified {count} files built from {args.commit} on {BRANCH}")
+            else:
+                for name in drill(cosign, expected, args.signatures):
+                    print(f"refused as expected: {name}")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"signed distribution refused: {error}", file=sys.stderr)
         return 1

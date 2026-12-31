@@ -88,6 +88,7 @@ pub struct PeerIdentity {
     spiffe_id: SpiffeId,
     pod_uid: Option<PodUid>,
     certificate_thumbprint: Sha256Digest,
+    public_key: Option<tatarus_crypto::PublicKey>,
     not_before: UnixMillis,
     not_after: UnixMillis,
 }
@@ -111,6 +112,13 @@ impl PeerIdentity {
     #[must_use]
     pub fn certificate_thumbprint(&self) -> &Sha256Digest {
         &self.certificate_thumbprint
+    }
+
+    /// The validated leaf certificate's SubjectPublicKeyInfo, when its
+    /// algorithm is one [`tatarus_crypto::PublicKey`] supports.
+    #[must_use]
+    pub fn public_key(&self) -> Option<&tatarus_crypto::PublicKey> {
+        self.public_key.as_ref()
     }
 
     /// The start of the certificate's validity period.
@@ -205,10 +213,15 @@ impl PeerIdentity {
             not_after = not_after.min(ca_not_after);
         }
 
+        let public_key =
+            tatarus_crypto::PublicKey::from_spki_der(parsed.subject_public_key_info().as_ref())
+                .ok();
+
         Ok(Self {
             spiffe_id,
             pod_uid,
             certificate_thumbprint: tatarus_crypto::sha256(leaf.as_ref()),
+            public_key,
             not_before,
             not_after,
         })

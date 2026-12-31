@@ -20,7 +20,7 @@ class CommissionedDigestsTests(unittest.TestCase):
         (self.root / "backend-recovery.json").write_bytes(b'{"recovered":true}')
         scans = self.root / "commissioned-scans"
         (scans / "nested").mkdir(parents=True)
-        (scans / "z-summary.json").write_bytes(b'{"z":1}')
+        (scans / "summary.json").write_bytes(b'{"z":1}')
         (scans / "nested" / "a-scan.json").write_bytes(b'{"a":2}')
 
     def test_digests_returns_exact_hashes_in_sorted_order(self):
@@ -30,7 +30,7 @@ class CommissionedDigestsTests(unittest.TestCase):
             [
                 "backend-recovery.json",
                 "commissioned-scans/nested/a-scan.json",
-                "commissioned-scans/z-summary.json",
+                "commissioned-scans/summary.json",
             ],
         )
         self.assertEqual(
@@ -49,14 +49,12 @@ class CommissionedDigestsTests(unittest.TestCase):
         rendered = buffer.getvalue().strip()
         self.assertEqual(rendered, json.dumps(got, separators=(",", ":"), sort_keys=True))
 
-    def test_refuses_missing_recovery_or_empty_scans(self):
+    def test_refuses_missing_recovery_or_summary(self):
         (self.root / "backend-recovery.json").unlink()
         with self.assertRaises(SystemExit):
             commissioned_digests.digests(self.root)
         (self.root / "backend-recovery.json").write_bytes(b"{}")
-        for child in (self.root / "commissioned-scans").rglob("*"):
-            if child.is_file():
-                child.unlink()
+        (self.root / "commissioned-scans" / "summary.json").unlink()
         with self.assertRaises(SystemExit):
             commissioned_digests.digests(self.root)
 
@@ -75,15 +73,35 @@ class CommissionedDigestsTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             commissioned_digests.digests(self.root)
 
+    def test_refuses_oversized_file(self):
+        with mock.patch.object(commissioned_digests, "MAX_FILE_BYTES", 4):
+            with self.assertRaisesRegex(SystemExit, "bounded regular file"):
+                commissioned_digests.digests(self.root)
+
+    def test_nested_scan_reads_use_the_open_directory(self):
+        scans = self.root / "commissioned-scans"
+        original = scans / "nested"
+        replacement = self.root / "other"
+        replacement.mkdir()
+        (replacement / "a-scan.json").write_bytes(b"unrelated")
+        hash_regular = commissioned_digests._hash_regular
+
+        def move_before_read(parent, name):
+            if name == "a-scan.json":
+                original.rename(self.root / "moved")
+                original.symlink_to(replacement)
+            return hash_regular(parent, name)
+
+        with mock.patch.object(commissioned_digests, "_hash_regular", move_before_read):
+            found = commissioned_digests.digests(self.root)
+        self.assertEqual(found["commissioned-scans/nested/a-scan.json"],
+                         hashlib.sha256(b'{"a":2}').hexdigest())
+
     def test_refuses_fifo_without_blocking(self):
         fifo = self.root / "commissioned-scans" / "pipe.json"
         os.mkfifo(fifo)
         with self.assertRaises(SystemExit):
             commissioned_digests.digests(self.root)
-
-    def test_refuses_oversized_file(self):
-        with self.assertRaises(SystemExit):
-            commissioned_digests.digests(self.root, max_bytes=4)
 
 
 if __name__ == "__main__":

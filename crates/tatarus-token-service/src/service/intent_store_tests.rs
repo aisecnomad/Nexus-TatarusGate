@@ -55,6 +55,7 @@ fn offered(n: u8, record: u8, written_at: UnixMillis, deadline: UnixMillis) -> O
         backend: BackendName::parse("payments-mcp").unwrap_or_else(|error| parse(&error)),
         tool: ToolName::parse("refund.create").unwrap_or_else(|error| parse(&error)),
         record: Sha256Digest::from_bytes([record; 32]),
+        writer: None,
         written_at,
     }
 }

@@ -97,6 +97,25 @@ impl Snapshot {
                 return Err(io::Error::other("invalid stored record"));
             }
         }
+        if state.pending_arrivals.len() > super::MAX_PENDING_ARRIVALS {
+            return Err(io::Error::other("too many pending arrivals in store"));
+        }
+        for (index, pending) in state.pending_arrivals.iter().enumerate() {
+            if pending.arrived_at_subsec_ns >= 1_000_000_000
+                || state
+                    .pending_arrivals
+                    .iter()
+                    .take(index)
+                    .any(|prev| prev.attribution.operation == pending.attribution.operation)
+                || !state.journal.iter().any(|entry| {
+                    entry.evidence.operation == pending.attribution.operation
+                        && entry.evidence.request_digest == pending.attribution.request_digest
+                        && entry.record == pending.record
+                })
+            {
+                return Err(io::Error::other("invalid pending arrival in store"));
+            }
+        }
         // A leftover staging file was never committed. It must never
         // replace the published snapshot on recovery.
         match fs::remove_file(self.path.join(PENDING)) {

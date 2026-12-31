@@ -87,6 +87,7 @@ pub struct FilteredToolsList {
     era: Era,
     kept: usize,
     hidden: usize,
+    kept_names: BTreeSet<ToolName>,
 }
 
 impl std::fmt::Debug for FilteredToolsList {
@@ -116,6 +117,12 @@ impl FilteredToolsList {
     #[must_use]
     pub const fn hidden(&self) -> usize {
         self.hidden
+    }
+
+    /// The exact set of tool names kept in the filtered response.
+    #[must_use]
+    pub const fn kept_names(&self) -> &BTreeSet<ToolName> {
+        &self.kept_names
     }
 
     /// Whether the HTTP reply needs `Cache-Control: private`. True in the
@@ -168,6 +175,7 @@ pub fn filter_tools_list(
 
     let mut kept = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut kept_names = BTreeSet::new();
     let mut hidden = 0usize;
     for tool in tools {
         let Value::Object(tool) = tool else {
@@ -184,7 +192,7 @@ pub fn filter_tools_list(
             hidden = hidden.saturating_add(1);
             continue;
         };
-        if !seen.insert(name) {
+        if !seen.insert(name.clone()) {
             return Err(ToolsListError::DuplicateTool);
         }
         let rebuilt = rebuild_tool(tool)?;
@@ -198,6 +206,7 @@ pub fn filter_tools_list(
             hidden = hidden.saturating_add(1);
             continue;
         }
+        kept_names.insert(name);
         kept.push(Value::Object(rebuilt));
     }
 
@@ -221,6 +230,7 @@ pub fn filter_tools_list(
         era,
         kept: count,
         hidden,
+        kept_names,
     })
 }
 

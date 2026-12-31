@@ -1,6 +1,5 @@
 """Use the real candidate review, Git objects and SSH signatures. No OIDC or publication."""
 
-import argparse
 import base64
 import hashlib
 import json

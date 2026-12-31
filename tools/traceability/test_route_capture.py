@@ -173,7 +173,12 @@ class RouteCapture(unittest.TestCase):
         self.plan_path.write_bytes(json.dumps(self.plan).encode())
         self.pin = digest(self.plan_path.read_bytes())
         timeline = [(t, t + 1000, "ok") for t, _ in self.schedule]
-        capture, report = route.assemble(self.plan, self.pin, self.windows(timeline), self.root)
+        windows = self.windows(timeline)
+        for name, witness in windows["runs"].items():
+            witness["evidence_sha256"] = route.save(self.root / f"{name}.monitor",
+                                                    {"fixture_state": witness["unavailable"]})
+        windows_pin = route.save(self.root / "RC-10.sources", windows)
+        capture, report = route.assemble(self.plan, self.pin, windows, self.root, windows_sha256=windows_pin)
         self.assertEqual(qualify_1a.observations("RC-10", capture, self.plan["candidate"],
                                                self.root, False, "production"), report["runs"])
 

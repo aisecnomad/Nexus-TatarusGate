@@ -4,6 +4,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -63,6 +64,8 @@ class SignedDistributionTests(unittest.TestCase):
         self.write(f"{BUILD}/distribution/tatarusgate-0.1.0~pre1a.g0-linux-amd64.tar.gz", "archive")
         self.write(f"{BUILD}/chart/chart-0.1.0+build.tgz", "chart")
         self.write(f"{COMMISSIONED}/{signed.PACKED}", "commissioned")
+        self.default_scan = self.write(f"{COMMISSIONED}/commissioned-scans/summary.json", '{"clean":true}')
+        self.default_recovery = self.write(f"{COMMISSIONED}/backend-recovery.json", '{"recovered":true}')
         self.rehearsed()
         self.record()
 
@@ -74,14 +77,16 @@ class SignedDistributionTests(unittest.TestCase):
 
     def rehearsed(self, **changes):
         archive = self.downloads / COMMISSIONED / signed.PACKED
-        root = self.downloads / COMMISSIONED
-        companions = {str(path.relative_to(root)): signed.sha256(path)
-                      for path in root.rglob("*") if path.is_file()
-                      and path.name not in (signed.REHEARSAL, signed.PACKED)}
-        self.write(f"{COMMISSIONED}/{signed.REHEARSAL}",
-                   json.dumps({"source_commit": COMMIT, "success": True, "run_id": RUN,
-                               "archive_sha256": signed.sha256(archive),
-                               "commissioned_sha256": companions, **changes}))
+        payload = {"source_commit": COMMIT, "success": True, "run_id": RUN,
+                   "archive_sha256": signed.sha256(archive)}
+        if "commissioned_sha256" not in changes:
+            payload["commissioned_sha256"] = {
+                "backend-recovery.json": signed.sha256(self.default_recovery),
+                "commissioned-scans/summary.json": signed.sha256(self.default_scan),
+            }
+        elif changes["commissioned_sha256"] is None:
+            changes = {k: v for k, v in changes.items() if k != "commissioned_sha256"}
+        self.write(f"{COMMISSIONED}/{signed.REHEARSAL}", json.dumps({**payload, **changes}))
 
     def record(self, **changes):
         root = self.downloads / BUILD
@@ -159,9 +164,17 @@ class SignedDistributionTests(unittest.TestCase):
         self.rehearsed(commissioned_sha256=None)
         self.refused("commissioned file differs from the rehearsal receipt", self.stage)
         signed.stage(self.downloads, COMMIT, self.expected.repository, RUN, require_companions=False)
-
-    def test_stage_requires_the_receipt_binding_even_when_no_companion_file_is_present(self):
-        self.rehearsed(commissioned_sha256=None)
+        scan.unlink()
+        recovery.unlink()
+        self.refused("commissioned file differs from the rehearsal receipt", self.stage)
+        self.rehearsed(commissioned_sha256={})
+        self.refused("commissioned file differs from the rehearsal receipt", self.stage)
+        recovery = self.write(f"{COMMISSIONED}/backend-recovery.json", '{"recovered":true}')
+        self.rehearsed(commissioned_sha256={"backend-recovery.json": signed.sha256(recovery)})
+        self.refused("commissioned file differs from the rehearsal receipt", self.stage)
+        recovery.unlink()
+        scan = self.write(f"{COMMISSIONED}/commissioned-scans/summary.json", '{"clean":true}')
+        self.rehearsed(commissioned_sha256={"commissioned-scans/summary.json": signed.sha256(scan)})
         self.refused("commissioned file differs from the rehearsal receipt", self.stage)
 
     def test_a_build_that_differs_from_its_record_is_not_listed(self):
@@ -217,10 +230,43 @@ class SignedDistributionTests(unittest.TestCase):
     def test_missing_and_empty_artifacts_are_refused(self):
         artifact = self.downloads / COMMISSIONED
         for path in artifact.iterdir():
-            path.unlink()
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
         self.refused(f"{COMMISSIONED} is empty", self.stage)
         artifact.rmdir()
         self.refused(f"{COMMISSIONED} is missing", self.stage)
+
+    def test_commissioned_digests_refuses_unsafe_or_incomplete_inputs(self):
+        from tools.ci import commissioned_digests
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scans = root / "commissioned-scans"
+            scans.mkdir()
+            recovery = root / "backend-recovery.json"
+            recovery.write_text('{"recovered":true}')
+            with self.assertRaises(SystemExit):
+                commissioned_digests.digests(root)
+            summary = scans / "summary.json"
+            summary.write_text('{"clean":true}')
+            result = commissioned_digests.digests(root)
+            self.assertEqual(sorted(result), ["backend-recovery.json", "commissioned-scans/summary.json"])
+            link = scans / "escape.json"
+            link.symlink_to(recovery)
+            with self.assertRaises(SystemExit):
+                commissioned_digests.digests(root)
+            link.unlink()
+            fifo = scans / "pipe"
+            os.mkfifo(fifo)
+            with self.assertRaises(SystemExit):
+                commissioned_digests.digests(root)
+            fifo.unlink()
+            bad = scans / "bad name.json"
+            bad.write_text("{}")
+            with self.assertRaises(SystemExit):
+                commissioned_digests.digests(root)
 
     def test_links_special_files_and_unusual_names_are_refused(self):
         root = self.downloads / COMMISSIONED
@@ -369,6 +415,7 @@ class SignedDistributionTests(unittest.TestCase):
         self.addCleanup(os.environ.pop, "SIGNED_DISTRIBUTION_SECRET")
         repository = "aisecnomad/Nexus-TatarusGate"
         root, bundle = self.root / "trusted_root.json", self.root / "bundle"
+        root.write_bytes(b'{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1"}')
         for cosign, call, identity, rest in (
             (signed.Cosign(program), lambda c: c.signature(self.expected, self.root / "sums", bundle),
              f"https://github.com/{repository}/.github/workflows/pre-release-1a-signatures.yml@refs/heads/main",
@@ -378,18 +425,41 @@ class SignedDistributionTests(unittest.TestCase):
              ".github/workflows/generator_generic_slsa3.yml@refs/tags/v2.1.0",
              ["--bundle", str(bundle), "--type", "slsaprovenance02", "--digest", "0" * 64, "--digestAlg", "sha256"]),
         ):
+            self.addCleanup(cosign.close)
+            self.assertNotEqual(cosign.program, program.resolve())
             call(cosign)
             arguments, environment = json.loads((self.root / "log").read_text())
             with self.subTest(command=arguments[0]):
                 self.assertNotIn("SIGNED_DISTRIBUTION_SECRET", environment)
                 self.assertNotEqual(environment["HOME"], os.environ.get("HOME"))
-                offline = ["--trusted-root", str(root.resolve())] if cosign.trusted_root else []
+                offline = ["--trusted-root", str(cosign.trusted_root)] if cosign.trusted_root else []
                 self.assertEqual(arguments[1:], [
                     *offline, "--certificate-identity", identity,
                     "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
                     "--certificate-github-workflow-repository", repository,
                     "--certificate-github-workflow-ref", "refs/heads/main",
                     "--certificate-github-workflow-sha", COMMIT, *rest])
+
+        # Post-init TOCTOU defense: overwriting the source binary after Cosign()
+        # construction must not alter the private, hash-verified snapshot.
+        cosign_live = signed.Cosign(program)
+        snapshot_before = cosign_live.program.read_bytes()
+        program.write_text("#!/bin/sh\nexit 0\n")
+        self.assertNotEqual(cosign_live.program.read_bytes(), program.read_bytes())
+        self.assertEqual(cosign_live.program.read_bytes(), snapshot_before)
+        cosign_live.signature(self.expected, self.root / "sums", bundle)
+        cosign_live.close()
+
+        # Duplicate JSON keys or non-standard constants in build records are refused.
+        record_path = self.downloads / BUILD / signed.RECORD
+        valid_record = record_path.read_text()
+        for malformed in (
+            '{"source":{"repository":"other/repo","commit":"' + "0" * 40 + '"},' + valid_record[1:],
+            valid_record[:-1] + ',"extra":NaN}',
+        ):
+            record_path.write_text(malformed)
+            self.refused("not a build record", self.stage)
+        record_path.write_text(valid_record)
 
 
 class SigningWorkflowTests(unittest.TestCase):

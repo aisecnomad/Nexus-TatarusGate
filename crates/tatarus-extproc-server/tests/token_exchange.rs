@@ -58,9 +58,7 @@ use tatarus_token_service::{
     RevocationSet, TokenService,
 };
 use tatarus_tokend::mintlog::BoxFuture;
-use tatarus_tokend::{
-    EndpointParts, MintLog, MintLogUnavailable, RevocationSource, StaleRevocation, TokenEndpoint,
-};
+use tatarus_tokend::{EndpointParts, MintLog, MintLogUnavailable, TokenEndpoint};
 use tatarus_wal::statement::MintRecord;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -147,15 +145,6 @@ async fn replica_reopen_waits_for_the_last_writer_handle() {
 
 // ---- The Token Service process, in this one --------------------------------
 
-/// Nothing is revoked, and the list is fresh.
-struct NothingRevoked;
-
-impl RevocationSource for NothingRevoked {
-    fn current(&self) -> Result<Arc<RevocationSet>, StaleRevocation> {
-        Ok(Arc::new(RevocationSet::new()))
-    }
-}
-
 /// Keeps every mint record the service makes durable before it answers.
 struct MintRecords {
     log: tatarus_tokend::WalMintLog,
@@ -230,7 +219,7 @@ impl TokenServiceProcess {
             bindings,
             service,
             roots: Arc::new(world.roots.clone()),
-            revocation: Arc::new(NothingRevoked),
+            revocation: world.mint_view.clone(),
             log: records.clone(),
             key_manager: world.km.clone(),
             clock: world.clock.clone(),
@@ -242,12 +231,15 @@ impl TokenServiceProcess {
         // endpoint. Only material actually acknowledged reaches the service.
         let replicas = world.replicas.clone();
         let reader = endpoint.clone();
+        let issue_time = world.now;
         let mut intents =
             tatarus_token_service::IntentFeed::new((*world.pki.roots).clone(), common::writers());
         let feed = tokio::spawn(async move {
             loop {
                 let page = replicas.quorum_page(intents.cursor());
-                reader.apply_intent_page(&mut intents, page, NOW).unwrap();
+                reader
+                    .apply_intent_page(&mut intents, page, issue_time)
+                    .unwrap();
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });

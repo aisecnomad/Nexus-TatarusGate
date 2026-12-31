@@ -362,6 +362,142 @@ fn floor_monotonicity_blocks_quiet_weakening_and_enforces_two_signer_exceptions(
 }
 
 #[test]
+fn floor_monotonicity_rejects_cross_type_long_decimal_subsumption() {
+    let keyring = make_keyring();
+    let finance = Namespace::parse("finance").unwrap();
+    let as_of = UnixMillis(NOW_MS);
+
+    let make_backend_with_item_count = |json_type: &str| {
+        let mut backend = make_payments_backend(true);
+        backend.tools.clear();
+        let raw_tool = format!(
+            r#"{{
+                "name": "issue_refund",
+                "description": "Refund with {json_type} item_count",
+                "inputSchema": {{
+                    "type": "object",
+                    "required": ["invoice_id"],
+                    "properties": {{
+                        "invoice_id": {{ "type": "string" }},
+                        "item_count": {{ "type": "{json_type}" }}
+                    }}
+                }}
+            }}"#
+        );
+        let val = parse(raw_tool.as_bytes(), &Limits::DEFAULT).unwrap();
+        let pin = pin_tool_definition(&val).unwrap();
+        backend.tools.push(ToolEntry::new(
+            ToolName::parse("issue_refund").unwrap(),
+            val,
+            pin,
+            ScopeName::parse("payments:refund").unwrap(),
+        ));
+        backend
+    };
+
+    // Retype `item_count` from `number` (`decimal`, 10^-4-scaled) to `integer` (`Long`).
+    // `decimal("0.0600")` has scaled value `600`, which previously compared `>= 500`
+    // against raw `Long(500)` and silently allowed an 8,333x floor weakening.
+    let prev_backend = make_backend_with_item_count("number");
+    let prev_schema = generate_policy_schema_from_backends(&[&prev_backend]).unwrap();
+    let next_backend = make_backend_with_item_count("integer");
+    let next_schema = generate_policy_schema_from_backends(&[&next_backend]).unwrap();
+    let next_inventory = TeamInventory::from_owned_backends([(finance.clone(), next_backend)]);
+
+    let prev_floor = r#"
+        @id("hold-small-decimal")
+        @effect("require_approval")
+        @approvers("group:finance-leads")
+        @rota("finance-oncall")
+        @approver_count("2")
+        @code_mode("entry")
+        forbid (principal, action, resource)
+        when {
+            if context.input has item_count then
+                context.input.item_count.greaterThan(decimal("0.0600"))
+            else
+                true
+        }
+        unless { context.approved_rules.contains("platform::hold-small-decimal") };
+    "#;
+
+    let next_floor = r#"
+        @id("hold-small-decimal")
+        @effect("require_approval")
+        @approvers("group:finance-leads")
+        @rota("finance-oncall")
+        @approver_count("2")
+        @code_mode("entry")
+        forbid (principal, action, resource)
+        when {
+            if context.input has item_count then
+                context.input.item_count > 500
+            else
+                true
+        }
+        unless { context.approved_rules.contains("platform::hold-small-decimal") };
+    "#;
+
+    let team_cedar = r#"
+        @id("allow-refund")
+        permit (principal, action, resource)
+        when {
+            principal.namespace == "finance" &&
+            resource.namespace == "finance"
+        };
+    "#;
+
+    let two_signers: [&dyn Signer; 2] = [&keyring.alice, &keyring.bob];
+    let err = sign_platform_bundle(SignPlatformRequest {
+        trust_domain: keyring.trust_domain.clone(),
+        version: BundleVersion(2),
+        schema: &next_schema,
+        floor_cedar: next_floor.to_owned(),
+        teams: vec![TeamBundleEntry {
+            namespace: finance.clone(),
+            cedar: team_cedar.to_owned(),
+        }],
+        previous_floor: Some((prev_floor, &prev_schema)),
+        floor_exceptions: Vec::new(),
+        inventory: &next_inventory,
+        recorded_corpus: &[],
+        roots: &keyring.roots,
+        signers: &two_signers,
+        as_of,
+    })
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            tatarus_pap::BundleSignError::Proof(ProofError::FloorMonotonicityViolation(_))
+        ),
+        "expected FloorMonotonicityViolation, got {err:?}"
+    );
+
+    // Naming the explicit exception with two distinct policy signers succeeds.
+    let (_env, report, signers) = sign_platform_bundle(SignPlatformRequest {
+        trust_domain: keyring.trust_domain,
+        version: BundleVersion(2),
+        schema: &next_schema,
+        floor_cedar: next_floor.to_owned(),
+        teams: vec![TeamBundleEntry {
+            namespace: finance,
+            cedar: team_cedar.to_owned(),
+        }],
+        previous_floor: Some((prev_floor, &prev_schema)),
+        floor_exceptions: vec![RuleId::parse("platform::hold-small-decimal").unwrap()],
+        inventory: &next_inventory,
+        recorded_corpus: &[],
+        roots: &keyring.roots,
+        signers: &two_signers,
+        as_of,
+    })
+    .unwrap();
+    assert!(report.floor_monotonicity_proved);
+    assert_eq!(signers.len(), 2);
+}
+
+#[test]
 fn non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold() {
     let keyring = make_keyring();
     let finance = Namespace::parse("finance").unwrap();
@@ -414,13 +550,39 @@ fn non_skippable_forbids_currency_pairing_velocity_limits_and_lint_hold() {
         Err(ProofError::UnqualifiedAmountWithoutCurrency { .. })
     ));
 
-    let qualified_with_iso = r#"
-        @id("eur-amount")
+    // Flat `&&` with `else true` fails open when `currency` is omitted and `amount <= 100`.
+    let flat_else_true_bypass = r#"
+        @id("eur-amount-bypass")
         forbid (principal, action, resource)
         when {
             resource.namespace == "finance" &&
             (if context.input has currency then context.input.currency == "EUR" else true) &&
             (if context.input has amount then context.input.amount.greaterThan(decimal("100.0000")) else true)
+        };
+    "#;
+    assert!(matches!(
+        prove_team_bundle(
+            &keyring.trust_domain,
+            &finance,
+            BundleVersion(1),
+            &schema,
+            flat_else_true_bypass,
+            &inv_with_vel,
+        ),
+        Err(ProofError::UnqualifiedAmountWithoutCurrency { .. })
+    ));
+
+    // Properly nested: omitting `currency` unconditionally fires `forbid`, while
+    // present `currency` requires ISO "EUR" before evaluating the `amount` threshold.
+    let qualified_with_iso = r#"
+        @id("eur-amount")
+        forbid (principal, action, resource)
+        when {
+            resource.namespace == "finance" &&
+            (if context.input has currency then (
+                context.input.currency == "EUR" &&
+                (if context.input has amount then context.input.amount.greaterThan(decimal("100.0000")) else true)
+            ) else true)
         };
     "#;
     prove_team_bundle(

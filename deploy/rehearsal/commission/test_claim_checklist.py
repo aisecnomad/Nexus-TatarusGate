@@ -36,7 +36,9 @@ class CheckerChecklist(unittest.TestCase):
                     if claim == "RC-6":
                         day = fixtures.day(candidate, 60_000, 60)
                         capture["observations"].update(
-                            start_ms=60_000, profile=PROFILE, days=[fixtures.write(root / "RC-6.00", day)])
+                            start_ms=60_000, profile=PROFILE, days=[fixtures.write(root / "RC-6.00", day)],
+                            boundary_receipt=fixtures.boundary_receipt(candidate, 60_000, PROFILE))
+                        capture["observations"].pop("renewals_sha256", None)
                 pin = fixtures.write(source, capture)
                 staged = stage_claim(root, candidate, claim, source, pin,
                                      deployment=root / "deployment", image_inventory=root / "images")

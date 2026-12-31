@@ -213,8 +213,9 @@ struct ServeArgs {
     #[arg(long = "write-ceremony-caller", requires = "write_authority_listen")]
     write_ceremony_caller: Vec<String>,
     /// Isolated engineering only. Share process authority with the Token
-    /// Service for one supervised annotation. Both listeners default to
-    /// loopback-only admission unless the test Pod listener is enabled.
+    /// Service for one supervised annotation. Use an absolute private
+    /// directory path. Both listeners default to loopback-only admission
+    /// unless the test Pod listener is enabled.
     #[arg(long, requires_all = ["annotation_authority", "refresh_working_certificates",
         "envoy_client_certificate_chain", "envoy_client_private_key", "security_adapters"],
         conflicts_with = "evaluation_adapters")]
@@ -589,8 +590,12 @@ async fn run(args: ServeArgs) -> Result<()> {
     }
     let write_authority = if let Some(listen) = args.write_authority_listen {
         ensure!(
-            listen != args.listen,
-            "--write-authority-listen must be distinct from --listen"
+            !listen.ip().is_multicast(),
+            "--write-authority-listen must not be a multicast address"
+        );
+        ensure!(
+            listen != args.listen && (listen.port() == 0 || listen.port() != args.listen.port()),
+            "--write-authority-listen must use a port distinct from --listen"
         );
         let desk_raw = args
             .approval_desk_address
@@ -601,13 +606,21 @@ async fn run(args: ServeArgs) -> Result<()> {
             approval_desk_address != token_service_address,
             "--approval-desk-address must be distinct from --token-service-address"
         );
-        let relying_party = tatarus_approval::RelyingParty::new(
-            args.approval_origin
-                .as_deref()
-                .context("--approval-origin")?,
-            args.approval_rp_id.as_deref().context("--approval-rp-id")?,
-        )
-        .context("--approval-origin and --approval-rp-id")?;
+        let approval_origin = args
+            .approval_origin
+            .as_deref()
+            .context("--approval-origin")?;
+        let approval_rp_id = args.approval_rp_id.as_deref().context("--approval-rp-id")?;
+        let relying_party = tatarus_approval::RelyingParty::new(approval_origin, approval_rp_id)
+            .context("--approval-origin and --approval-rp-id")?;
+        let origin_host = approval_origin
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split(':').next())
+            .unwrap_or("");
+        ensure!(
+            origin_host == relying_party.rp_id(),
+            "--approval-rp-id must equal the --approval-origin host (APR-014)"
+        );
         let self_id = identity.current().spiffe_id().clone();
         let sender_id = exchange_identity.current().spiffe_id().clone();
         let parse_callers = |values: &[String], flag: &str| -> Result<BTreeSet<SpiffeId>> {
@@ -631,7 +644,10 @@ async fn run(args: ServeArgs) -> Result<()> {
                     !envoys.contains(&id),
                     "{flag} {id} must not be an Envoy identity"
                 );
-                set.insert(id);
+                ensure!(
+                    set.insert(id.clone()),
+                    "duplicate SPIFFE ID in {flag}: {id}"
+                );
             }
             Ok(set)
         };
