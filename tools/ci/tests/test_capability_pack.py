@@ -369,9 +369,12 @@ class CapabilityPackTests(unittest.TestCase):
     def test_candidate_postgres_scratch_is_private_scoped_and_removed_on_failure(self):
         with tempfile.TemporaryDirectory() as work:
             env = dict(TMPDIR="original", TATARUS_FIPS_PG_TMPDIR=work)
-            for package, target in (("tatarus-governance", "postgres"),
-                                    ("tatarus-state-store", "live_taint")):
-                case = next(c for c in pack.REQUIRED if c[:2] == (package, target))
+            self.assertIn(pack.POSTGRES_REPLAY_CASE, pack.REQUIRED)
+            for case in (
+                next(c for c in pack.REQUIRED if c[:2] == ("tatarus-governance", "postgres")),
+                next(c for c in pack.REQUIRED if c[:2] == ("tatarus-state-store", "live_taint")),
+                pack.POSTGRES_REPLAY_CASE,
+            ):
                 with self.assertRaisesRegex(RuntimeError, "test failure"):
                     with pack.case_environment(case, env, run=True, measurements=False) as child:
                         scratch = Path(child["TMPDIR"])
@@ -380,11 +383,15 @@ class CapabilityPackTests(unittest.TestCase):
                         raise RuntimeError("test failure")
                 self.assertFalse(scratch.exists())
                 self.assertEqual(env["TMPDIR"], "original")
+                unconfigured = {"TMPDIR": "original"}
+                with pack.case_environment(case, unconfigured, run=True, measurements=False) as child:
+                    self.assertEqual(child, unconfigured)
                 for run, measurements in ((True, True), (False, False)):
                     with pack.case_environment(case, env, run=run, measurements=measurements) as child:
                         self.assertEqual(child, env)
-            with pack.case_environment(MEDIA_CASE, env, run=True, measurements=False) as child:
-                self.assertEqual(child, env)
+            for unrelated in (MEDIA_CASE, ("tatarus-tokend", None, "another_test")):
+                with pack.case_environment(unrelated, env, run=True, measurements=False) as child:
+                    self.assertEqual(child, env)
 
     def test_vault_database_stops_on_failure_without_exporting_the_url(self):
         env = {}

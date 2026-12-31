@@ -115,6 +115,11 @@ ENVOY_LIVE = (
 )
 
 MEDIA_CASE = ("tatarus-inspection", "media", "inspected_media_uses_the_real_conversion_executable")
+POSTGRES_REPLAY_CASE = (
+    "tatarus-tokend",
+    None,
+    "replay::replicated::postgres_nonce_survives_writer_restart_and_refuses_lost_session",
+)
 BACKEND_CASE = ("tatarus-connector", "engineering_backend", "approved_read_over_private_socket")
 LOOPBACK_CASE = ("tatarus-extproc-server", "token_exchange", "live::timing::measure_loopback_reads")
 MEDIA_FILES = tuple(
@@ -227,11 +232,7 @@ REQUIRED = (
         "live_taint",
         "media::mismatched_late_and_unacknowledged_recordings_never_release",
     ),
-    (
-        "tatarus-tokend",
-        None,
-        "replay::replicated::postgres_nonce_survives_writer_restart_and_refuses_lost_session",
-    ),
+    POSTGRES_REPLAY_CASE,
 )
 
 
@@ -486,9 +487,10 @@ def case_environment(
     if run and target == "live_vault" and name in VAULT_DATABASE_TESTS:
         with vault_database(environment) as env:
             yield env
-    elif run and not measurements and scratch and (package, target) in {
-        ("tatarus-governance", "postgres"), ("tatarus-state-store", "live_taint"),
-    }:
+    elif run and not measurements and scratch and (
+        case == POSTGRES_REPLAY_CASE
+        or (package, target) in {("tatarus-governance", "postgres"), ("tatarus-state-store", "live_taint")}
+    ):
         # Keep the production I/O budgets and PostgreSQL settings. These functional
         # checks cover process restarts and failover, not host power loss.
         with tempfile.TemporaryDirectory(dir=scratch, prefix="tatarus-pg-") as private:
