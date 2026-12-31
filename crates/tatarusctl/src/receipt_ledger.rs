@@ -33,7 +33,7 @@ use http::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
-use rustix::fs::{Mode, OFlags, open};
+use rustix::fs::{AtFlags, Mode, OFlags, open, openat, unlinkat};
 use serde::{Deserialize, Serialize};
 use tatarus_audit_ledger::{
     AuditLedger, CheckpointPayload, NodeInstanceId, NodeRegistrationUndo, NodeStreamState,
@@ -1274,14 +1274,39 @@ fn run_export(args: ExportArgs) -> Result<()> {
     let own_uid = PeerCredPolicy::current_process()?.uid;
     let roots = load_pinned_trust_roots(&args.trust_roots, &args.trust_roots_sha256)?;
     let now = SystemClock.now();
-    let nofollow = i32::try_from(OFlags::NOFOLLOW.bits())?;
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(nofollow)
-        .open(&args.output)
-        .with_context(|| format!("create {}", args.output.display()))?;
+    let raw_output = args.output.as_os_str().as_encoded_bytes();
+    let file_name = match args.output.components().next_back() {
+        Some(Component::Normal(name))
+            if args.output.file_name() == Some(name)
+                && !raw_output.ends_with(b"/")
+                && !raw_output.ends_with(b"/.") =>
+        {
+            name
+        }
+        _ => bail!("export output path must name a file"),
+    };
+    let parent = args
+        .output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_dir = File::from(
+        open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("open export parent {}", parent.display()))?,
+    );
+    let file = File::from(
+        openat(
+            &parent_dir,
+            file_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .with_context(|| format!("create {}", args.output.display()))?,
+    );
 
     let outcome = (|| -> Result<u64> {
         let mut writer = BoundedWriter {
@@ -1328,9 +1353,7 @@ fn run_export(args: ExportArgs) -> Result<()> {
             .into_inner()
             .map_err(|err| anyhow::anyhow!("flush export writer: {}", err.error()))?;
         file.sync_all()?;
-        if let Some(parent) = args.output.parent().filter(|p| !p.as_os_str().is_empty()) {
-            File::open(parent)?.sync_all()?;
-        }
+        parent_dir.sync_all()?;
         Ok(exported)
     })();
 
@@ -1343,7 +1366,7 @@ fn run_export(args: ExportArgs) -> Result<()> {
             Ok(())
         }
         Err(err) => {
-            let _removed = fs::remove_file(&args.output);
+            let _removed = unlinkat(&parent_dir, file_name, AtFlags::empty());
             Err(err)
         }
     }
@@ -2018,6 +2041,62 @@ mod tests {
         assert_eq!(arr[1]["kind"], "receipt");
         assert_eq!(arr[2]["kind"], "receipt");
         assert_eq!(arr[3]["kind"], "receipt");
+
+        // Adversarial: symlinked export parent directory is refused before creating any file.
+        let real_export_dir = dir.path().join("real-export");
+        fs::create_dir(&real_export_dir).unwrap();
+        let sym_export_dir = dir.path().join("sym-export");
+        std::os::unix::fs::symlink(&real_export_dir, &sym_export_dir).unwrap();
+        assert!(
+            run_export(ExportArgs {
+                state_dir: state_dir.clone(),
+                trust_roots: roots_path.clone(),
+                trust_roots_sha256: roots_sha.clone(),
+                ledger_identity: fix.ledger_id.clone(),
+                output: sym_export_dir.join("out.json"),
+                max_bytes: DEFAULT_MAX_LEDGER_BYTES,
+                max_events: DEFAULT_MAX_EXPORT_EVENTS,
+                max_export_bytes: DEFAULT_MAX_EXPORT_BYTES,
+            })
+            .is_err()
+        );
+        assert!(!real_export_dir.join("out.json").exists());
+
+        // Adversarial: non-file output paths are refused.
+        for bad_output in [
+            dir.path().join("nested").join("."),
+            dir.path().join("nested").join(".."),
+        ] {
+            assert!(
+                run_export(ExportArgs {
+                    state_dir: state_dir.clone(),
+                    trust_roots: roots_path.clone(),
+                    trust_roots_sha256: roots_sha.clone(),
+                    ledger_identity: fix.ledger_id.clone(),
+                    output: bad_output,
+                    max_bytes: DEFAULT_MAX_LEDGER_BYTES,
+                    max_events: DEFAULT_MAX_EXPORT_EVENTS,
+                    max_export_bytes: DEFAULT_MAX_EXPORT_BYTES,
+                })
+                .is_err()
+            );
+        }
+
+        // Adversarial: existing output file is refused and preserved untouched.
+        assert!(
+            run_export(ExportArgs {
+                state_dir: state_dir.clone(),
+                trust_roots: roots_path.clone(),
+                trust_roots_sha256: roots_sha.clone(),
+                ledger_identity: fix.ledger_id.clone(),
+                output: export_path.clone(),
+                max_bytes: DEFAULT_MAX_LEDGER_BYTES,
+                max_events: DEFAULT_MAX_EXPORT_EVENTS,
+                max_export_bytes: DEFAULT_MAX_EXPORT_BYTES,
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&export_path).unwrap(), raw_export);
 
         // 9. Adversarial: loose permissions (0644) on ledger.v1.jsonl fail closed.
         use std::os::unix::fs::PermissionsExt;
