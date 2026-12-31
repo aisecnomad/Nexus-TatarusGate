@@ -730,6 +730,54 @@ fn the_binary_refuses_to_start_without_security_adapters_or_the_evaluation_escap
 }
 
 #[test]
+fn armed_security_adapters_require_persistent_accounting_before_loading_the_adapters() {
+    let files = Files::new();
+    let mut command = files.serve_without_adapters(NOWHERE);
+    command
+        .arg("--security-adapters")
+        .arg(files.path("not-loaded.json"));
+    let (succeeded, said) = Running::start(command).exit();
+    assert!(!succeeded, "{said}");
+    assert!(
+        said.contains("--security-adapters requires --accounting-dir"),
+        "{said}"
+    );
+    assert!(!said.contains("serving on"), "{said}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_binary_initializes_accounting_once_and_resumes_the_same_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let files = Files::new();
+    let directory = files.path("accounting");
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for initialize in [true, false] {
+        let mut command = files.serve(NOWHERE);
+        command.arg("--accounting-dir").arg(&directory);
+        if initialize {
+            command.arg("--initialize-accounting");
+        }
+        let mut node = Running::start(command);
+        node.wait_for("serving on ");
+        node.signal(Signal::TERM);
+        let (succeeded, said) = node.exit();
+        assert!(succeeded, "{said}");
+        assert!(directory.join("accounting.json").is_file());
+    }
+    let mut reset = files.serve(NOWHERE);
+    reset
+        .arg("--accounting-dir")
+        .arg(directory)
+        .arg("--initialize-accounting");
+    let (succeeded, said) = Running::start(reset).exit();
+    assert!(!succeeded, "{said}");
+    assert!(said.contains("already initialized or in use"), "{said}");
+    assert!(!said.contains("serving on "), "{said}");
+}
+
+#[test]
 fn adapter_names_must_resolve_before_any_adapter_starts() {
     use common::deployment::{AGENT_NAME, CONNECTOR_NAME, ROUTE};
     use serde_json::json;
@@ -800,7 +848,9 @@ fn adapter_names_must_resolve_before_any_adapter_starts() {
         let mut command = files.serve_without_adapters(NOWHERE);
         command
             .arg("--security-adapters")
-            .arg(files.path("security.json"));
+            .arg(files.path("security.json"))
+            .arg("--accounting-dir")
+            .arg(files.path("unused-accounting"));
         let (succeeded, said) = Running::start(command).exit();
         assert!(!succeeded, "{said}");
         assert!(said.contains(expected), "{said}");
@@ -823,7 +873,9 @@ fn adapter_names_must_resolve_before_any_adapter_starts() {
     let mut command = files.serve_without_adapters(NOWHERE);
     command
         .arg("--security-adapters")
-        .arg(files.path("security.json"));
+        .arg(files.path("security.json"))
+        .arg("--accounting-dir")
+        .arg(files.path("unused-accounting"));
     let (succeeded, said) = Running::start(command).exit();
     assert!(!succeeded, "{said}");
     assert!(

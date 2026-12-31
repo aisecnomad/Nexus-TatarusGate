@@ -64,14 +64,14 @@ def envoy_manifest(reference, path):
     return platform_manifest("Envoy", reference, path)
 
 
-def containers(services, envoy):
+def containers(services, envoy, *, opa=None):
     """The containers of deploy/helm/tatarusgate that a qualified deployment runs, with their images.
 
     A cluster is qualified against this list, by workload. It leaves out the approval verifier and the
     scheduled reconciliation, which such a deployment keeps off. tools/helm/test_chart.py compares it
     with the rendered chart, so a build whose chart has any other container fails.
     """
-    return {
+    result = {
         "gateway": {"stage-gateway": services, "gateway": envoy},
         "processor": {"stage-inputs": services, "processor": services},
         "connector": {"stage-inputs": services, "stage-backend": services, "connector": services, "backend": services},
@@ -79,6 +79,10 @@ def containers(services, envoy):
         "revocation": {"stage-inputs": services, "revocation": services},
         **{f"wal-{replica}": {"stage-inputs": services, "wal": services} for replica in range(3)},
     }
+    if opa is not None:
+        result["processor"].update({"stage-opa": services, "stage-ledger": services,
+                                    "opa": opa, "ledger": services})
+    return result
 
 
 def adapter_containers(services, opa):
@@ -161,7 +165,16 @@ def main():
     parser.add_argument("--envoy-index", type=Path, required=True, help="raw bytes of that image index")
     parser.add_argument("--opa-image", required=True, help="images.opa of the packaged chart")
     parser.add_argument("--opa-index", type=Path, required=True, help="raw bytes of that OPA image index")
+    parser.add_argument(
+        "--security-sidecars-opa-image",
+        help="independently verified digest-pinned image for the opt-in security sidecars",
+    )
     args = parser.parse_args()
+    if args.security_sidecars_opa_image is not None and (
+        not re.fullmatch(r"[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}", args.security_sidecars_opa_image)
+        or args.security_sidecars_opa_image.endswith("0" * 64)
+    ):
+        parser.error("OPA requires an independently verified non-placeholder image digest")
     for revision in (args.binary_source, args.packaging_source):
         if not re.fullmatch("[a-f0-9]{40}", revision):
             parser.error("source revisions must be full Git commit IDs")
@@ -205,9 +218,10 @@ def main():
         if programs(archive, image_manifest["layers"]) != build["sha256"]:
             raise ValueError("the image does not hold exactly the programs of this build")
     image = f"ghcr.io/aisecnomad/tatarusgate@{digest}"
-    (root / "image-values.yaml").write_text(
-        f"images:\n  services: {image}\n  envoy: {envoy}\n  opa: {opa}\n"
-    )
+    image_values = f"images:\n  services: {image}\n  envoy: {envoy}\n  opa: {opa}\n"
+    if args.security_sidecars_opa_image is not None:
+        image_values += f"securitySidecars:\n  enabled: true\n  opaImage: {args.security_sidecars_opa_image}\n"
+    (root / "image-values.yaml").write_text(image_values)
     files["image-values.yaml"] = artifact(root / "image-values.yaml")
     manifest = {
         "version": VERSION, "scope": "engineering", "release_authorized": False,
@@ -215,7 +229,7 @@ def main():
         "binary_source_commit": args.binary_source, "packaging_source_commit": args.packaging_source,
         "oci_image": image, "image_config_digest": config_digest, "programs": build["sha256"],
         "envoy_index": args.envoy_image, "opa_index": args.opa_image, "opa_image": opa,
-        "containers": containers(image, envoy),
+        "containers": containers(image, envoy, opa=args.security_sidecars_opa_image),
         "security_adapter_containers": adapter_containers(image, opa),
         "base_image": labels.get("org.opencontainers.image.base.name", ""),
         "floor_sha256": build["asset_sha256"]["share/tatarusgate/policy/release-1a.cedar"],

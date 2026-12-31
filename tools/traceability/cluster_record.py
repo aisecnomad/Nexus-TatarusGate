@@ -45,6 +45,7 @@ COMMANDS = {
     "processor": ("/usr/local/bin/tatarus-extproc-server", "serve"),
     "opa": ("/opa", "run"),
     "receipt-ledger": ("/usr/local/bin/tatarusctl", "receipt-ledger"),
+    "ledger": ("/usr/local/bin/tatarus-extproc-server", "audit-ledger"),
     "connector": ("/usr/local/bin/tatarus-connector", "serve"),
     "backend": ("/usr/local/bin/tatarus-connector", "backend"),
     "tokend": ("/usr/local/bin/tatarus-tokend", "serve"),
@@ -263,15 +264,30 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
         args = []
     if image["command"] != [binary] or args[:1] != [first]:
         refusals.append(f"{name}/{container} is not started with the chart's command")
-    if container == "opa" and args != [
-        "run",
-        "--server",
-        "--addr=unix:///run/opa/private/opa.sock",
-        "--unix-socket-perm=660",
-        "--skip-version-check",
-        "/run/opa/policy",
-    ]:
-        refusals.append(f"{name}/opa passes unexpected arguments")
+    uses_security_sidecars = "ledger" in deployment.containers.get("processor", {})
+    if container == "opa":
+        if uses_security_sidecars:
+            if args != [
+                "run",
+                "--server",
+                "--disable-telemetry",
+                "--addr=unix:///run/opa/private/opa.sock",
+                "--unix-socket-perm=0660",
+                "--config-file=/run/tatarus/config/opa.yaml",
+                "/run/tatarus/config/policy.rego",
+            ]:
+                refusals.append("OPA does not use the chart's pinned local-only command")
+        elif args != [
+            "run",
+            "--server",
+            "--addr=unix:///run/opa/private/opa.sock",
+            "--unix-socket-perm=660",
+            "--skip-version-check",
+            "/run/opa/policy",
+        ]:
+            refusals.append(f"{name}/opa passes unexpected arguments")
+    if container == "ledger" and args != ["audit-ledger", "serve", "--config", "/run/tatarus/config/ledger.json"]:
+        refusals.append("ledger does not use the chart's exact receiver command")
     if container == "receipt-ledger":
         expected_flags = {
             "--socket",
@@ -292,6 +308,8 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
         ):
             refusals.append(f"{name}/receipt-ledger passes unexpected arguments")
     flags = {arg.partition("=")[0] for arg in args}
+    if "--initialize-accounting" in flags:
+        refusals.append("accounting initialization must finish before collecting deployment evidence")
     if flags & TEST_OPTIONS and not (qualification == profile.TEST_ENVIRONMENT
                                      and container == "processor" and deployment.adapters and PILOT in flags):
         refusals.append(f"{name}/{container} uses approval pilot options outside an armed test environment")

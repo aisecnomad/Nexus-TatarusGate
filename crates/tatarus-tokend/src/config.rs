@@ -52,7 +52,10 @@ use tatarus_net::{
 };
 use tatarus_registry::Registry;
 use tatarus_revocation_api::DistributionClient;
-use tatarus_revocation_state::{local_file, revocation::Replica};
+use tatarus_revocation_state::{
+    local_file,
+    revocation::{JournalBudget, Replica},
+};
 use tatarus_token_service::{SignedEntryCatalog, TokenService};
 use tatarus_trust::{NodeChain, Role, TrustRoots, VersionGuard};
 use tatarus_wal::{
@@ -250,6 +253,9 @@ struct RevocationFiles {
     /// The 32-byte Ed25519 public key that signs freshness heartbeats. It must differ from
     /// `entry_key`, which the replica enforces.
     freshness_key: PathBuf,
+    /// Explicit retained history plan; omitted plans retain the legacy 10,000 limit.
+    #[serde(default)]
+    journal_budget: JournalBudget,
 }
 
 /// Which Receipt WAL records the Token Service may learn dispatch intents from.
@@ -587,6 +593,7 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
+        self.revocation.journal_budget.validate()?;
         let timeout = self
             .request_timeout_ms
             .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS);
@@ -717,7 +724,11 @@ impl Config {
     ) -> Result<tatarus_trust::ObservedVersions> {
         let observed = VersionGuard::observe(&self.state_dir.join(VERSION_STATE))
             .context("read the durable version state")?;
-        Replica::check_stream(&self.revocation.cluster, &observed)?;
+        Replica::check_stream_with_budget(
+            &self.revocation.cluster,
+            &observed,
+            self.revocation.journal_budget,
+        )?;
         observed
             .would_accept(
                 CATALOG_KIND,
@@ -770,10 +781,12 @@ impl Config {
         let now = SystemClock.now();
         let (roots, catalog) = self.signed_inputs(now, false)?;
         let observed = self.check_versions(&roots, &catalog)?;
-        Replica::new(
+        Replica::with_checkpoint_and_budget(
             &self.revocation.cluster,
             read_public_key(&self.revocation.entry_key)?,
             read_public_key(&self.revocation.freshness_key)?,
+            None,
+            self.revocation.journal_budget,
         )?;
         self.open_keys()?;
         let node = self.node_signer(&roots, now)?;
@@ -861,11 +874,12 @@ impl Config {
             None => None,
         };
         let versions = Arc::new(versions);
-        let replica = Replica::retained(
+        let replica = Replica::retained_with_budget(
             &self.revocation.cluster,
             read_public_key(&self.revocation.entry_key)?,
             read_public_key(&self.revocation.freshness_key)?,
             Arc::clone(&versions),
+            self.revocation.journal_budget,
         )
         .context("start the revocation replica")?;
         versions
@@ -1365,6 +1379,21 @@ mod tests {
     use tatarus_wal::ReplicationMode;
 
     use super::*;
+
+    #[test]
+    fn revocation_history_defaults_and_explicit_plans_use_the_same_validation() {
+        let value = json!({"host":"127.0.0.1","port":8443,"authority":"spiffe://prod.example/revocation",
+            "cluster":"production","entry_key":"/entry","freshness_key":"/freshness"});
+        let legacy: RevocationFiles = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(legacy.journal_budget, JournalBudget::DEFAULT);
+        let mut planned = value;
+        planned["journal_budget"] = json!({"max_entries":45200,"reserved_bytes":370278400});
+        let files: RevocationFiles = serde_json::from_value(planned.clone()).unwrap();
+        assert_eq!(files.journal_budget.validate().unwrap().max_entries, 45_200);
+        planned["journal_budget"]["reserved_bytes"] = json!(8192);
+        let files: RevocationFiles = serde_json::from_value(planned).unwrap();
+        assert!(files.journal_budget.validate().is_err());
+    }
 
     fn wal(replicas: usize, quorum: Option<usize>) -> WalFiles {
         let peers: Vec<_> = (0..replicas)

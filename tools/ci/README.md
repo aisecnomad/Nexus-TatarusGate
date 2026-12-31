@@ -19,11 +19,33 @@ Branch protection for `main` requires the **Verified CI** aggregate job in [`ver
 | `traceability` | when `docs/traceability/requirements` or `tools/traceability` exists | the requirements register validates; `coverage.md` is current; the tools' own tests. PyYAML from `requirements-traceability.txt` (hash-locked). The evidence check, which asks cargo to list each named test, runs in the `rust` lane after the test build |
 | `fork` | when `tools/ci/agentgateway` exists | replays `tools/ci/agentgateway/compatibility.patch` cleanly onto the pinned `agentgateway` base (`rehearse.sh`) and verifies the patched workspace |
 | `fuzz-smoke` | when `fuzz/Cargo.toml` exists | invokes the reusable [fuzz workflow](../../.github/workflows/fuzz.yml) for 10 seconds per target across six parse targets, using its pinned nightly toolchain, cargo-fuzz version and resource limits; the aggregate requires success |
-| `verified-ci` | always | the three repository-wide jobs succeeded and no lane failed (a lane may only be skipped because its directory is absent) |
+| `coverage` | when a root `Cargo.toml` exists, except proven prose-only or identical PR inputs | invokes the reusable [coverage workflow](../../.github/workflows/coverage.yml); the locked, instrumented workspace must meet the reviewed line-coverage floor |
+| `verified-ci` | always | the three repository-wide jobs succeeded and no lane failed; absent lanes and proven unchanged coverage or distribution inputs may skip |
 
 Also runs weekly (Monday 05:23 UTC) for cargo-deny advisories.
 
 The separate fuzz workflow retains its 60-second PR and 300-second weekly budgets per target. See the [fuzz guide](../../fuzz/README.md) for running or extending a campaign.
+
+### Required coverage
+
+Coverage runs once through Verified CI for source and dependency pull requests,
+merge groups and pushes. It uses the existing pinned compiler and
+`cargo-llvm-cov`, a separate runner with a 150-minute cap, and the reviewed
+87.54% baseline with its 0.5 percentage-point tolerance. It does not update that
+baseline automatically. A failed or cancelled measurement fails Verified CI.
+The standalone coverage workflow retains its manual and Wednesday schedules.
+New PR pushes cancel their superseded measurements; each merged main commit
+retains its own measurement.
+
+The selector compares committed trees, not working-tree files or a list of
+known source extensions. Every unknown path requires coverage, including SDKs,
+contracts, fixtures, workflow files and documentation outside four named root
+prose files. Only identical trees or changes confined to regular-file
+`README.md`, `CONTRIBUTING.md`, `SECURITY.md` and `CODE_OF_CONDUCT.md` can skip.
+For a pull request or merge group, the selector runs from the trusted base
+checkout. Candidate edits to the selector cannot select their own skip. When
+the base does not yet contain the selector, or a comparison is unavailable,
+coverage runs. Pushes, schedules and manual runs always measure.
 
 `rust-workspace.yml` and `supply-chain.yml` are retired — every gate they held now runs here:
 

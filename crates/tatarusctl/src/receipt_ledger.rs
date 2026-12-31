@@ -818,8 +818,14 @@ impl StoreState {
         // Sync the directory entry before writing bytes so a directory fsync
         // failure can never leave seq 1 on disk while self.bytes remains 0.
         if !self.dir_synced {
-            File::open(&self.dir_path)
-                .and_then(|dir| dir.sync_all())
+            let dir_fd = open(
+                &self.dir_path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            File::from(dir_fd)
+                .sync_all()
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             self.dir_synced = true;
         }
@@ -1274,6 +1280,20 @@ fn run_export(args: ExportArgs) -> Result<()> {
     let own_uid = PeerCredPolicy::current_process()?.uid;
     let roots = load_pinned_trust_roots(&args.trust_roots, &args.trust_roots_sha256)?;
     let now = SystemClock.now();
+    let parent_dir = args
+        .output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|parent| {
+            open(
+                parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map(File::from)
+            .with_context(|| format!("open export parent {}", parent.display()))
+        })
+        .transpose()?;
     let nofollow = i32::try_from(OFlags::NOFOLLOW.bits())?;
     let file = OpenOptions::new()
         .write(true)
@@ -1328,8 +1348,8 @@ fn run_export(args: ExportArgs) -> Result<()> {
             .into_inner()
             .map_err(|err| anyhow::anyhow!("flush export writer: {}", err.error()))?;
         file.sync_all()?;
-        if let Some(parent) = args.output.parent().filter(|p| !p.as_os_str().is_empty()) {
-            File::open(parent)?.sync_all()?;
+        if let Some(dir) = parent_dir {
+            dir.sync_all()?;
         }
         Ok(exported)
     })();

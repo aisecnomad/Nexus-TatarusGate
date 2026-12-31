@@ -123,6 +123,11 @@ The gateway handles `initialize` for legacy clients and `server/discover` for th
 
 The [standalone gateway](crates/tatarus-extproc-server/src/deployment/mod.rs) treats unknown taint as fully tainted. Session keys, budgets and behaviour counts are local to one process. See [known limits](docs/kernel/known-limits.md) before deploying multiple replicas.
 
+Armed standalone adapters require [durable gateway accounting](docs/how-to/persist-gateway-accounting.md).
+The service image also includes a separate [durable receipt receiver](docs/how-to/run-a-receipt-ledger.md).
+Larger revocation and audit campaigns require explicit [history](docs/how-to/size-revocation-history.md)
+and [audit capacity](docs/how-to/reconcile-replicas.md) plans. These controls do not change the release qualification counts.
+
 ## Quick start
 
 ### 1. Read through the gateway with an unmodified MCP client

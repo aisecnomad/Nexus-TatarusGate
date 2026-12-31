@@ -62,7 +62,11 @@ def expected(role: str, container: str, values: dict, release: str) -> list[str]
     adapters_value = values.get("securityAdaptersConfig", "")
     if not isinstance(adapters_value, str):
         raise ValueError("securityAdaptersConfig must be a string")
-    armed = bool(adapters_value)
+    security_sidecars = _flag(
+        _object(values.get("securitySidecars", {}), "securitySidecars").get("enabled", False),
+        "securitySidecars.enabled",
+    )
+    armed = bool(adapters_value) and not security_sidecars
     if container == "stage-inputs":
         args = ["stage-runtime", "--copy-dir", "/source/identity:/work/identity",
                 "--copy-dir", "/source/config:/work/config"]
@@ -71,6 +75,8 @@ def expected(role: str, container: str, values: dict, release: str) -> list[str]
         if role == "processor":
             if armed:
                 args += ["--mkdir", "0700:/var/lib/tatarus/private/spool"]
+            if adapters_value:
+                args += ["--mkdir", "0700:/var/lib/tatarus/private/accounting"]
             grant = _object(values.get("grantCounter", {}), "grantCounter")
             grant_mode = grant.get("mode", "")
             if grant_mode not in ("", "dir", "postgres"):
@@ -173,12 +179,20 @@ def expected(role: str, container: str, values: dict, release: str) -> list[str]
             args.append("--refresh-working-certificates")
         adapters = values.get("securityAdaptersConfig", "")
         if adapters:
-            args += ["--security-adapters", f"{config}/{_text(adapters, 'securityAdaptersConfig')}"]
+            args += [
+                "--security-adapters",
+                f"{config}/{_text(adapters, 'securityAdaptersConfig')}",
+                "--accounting-dir",
+                "/var/lib/tatarus/private/accounting",
+            ]
         else:
             args.append("--evaluation-adapters")
             if _flag(values.get("testEnvironmentPublicationCheck", False),
                      "testEnvironmentPublicationCheck"):
                 args.append("--test-environment-publication-check")
+        budget = values.get("revocationJournalBudget", "")
+        if budget:
+            args += ["--revocation-journal-budget", f"{config}/{_text(budget, 'revocationJournalBudget')}"]
         grant = _object(values.get("grantCounter", {}), "grantCounter")
         grant_mode = grant.get("mode", "")
         if grant_mode not in ("", "dir", "postgres"):
@@ -243,6 +257,9 @@ def expected(role: str, container: str, values: dict, release: str) -> list[str]
                 "--network-config", f"{config}/network.json"]
         if _flag(values.get("revocationDrillTiming", False), "revocationDrillTiming"):
             args.append("--drill-timing")
+        budget = values.get("revocationJournalBudget", "")
+        if budget:
+            args += ["--journal-budget", f"{config}/{_text(budget, 'revocationJournalBudget')}"]
         return args
 
     if wal:

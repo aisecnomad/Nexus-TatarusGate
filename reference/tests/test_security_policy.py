@@ -19,6 +19,21 @@ class SecurityPolicy(unittest.TestCase):
         self.assertNotIn("tatarusgate.dev", body)
         self.assertIn("security/advisories/new", body)
 
+    def test_production_publication_requires_provenance_and_approval(self):
+        body = (ROOT / "SECURITY.md").read_text()
+        release = body.partition("\n## What a release has to meet\n")[2].split("\n## ", 1)[0]
+        self.assertIn("before the first production release", release)
+        self.assertIn("SLSA source-archive provenance", release)
+        publication = body.partition("\n## What publication still requires\n")[2]
+        publication = publication.split("\n---\n", 1)[0]
+        self.assertIn("remain open for production publication", publication)
+        self.assertIn("independent second builder", publication)
+        self.assertIn("Two-maintainer approval", publication)
+        self.assertIn(
+            "Keyless Sigstore signatures on production binaries and container images", publication
+        )
+        self.assertIn("signed CycloneDX SBOM", publication)
+
     def test_scope_covers_the_code_built_from_source(self):
         body = (ROOT / "SECURITY.md").read_text()
         self.assertNotIn("or `tatarusctl` binary", body)

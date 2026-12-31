@@ -1,11 +1,15 @@
 # Connect the receipt spool to a local Audit Ledger receiver
 
 The standalone processor uses an authenticated Unix socket when
-`--security-adapters` enables receipt recording. The repository ships a
-durable, `SO_PEERCRED`-authenticated receiver in `tatarusctl receipt-ledger`
+`--security-adapters` enables receipt recording. The repository ships two
+durable, `SO_PEERCRED`-authenticated receivers: `tatarusctl receipt-ledger`
 (`serve`, `export`, and `verify`), wired automatically into the processor Pod
-when the composite Helm chart sets `securityAdaptersConfig`. A deployment may
-also supply its own receiver or relay implementing the v1 wire contract below.
+when the composite Helm chart sets `securityAdaptersConfig`, and the
+[durable `audit-ledger` receiver](run-a-receipt-ledger.md) in
+`tatarus-extproc-server` (selected via `securitySidecars.enabled=true`). A
+deployment may also supply its own receiver or relay implementing the v1 wire
+contract below; the protocol test peer remains a test fixture and cannot store
+or verify a ledger.
 
 ## Run the shipped receiver (`tatarusctl receipt-ledger`)
 

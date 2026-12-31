@@ -224,6 +224,20 @@ impl DevCa {
     /// Returns [`DevPkiError::Generation`] when the key cannot be generated or
     /// the certificate cannot be signed.
     pub fn generate(trust_domain: &TrustDomain) -> Result<Self, DevPkiError> {
+        Self::generate_with_anchor_uri_names(trust_domain, &[])
+    }
+
+    /// Creates a disposable authority with explicit URI names on its root.
+    /// This fixture also permits malformed SPIFFE labels so tests can prove
+    /// that a bundle reader rejects foreign or ambiguous authority labels.
+    ///
+    /// # Errors
+    /// Returns [`DevPkiError::Name`] for oversized or non-ASCII names and
+    /// [`DevPkiError::Generation`] when generation or signing fails.
+    pub fn generate_with_anchor_uri_names(
+        trust_domain: &TrustDomain,
+        uri_names: &[String],
+    ) -> Result<Self, DevPkiError> {
         let key =
             KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(DevPkiError::Generation)?;
         let mut params = CertificateParams::default();
@@ -232,6 +246,9 @@ impl DevCa {
         // be an authority itself.
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        for name in checked_names(uri_names, MAX_URI_NAME_LEN)? {
+            params.subject_alt_names.push(SanType::URI(name));
+        }
         let bundle_pem = params
             .self_signed(&key)
             .map_err(DevPkiError::Generation)?

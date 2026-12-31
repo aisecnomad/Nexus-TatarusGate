@@ -79,6 +79,11 @@ class CommissionedDigestsTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             commissioned_digests.digests(self.root)
 
+    def test_refuses_oversized_file(self):
+        with mock.patch.object(commissioned_digests, "MAX_FILE_BYTES", 4):
+            with self.assertRaises(SystemExit):
+                commissioned_digests.digests(self.root)
+
 
 if __name__ == "__main__":
     unittest.main()

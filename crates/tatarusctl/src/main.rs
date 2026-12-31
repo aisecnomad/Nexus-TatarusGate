@@ -6,6 +6,7 @@
     reason = "the CLI emits command results on stdout and operator diagnostics on stderr"
 )]
 
+mod audit_capacity;
 mod export;
 mod network;
 mod policy;
@@ -28,8 +29,8 @@ use tatarus_crypto::{PublicKey, SignatureAlgorithm, SigningKey, random};
 use tatarus_revocation_state::local_file;
 use tatarus_revocation_state::receipt::{self, DecisionReceipt, Spool};
 use tatarus_revocation_state::revocation::{
-    Authority, AuthorityCapacity, EMERGENCY_RESERVE, Head, Kill, KillRequest, Kind, Replica,
-    Selector, unix_ms,
+    Authority, AuthorityCapacity, EMERGENCY_RESERVE, Head, JournalBudget, Kill, KillRequest, Kind,
+    Replica, Selector, unix_ms,
 };
 use tatarus_revocation_state::signing_key_from_seed;
 use tokio::io::BufReader;
@@ -88,6 +89,9 @@ enum Command {
         /// Independently retained JSON head of this journal.
         #[arg(long)]
         checkpoint: PathBuf,
+        /// Explicit retained-history plan shared by the authority and subscribers.
+        #[arg(long)]
+        journal_budget: Option<PathBuf>,
     },
     /// Start the revocation authority with a private Unix operator socket.
     Serve {
@@ -112,6 +116,9 @@ enum Command {
         /// Emit local monotonic timestamps for newly durable kill commits.
         #[arg(long)]
         drill_timing: bool,
+        /// Explicit retained-history plan shared by the authority and subscribers.
+        #[arg(long)]
+        journal_budget: Option<PathBuf>,
     },
     /// Submit a tenant-scoped kill to a running authority.
     Kill {
@@ -152,6 +159,9 @@ enum Command {
         /// Timestamp gate observations for the same-host kill drill.
         #[arg(long)]
         drill_timing: bool,
+        /// Explicit retained-history plan shared by the authority and subscribers.
+        #[arg(long)]
+        journal_budget: Option<PathBuf>,
     },
     /// Print a verified revocation head for retention outside the journal.
     RevocationCheckpoint {
@@ -171,6 +181,9 @@ enum Command {
         /// Check that this tatarusctl authority has room for this many new operator kills.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         require_free_slots: Option<u64>,
+        /// Explicit retained-history plan shared by the authority and subscribers.
+        #[arg(long)]
+        journal_budget: Option<PathBuf>,
     },
     /// Append a JSON decision receipt from a local file.
     ReceiptAppend {
@@ -301,6 +314,13 @@ fn read_checkpoint<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     read_json(local_file::open_trusted_read(path)?)
 }
 
+fn read_journal_budget(path: Option<&Path>) -> Result<JournalBudget> {
+    path.map(read_checkpoint::<JournalBudget>)
+        .transpose()?
+        .unwrap_or_default()
+        .validate()
+}
+
 async fn capture_checkpoint(dir: &Path, mut replica: Replica) -> Result<Head> {
     let mut io = transport::subscribe(dir, replica.head()).await?;
     loop {
@@ -352,13 +372,16 @@ async fn main() -> Result<()> {
             cluster,
             key,
             checkpoint,
+            journal_budget,
         } => {
+            let budget = read_journal_budget(journal_budget.as_deref())?;
             let checkpoint = read_checkpoint(&checkpoint)?;
-            let repair = Authority::repair_torn_tail(
+            let repair = Authority::repair_torn_tail_with_budget(
                 &journal,
                 &cluster,
                 &verifying_key(&key)?,
                 &checkpoint,
+                budget,
             )?;
             println!("{}", serde_json::to_string(&repair)?);
         }
@@ -371,15 +394,30 @@ async fn main() -> Result<()> {
             checkpoint,
             network_config,
             drill_timing,
+            journal_budget,
         } => {
+            let capacity = if let Some(path) = journal_budget.as_deref() {
+                let budget = read_journal_budget(Some(path))?;
+                let operator_reserve = budget
+                    .max_entries
+                    .saturating_sub(AuthorityCapacity::DEFAULT.automated_pool_limit())
+                    .max(EMERGENCY_RESERVE.min(budget.max_entries));
+                let automated_cap = AuthorityCapacity::DEFAULT
+                    .per_tenant_automated_cap
+                    .min(budget.max_entries.saturating_sub(operator_reserve));
+                AuthorityCapacity::with_budget(budget, operator_reserve, automated_cap)?
+            } else {
+                AuthorityCapacity::DEFAULT
+            };
             let checkpoint: Option<Head> =
                 checkpoint.as_deref().map(read_checkpoint).transpose()?;
-            let authority = Authority::open_with_checkpoint(
+            let authority = Authority::open_with_checkpoint_and_capacity(
                 &journal,
                 &cluster,
                 signing_key(&key)?,
                 signing_key(&freshness_key).context("load freshness signing key")?,
                 checkpoint.as_ref(),
+                capacity,
             )?;
             transport::serve(
                 &dir,
@@ -433,6 +471,7 @@ async fn main() -> Result<()> {
             selector,
             checkpoint,
             drill_timing,
+            journal_budget,
         } => {
             let checkpoint = checkpoint.as_deref().map(read_checkpoint).transpose()?;
             let client = match network_config.as_deref() {
@@ -444,7 +483,7 @@ async fn main() -> Result<()> {
                 (None, Some(client)) => watch::Source::Network(client),
                 _ => bail!("choose one revocation authority transport"),
             };
-            watch::run(
+            watch::run_with_budget(
                 source,
                 &cluster,
                 verifying_key(&key)?,
@@ -452,6 +491,7 @@ async fn main() -> Result<()> {
                 selector.into(),
                 checkpoint,
                 drill_timing,
+                read_journal_budget(journal_budget.as_deref())?,
             )
             .await?;
         }
@@ -462,11 +502,15 @@ async fn main() -> Result<()> {
             freshness_key,
             checkpoint,
             require_free_slots,
+            journal_budget,
         } => {
-            // `tatarusctl serve` always opens with this capacity. Refuse a plan
-            // that cannot fit even on an empty journal before opening a socket.
-            let capacity = u64::try_from(AuthorityCapacity::DEFAULT.max_entries)?;
-            let automated_pool = u64::try_from(AuthorityCapacity::DEFAULT.automated_pool_limit())?;
+            let budget = read_journal_budget(journal_budget.as_deref())?;
+            let capacity = u64::try_from(budget.max_entries)?;
+            let automated_pool = u64::try_from(
+                AuthorityCapacity::DEFAULT
+                    .automated_pool_limit()
+                    .min(budget.max_entries),
+            )?;
             let emergency_reserve = u64::try_from(EMERGENCY_RESERVE)?;
             if let Some(required) = require_free_slots {
                 ensure!(
@@ -475,11 +519,12 @@ async fn main() -> Result<()> {
                 );
             }
             let checkpoint = checkpoint.as_deref().map(read_checkpoint).transpose()?;
-            let replica = Replica::with_checkpoint(
+            let replica = Replica::with_checkpoint_and_budget(
                 &cluster,
                 verifying_key(&key)?,
                 verifying_key(&freshness_key).context("load freshness verification key")?,
                 checkpoint,
+                budget,
             )?;
             let capture = capture_checkpoint(&dir, replica);
             let head = if require_free_slots.is_some() {

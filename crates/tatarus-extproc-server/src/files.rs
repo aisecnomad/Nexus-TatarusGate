@@ -54,6 +54,25 @@ use crate::deployment::TrustState;
 /// the server reads. Each is a few kilobytes.
 pub const MAX_SMALL_FILE_BYTES: u64 = 1 << 20;
 
+/// Load a strictly decoded, owner-controlled revocation history resource plan.
+///
+/// # Errors
+/// Refuses unreadable, oversized, malformed or unbounded plans.
+pub fn load_revocation_journal_budget(
+    path: Option<&Path>,
+) -> anyhow::Result<tatarus_revocation_state::revocation::JournalBudget> {
+    match path {
+        Some(path) => {
+            let file = tatarus_revocation_state::local_file::open_trusted_read(path)?;
+            let bytes = read_rest(file, path, 8192)?;
+            let budget: tatarus_revocation_state::revocation::JournalBudget =
+                parse_as(&bytes, &Limits::new(8192, 4, 16))?;
+            budget.validate()
+        }
+        None => Ok(Default::default()),
+    }
+}
+
 /// The length of an Ed25519 seed or public key file: the raw 32 bytes.
 pub const KEY_FILE_BYTES: usize = 32;
 
@@ -547,11 +566,26 @@ impl Inputs {
         entry_key: tatarus_crypto::PublicKey,
         freshness_key: tatarus_crypto::PublicKey,
     ) -> anyhow::Result<tatarus_revocation_state::revocation::Replica> {
-        tatarus_revocation_state::revocation::Replica::retained(
+        self.revocation_replica_with_budget(cluster, entry_key, freshness_key, Default::default())
+    }
+
+    /// Open the retained revocation stream using an explicit finite history plan.
+    ///
+    /// # Errors
+    /// Refuses an invalid budget, keys, stream or retained checkpoint.
+    pub fn revocation_replica_with_budget(
+        &self,
+        cluster: &str,
+        entry_key: tatarus_crypto::PublicKey,
+        freshness_key: tatarus_crypto::PublicKey,
+        budget: tatarus_revocation_state::revocation::JournalBudget,
+    ) -> anyhow::Result<tatarus_revocation_state::revocation::Replica> {
+        tatarus_revocation_state::revocation::Replica::retained_with_budget(
             cluster,
             entry_key,
             freshness_key,
             Arc::clone(&self.registry_guard),
+            budget,
         )
     }
 
@@ -896,6 +930,41 @@ mod tests {
     use std::os::unix::fs::OpenOptionsExt as _;
 
     use super::*;
+
+    #[test]
+    fn revocation_history_plans_are_explicit_bounded_and_owner_controlled() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("revocation-budget.json");
+        let write = |bytes: &[u8]| std::fs::write(&path, bytes);
+        assert_eq!(
+            load_revocation_journal_budget(None)?.max_entries,
+            tatarus_revocation_state::revocation::JournalBudget::DEFAULT.max_entries
+        );
+        write(br#"{"max_entries":45200,"reserved_bytes":370278400}"#)?;
+        assert_eq!(
+            load_revocation_journal_budget(Some(&path))?.max_entries,
+            45_200
+        );
+        write(br#"{"max_entries":45200,"reserved_bytes":8192}"#)?;
+        assert!(load_revocation_journal_budget(Some(&path)).is_err());
+        write(br#"{"max_entries":45200,"reserved_bytes":370278400,"ignore":true}"#)?;
+        assert!(load_revocation_journal_budget(Some(&path)).is_err());
+        write(br#"{"max_entries":45200,"reserved_bytes":370278400}"#)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))?;
+        assert!(load_revocation_journal_budget(Some(&path)).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        let link = dir.path().join("budget-link.json");
+        std::os::unix::fs::symlink(&path, &link)?;
+        assert!(load_revocation_journal_budget(Some(&link)).is_err());
+        write(&[b' '; 8193])?;
+        let error = load_revocation_journal_budget(Some(&path)).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<FileError>(),
+            Some(FileError::TooLarge { limit: 8192, .. })
+        ));
+        Ok(())
+    }
 
     /// A seed file of this process's user that only it can read.
     fn private_seed(dir: &Path) -> PathBuf {
