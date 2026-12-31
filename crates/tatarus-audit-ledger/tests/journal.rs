@@ -604,6 +604,7 @@ fn redundant_registration_and_oversized_spool_keep_the_head_and_writer_usable() 
     let mut j = DurableAuditLedger::create(f.config()).unwrap();
     j.register_node_chain(enrolled.chain.clone(), T0).unwrap();
     let registered = j.head().unwrap();
+    assert!(j.records_active_chain(&enrolled.chain).unwrap());
     j.register_node_chain(enrolled.chain, T0).unwrap();
     assert_eq!(j.head().unwrap(), registered);
     j.mark_unflushed_disconnect(&Fixture::node(), at(1))

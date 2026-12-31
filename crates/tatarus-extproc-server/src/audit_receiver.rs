@@ -1033,6 +1033,102 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_startup_enrolment_keeps_pending_checkpoint_retry_headroom() {
+        let fixture = Fixture::new();
+        let (_, signer, enrolled) = fixture.world.enrol_node("processor", T0);
+        let mut journal = DurableAuditLedger::create(fixture.config()).unwrap();
+        let minimum = journal.head().unwrap();
+        journal
+            .register_node_chain(enrolled.chain.clone(), T0)
+            .unwrap();
+        let mut receiver = fixture.receiver(journal);
+        let (first, checkpoint) = initial_evidence(&signer);
+        fixture.world.km.set_unavailable(true);
+        apply(
+            &mut receiver,
+            &message(
+                Operation::Deliver,
+                Some(Head {
+                    receipts: 0,
+                    checkpoints: 0,
+                }),
+                vec![Entry::Receipt(first), Entry::Checkpoint(checkpoint)],
+            ),
+        )
+        .unwrap();
+        assert_eq!(receiver.pending().unwrap(), 1);
+        let before = receiver.journal.head().unwrap();
+        let tight = before
+            .bytes
+            .checked_add(MAX_JOURNAL_FRAME_BYTES)
+            .and_then(|bytes| bytes.checked_add(1))
+            .unwrap();
+        let write = |path: &std::path::Path, bytes: &[u8]| {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap();
+            file.write_all(bytes).unwrap();
+        };
+        let roots = tatarus_trust::TrustRootsDocument::new(
+            fixture.world.roots.trust_domain().clone(),
+            fixture.world.roots.version(),
+            fixture.world.roots.custody(),
+            fixture.world.roots.roots().to_vec(),
+            fixture.world.roots.signers().to_vec(),
+        )
+        .to_canonical_bytes()
+        .unwrap();
+        let roots_file = fixture.data.path().join("restart-roots.json");
+        let key_file = fixture.data.path().join("restart-sealing.key");
+        write(&roots_file, &roots);
+        write(&key_file, fixture.key.expose_secret());
+        let configuration = serde_json::json!({
+            "schema":"tatarusgate/audit-receiver/v1", "socket":fixture.data.path().join("receiver.sock"),
+            "processor_uid":rustix::process::geteuid().as_raw().saturating_add(1),
+            "identity":fixture.world.ledger_id, "partition":"receipts", "data_dir":fixture.data.path(),
+            "head_dir":fixture.head.path(), "sealing_key":key_file, "trust_roots":roots_file,
+            "trust_roots_sha256":sha256(&roots), "minimum_head":minimum,
+            "max_journal_bytes":256 * 1024 * 1024_u64, "memory_budget_bytes":3 * 1024 * 1024 * 1024_u64,
+            "max_receipts":1000, "max_checkpoints":1000, "members":[Fixture::stream()],
+            "enrolments":[{"stream":Fixture::stream(),"chain":enrolled.chain}]
+        });
+        let path = fixture.data.path().join("restart-receiver.json");
+        write(&path, &canonical_bytes_of(&configuration).unwrap());
+        assert!(
+            receiver
+                .journal
+                .records_active_chain(&enrolled.chain)
+                .unwrap()
+        );
+        ensure_journal_frame_capacity(&receiver.journal, tight, 1).unwrap();
+        assert!(ensure_journal_frame_capacity(&receiver.journal, tight, 2).is_err());
+        let mut loaded = config::Loaded::load_at(&path, false, T0).unwrap();
+        loaded.file.max_journal_bytes = tight;
+        // Fixture certificates are issued at T0. Registration verifies them at
+        // the wall clock, so a pre-T0 run may refuse the chain after the
+        // capacity check. Either outcome must leave the pending retry intact.
+        match loaded.register(&mut receiver.journal) {
+            Ok(()) => {}
+            Err(error) => {
+                let message = error.to_string();
+                assert!(
+                    !message.contains("pending retry headroom"),
+                    "unchanged enrolment reserved a new frame: {message}"
+                );
+            }
+        }
+        assert_eq!(receiver.journal.head().unwrap(), before);
+        assert_eq!(receiver.pending().unwrap(), 1);
+        receiver.max_journal_bytes = tight;
+        fixture.world.km.set_unavailable(false);
+        receiver.retry_pending().unwrap();
+        assert_eq!(receiver.pending().unwrap(), 0);
+    }
+
+    #[test]
     fn durable_delivery_restart_and_original_signed_export_agree() {
         let f = Fixture::new();
         let (_, signer, enrolled) = f.world.enrol_node("processor", T0);
