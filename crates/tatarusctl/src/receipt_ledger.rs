@@ -1656,6 +1656,9 @@ mod tests {
         assert!(!existing.exists());
         assert!(export(state.join("stream.json/")).is_err());
         assert!(!existing.exists());
+        assert!(export(state.join("nested/.")).is_err());
+        assert!(export(state.join("nested/..")).is_err());
+        assert!(!state.join("nested").exists());
         export(existing.clone()).unwrap();
         assert_eq!(fs::read(&existing).unwrap(), b"[]\n");
         fs::write(&existing, b"untouched").unwrap();
