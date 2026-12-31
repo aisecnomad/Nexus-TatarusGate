@@ -1024,4 +1024,171 @@ fn a_panic_inside_the_engine_refuses_every_later_call() {
             .is_err()
     );
     assert!(engine.with(|_| ()).is_err());
+    assert!(engine.inspect(|_| ()).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn inspect_reads_live_policy_without_persisting_and_refuses_enable_after_use() {
+    let directory = private_accounting_dir();
+    let fresh = SharedEngine::new(engine(BudgetPolicy::default()));
+    assert_eq!(
+        fresh.inspect(|e| e.policy_store().floor_version()).unwrap(),
+        BundleVersion(1)
+    );
+    assert!(matches!(
+        fresh.enable_local_accounting(directory.path(), true),
+        Err(tatarus_engine::AccountingError::InUse)
+    ));
+
+    let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+    shared
+        .enable_local_accounting(directory.path(), true)
+        .unwrap();
+    let state_path = directory.path().join("accounting.json");
+    let before = std::fs::metadata(&state_path).unwrap().modified().unwrap();
+    assert_eq!(
+        shared
+            .inspect(|e| e.policy_store().floor_version())
+            .unwrap(),
+        BundleVersion(1)
+    );
+    let after = std::fs::metadata(&state_path).unwrap().modified().unwrap();
+    assert_eq!(before, after);
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_accounting_refuses_broken_reservation_bijections_and_corrupt_invariants() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let directory = private_accounting_dir();
+    let first = Call::new(1, 1);
+    let second = Call::new(1, 2);
+    let third = Call::new(2, 3);
+    {
+        let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+        shared
+            .enable_local_accounting(directory.path(), true)
+            .unwrap();
+        for call in [&first, &second, &third] {
+            assert_eq!(
+                shared
+                    .evaluate_call(&call.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+                    .unwrap()
+                    .record
+                    .outcome,
+                RecordedOutcome::Allow
+            );
+        }
+        assert!(
+            shared
+                .with(|e| e.close_operation(&third.operation, Outcome::Committed, Some(UNITS)))
+                .unwrap()
+        );
+    }
+
+    let state_path = directory.path().join("accounting.json");
+    let raw = std::fs::read(&state_path).unwrap();
+    let (_, payload) = raw.split_at_checked(65).unwrap();
+    let baseline: serde_json::Value = serde_json::from_slice(payload).unwrap();
+
+    let assert_refused = |mutated: serde_json::Value, label: &str| {
+        let encoded = serde_json::to_vec(&mutated).unwrap();
+        let digest = tatarus_crypto::sha256(&encoded);
+        let tmp = directory.path().join("tampered.tmp");
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .unwrap();
+        writeln!(f, "{}", digest.to_hex()).unwrap();
+        f.write_all(&encoded).unwrap();
+        drop(f);
+        std::fs::rename(&tmp, &state_path).unwrap();
+
+        let candidate = SharedEngine::new(engine(BudgetPolicy::default()));
+        let err = candidate
+            .enable_local_accounting(directory.path(), false)
+            .expect_err(label);
+        assert!(
+            matches!(err, tatarus_engine::AccountingError::Invalid),
+            "{label}: unexpected error {err:?}"
+        );
+    };
+
+    // 1. Orphan reservation (budget holds 2 reservations, open_operations only lists 1).
+    let mut orphan = baseline.clone();
+    orphan
+        .pointer_mut("/open")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    assert_refused(orphan, "orphan reservation without open_operation");
+
+    // 2. Duplicate reservation handle shared by two open operations.
+    let mut dup_handle = baseline.clone();
+    let first_res = dup_handle.pointer("/open/0/2").unwrap().clone();
+    *dup_handle.pointer_mut("/open/1/2").unwrap() = first_res;
+    assert_refused(dup_handle, "duplicate reservation handle across open ops");
+
+    // 3. Mismatched tree binding on an open operation relative to its budget reservation.
+    let mut wrong_tree = baseline.clone();
+    *wrong_tree.pointer_mut("/open/0/1").unwrap() = serde_json::json!(Txn::from_random([99; 16]));
+    assert_refused(wrong_tree, "mismatched tree binding on open operation");
+
+    // 4. Reservation ID 0.
+    let mut zero_id = baseline.clone();
+    *zero_id.pointer_mut("/budgets/reservations/0/0").unwrap() = serde_json::json!(0_u64);
+    *zero_id.pointer_mut("/open/0/2").unwrap() = serde_json::json!(0_u64);
+    assert_refused(zero_id, "zero reservation id");
+
+    // 5. Empty finalized bucket order.
+    let mut empty_finalized = baseline.clone();
+    *empty_finalized.pointer_mut("/finalized/0/order").unwrap() = serde_json::json!([]);
+    assert_refused(empty_finalized, "empty finalized order");
+
+    // 6. Zero last_active_seq on non-empty finalized bucket.
+    let mut zero_seq = baseline.clone();
+    *zero_seq
+        .pointer_mut("/finalized/0/last_active_seq")
+        .unwrap() = serde_json::json!(0_u64);
+    assert_refused(zero_seq, "zero finalized last_active_seq");
+
+    // 7. signed_reset = true without last_reset_at watermark.
+    let mut bad_reset = baseline.clone();
+    *bad_reset
+        .pointer_mut("/budgets/identities/0/1/signed_reset")
+        .unwrap() = serde_json::json!(true);
+    *bad_reset
+        .pointer_mut("/budgets/identities/0/1/last_reset_at")
+        .unwrap() = serde_json::Value::Null;
+    assert_refused(bad_reset, "signed_reset without last_reset_at");
+
+    // 8. Inconsistent TreeCounters: signature count exceeds total_calls.
+    let mut bad_counters = baseline.clone();
+    *bad_counters
+        .pointer_mut("/behaviour/trees/0/1/counters/total_calls")
+        .unwrap() = serde_json::json!(0_u64);
+    assert_refused(bad_counters, "call_signatures sum exceeding total_calls");
+
+    // Restore unmodified baseline and confirm clean recovery still succeeds.
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&state_path)
+        .unwrap();
+    f.write_all(&raw).unwrap();
+    drop(f);
+    let clean = SharedEngine::new(engine(BudgetPolicy::default()));
+    clean
+        .enable_local_accounting(directory.path(), false)
+        .unwrap();
+    assert_eq!(used(&clean), 3 * UNITS);
 }

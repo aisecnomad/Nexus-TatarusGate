@@ -80,6 +80,55 @@ impl TreeCounters {
         self.retain_window
     }
 
+    /// Checks structural consistency of deserialized counters against general
+    /// memory bounds (`65_536`) before restoring persisted detector state.
+    #[must_use]
+    pub fn is_consistent(&self) -> bool {
+        self.is_consistent_for(65_536, 65_536, 65_536)
+    }
+
+    /// Checks structural consistency of deserialized counters against the
+    /// active monitor's exact window, retain-floor, and signature bounds.
+    #[must_use]
+    pub fn is_consistent_for(
+        &self,
+        max_retain_window: usize,
+        max_window_timestamps: usize,
+        max_signatures: usize,
+    ) -> bool {
+        if self.retain_window > max_retain_window
+            || self.recent_timestamps.len() > max_window_timestamps
+            || self.call_signatures.len() > max_signatures
+        {
+            return false;
+        }
+        match &self.last_tool {
+            Some((_, count)) => {
+                if *count == 0 {
+                    return false;
+                }
+            }
+            None => {
+                if self.last_backend.is_some()
+                    || self.total_calls != 0
+                    || !self.call_signatures.is_empty()
+                {
+                    return false;
+                }
+            }
+        }
+        let Some(signature_sum) = self.call_signatures.values().try_fold(0_u64, |sum, count| {
+            if *count == 0 {
+                None
+            } else {
+                sum.checked_add(*count)
+            }
+        }) else {
+            return false;
+        };
+        signature_sum <= self.total_calls
+    }
+
     /// Records a call timestamp in tests.
     #[cfg(test)]
     pub(crate) fn record_call(&mut self, now: UnixMillis) {

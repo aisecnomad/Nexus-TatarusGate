@@ -723,7 +723,7 @@ impl RoutePorts {
         // long enough to take the snapshot, then evaluate outside the lock.
         let policy = self
             .shared
-            .with_engine(|engine| engine.policy_snapshot())
+            .inspect_engine(|engine| engine.policy_snapshot())
             .map_err(|_| unavailable(trace, 1))?;
         let now = self.still_current(call, &verified.claims)?;
         let candidates = self.callable_tools(call, admitted, resolved, verified, &served, now)?;
@@ -903,7 +903,7 @@ impl RoutePorts {
                     if let Some(spool) = &receipt_spool {
                         let policy_bundle_version = self
                             .shared
-                            .with_engine(|engine| engine.policy_store().floor_version().0)
+                            .inspect_engine(|engine| engine.policy_store().floor_version().0)
                             .unwrap_or(0);
                         let record = prepared.decision_record(
                             &call.trace_id,
@@ -1147,7 +1147,7 @@ impl RoutePorts {
         };
         // A reload can replace the policy store after evaluation. Redeem under
         // the current store lock and only pass the sealed bytes to the PEP.
-        let dispatch = match self.shared.with_engine(|engine| {
+        let dispatch = match self.shared.inspect_engine(|engine| {
             allowed
                 .payload
                 .into_authorized_dispatch(engine.policy_store(), seal, self.shared.now())
@@ -1434,7 +1434,7 @@ impl RoutePorts {
         // version numbers. The retained Arc keeps the old allocation alive.
         let current = self
             .shared
-            .with_engine(|engine| Arc::ptr_eq(&list.policy, &engine.policy_snapshot()))
+            .inspect_engine(|engine| Arc::ptr_eq(&list.policy, &engine.policy_snapshot()))
             .map_err(|_| unavailable(&call.trace_id, 1))?;
         if !current {
             return Err(Refusal::new(Reason::StaleBundle, Stage::InspectAndRecord)

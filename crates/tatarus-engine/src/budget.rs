@@ -536,6 +536,10 @@ impl BudgetLedger {
         }
     }
 
+    pub(crate) fn reservation_count(&self) -> usize {
+        self.reservations.len()
+    }
+
     pub(crate) fn restore(&mut self, state: BudgetSnapshot) -> Result<(), crate::AccountingError> {
         if state.policy != self.default_policy {
             return Err(crate::AccountingError::Configuration);
@@ -549,6 +553,18 @@ impl BudgetLedger {
         self.reservations = crate::accounting::unique_map(state.reservations)?;
         self.node_consume_windows = crate::accounting::unique_map(state.consume_windows)?;
         self.next_reservation_id = state.next_reservation_id;
+        if self.reservations.contains_key(&0) {
+            return Err(crate::AccountingError::Invalid);
+        }
+        for window in self.node_consume_windows.values() {
+            if window.seen.len() > MAX_SEEN_CONSUME_EVENTS_PER_NODE
+                || window
+                    .evicted_before
+                    .is_some_and(|wm| window.seen.first().is_some_and(|(ts, _)| *ts < wm))
+            {
+                return Err(crate::AccountingError::Invalid);
+            }
+        }
         // Keep unresolved reservations charged. Recovery must never infer a
         // refund merely because its caller disappeared in the crash.
         let mut identity_holds: BTreeMap<BudgetKey, (u64, u64)> = BTreeMap::new();
@@ -576,6 +592,12 @@ impl BudgetLedger {
                 .ok_or(crate::AccountingError::Invalid)?;
         }
         for (key, ledger) in &self.identities {
+            if ledger.consumed.len() > MAX_CONSUMED_TIMESTAMPS
+                || ledger.consumed.values().any(|amount| *amount == 0)
+                || (ledger.signed_reset && ledger.last_reset_at.is_none())
+            {
+                return Err(crate::AccountingError::Invalid);
+            }
             let (units, count) = identity_holds.get(key).copied().unwrap_or_default();
             let settled = ledger
                 .consumed

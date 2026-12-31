@@ -125,14 +125,39 @@ impl BehaviourMonitor {
         if state.trees.len() > self.max_trees {
             return Err(crate::AccountingError::Invalid);
         }
-        self.trees = crate::accounting::unique_map(state.trees)?;
-        self.recency = crate::accounting::unique_map(
-            self.trees.iter().map(|(k, v)| (v.seq, k.clone())).collect(),
-        )?;
-        self.next_seq = state.next_seq;
-        if self.recency.keys().any(|seq| *seq >= self.next_seq) {
+        let largest_limit = self
+            .profile
+            .max_calls_per_window
+            .max(u64::from(ROUTE_MAX_CALLS_PER_WINDOW));
+        let max_retain_window = usize::try_from(largest_limit)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
+        let max_window_timestamps = max_retain_window.max(64);
+        let max_signatures = usize::try_from(
+            self.profile
+                .max_calls_per_tree
+                .max(BATCHED_READ_PROFILE.max_calls_per_tree),
+        )
+        .unwrap_or(usize::MAX)
+        .saturating_add(1);
+        let trees = crate::accounting::unique_map(state.trees)?;
+        for tracked in trees.values() {
+            if !tracked.counters.is_consistent_for(
+                max_retain_window,
+                max_window_timestamps,
+                max_signatures,
+            ) {
+                return Err(crate::AccountingError::Invalid);
+            }
+        }
+        let recency =
+            crate::accounting::unique_map(trees.iter().map(|(k, v)| (v.seq, k.clone())).collect())?;
+        if recency.keys().any(|seq| *seq >= state.next_seq) {
             return Err(crate::AccountingError::Invalid);
         }
+        self.trees = trees;
+        self.recency = recency;
+        self.next_seq = state.next_seq;
         Ok(())
     }
 }

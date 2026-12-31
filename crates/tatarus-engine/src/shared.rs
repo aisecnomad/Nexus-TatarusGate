@@ -144,9 +144,14 @@ impl SharedEngine {
         Ok(output)
     }
 
-    // Copying the rules for judgement changes no accounting. Persist only
-    // the subsequent commit, before its verdict can release authority.
-    fn inspect<T>(&self, f: impl FnOnce(&DecisionEngine) -> T) -> Result<T, EnginePoisoned> {
+    /// Runs `f` read-only on the engine without persisting accounting state.
+    ///
+    /// Use this for policy-store queries, permit sealing, and metrics that do
+    /// not mutate budgets, behaviour counters, or open operations.
+    ///
+    /// # Errors
+    /// [`EnginePoisoned`] after a panic or durable accounting failure.
+    pub fn inspect<T>(&self, f: impl FnOnce(&DecisionEngine) -> T) -> Result<T, EnginePoisoned> {
         let mut state = self.engine.lock().map_err(|_| EnginePoisoned)?;
         if state.failed {
             return Err(EnginePoisoned);

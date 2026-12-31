@@ -235,6 +235,7 @@ class Containers(unittest.TestCase):
         digest = "sha256:" + "5" * 64
         reason = "tokend/tokend is not identified by an image digest"
         for image in ("registry.invalid/tatarusgate:0.1", "registry.invalid/tatarusgate", digest, "",
+                      "registry.invalid/tatarusgate@sha256:" + "0" * 64,
                       "registry.invalid/tatarusgate@" + digest[:-1], "registry.invalid/a b@" + digest,
                       "registry.invalid/tatarusgate@" + digest + "\n", None, 7):
             with self.subTest(image=image):
