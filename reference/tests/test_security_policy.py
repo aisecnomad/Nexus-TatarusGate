@@ -51,6 +51,19 @@ class SecurityPolicy(unittest.TestCase):
         )
         self.assertIn("signed CycloneDX SBOM", publication)
 
+        publication = body.partition("\n## What publication still requires\n")[2]
+        publication = publication.partition("\n## ")[0].partition("\n---\n")[0]
+        for phrase in (
+            "remain open for production publication",
+            "independent second builder",
+            "publication only when the digests match",
+            "Two-maintainer approval",
+            "publishing identity separate from the tag creator",
+            "Keyless Sigstore signatures on production binaries and container images",
+            "signed CycloneDX SBOM",
+        ):
+            self.assertIn(phrase, publication)
+
     def test_scope_covers_the_code_built_from_source(self):
         body = (ROOT / "SECURITY.md").read_text()
         self.assertNotIn("or `tatarusctl` binary", body)
