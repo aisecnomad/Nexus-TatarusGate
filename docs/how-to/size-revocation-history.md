@@ -46,6 +46,11 @@ of starting a new journal. Replay still verifies every signature, predecessor,
 sequence and independently retained checkpoint. A larger reservation grants no
 new revocation or minting authority.
 
+Run the [capacity preflight](collect-revocation-evidence.md) against the
+running authority before scheduling drills. The authority compares the
+requested entry limit with its configured limit before replaying the journal.
+A mismatched plan cannot produce a free-slot report.
+
 Monitor remaining operator and automated slots throughout the campaign. The
 finite limit still exists: this is an explicit resource plan for retained
 history, not indefinite retention. The 43,200-entry test uses one bulk-written

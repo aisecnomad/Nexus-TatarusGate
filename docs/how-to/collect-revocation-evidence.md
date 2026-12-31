@@ -69,7 +69,11 @@ Before scheduling new drills, check the journal that will record them. Set
 for other kills during the window. A new production window requires at least
 43,200 slots. A new test-environment window requires at least 60. Run the check
 as the authority's operator, using its local socket directory and independently
-pinned public keys.
+pinned public keys. The example uses the default journal budget. If the
+authority uses a [custom journal budget](size-revocation-history.md), add
+`--journal-budget "$JOURNAL_BUDGET"` to the command below, setting
+`JOURNAL_BUDGET` to the same plan file used by `tatarusctl serve`. The
+authority refuses a capacity preflight when the entry limits differ.
 
 ```sh
 tatarusctl revocation-checkpoint --dir "$REVOCATION_SOCKET_DIR" \
@@ -81,7 +85,7 @@ tatarusctl revocation-checkpoint --dir "$REVOCATION_SOCKET_DIR" \
 The command gives the signed history up to 30 seconds to replay. When the plan
 fits, it reports the verified `head`, total `capacity`, `free_slots`,
 `required_free_slots`, `automated_pool`, `emergency_reserve`, and
-`conservative_drill_slots`. The current `tatarusctl serve` journal caps at
+`conservative_drill_slots`. The default `tatarusctl serve` journal caps at
 63,200 records (8,000 automated pool, 2,000 emergency reserve, leaving 53,200
 drill slots on an empty journal), so an empty journal fits a 30-day
 43,200-minute drill window. Because `revocation-checkpoint` reads only the

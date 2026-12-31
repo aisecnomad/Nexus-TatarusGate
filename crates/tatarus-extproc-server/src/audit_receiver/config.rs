@@ -346,14 +346,14 @@ impl Loaded {
         );
         ensure!(
             (256 * 1024 * 1024..=1024 * 1024 * 1024).contains(&file.max_journal_bytes),
-            "audit journal byte budget must be256MiB..1GiB"
+            "audit journal byte budget must be between 256 MiB and 1 GiB"
         );
         ensure!(
             file.max_receipts > 0
                 && file.max_receipts <= 100_000
                 && file.max_checkpoints > 0
                 && file.max_checkpoints <= 100_000,
-            "audit per-stream record ceilings must be1..100000"
+            "audit per-stream record ceilings must be between 1 and 100,000"
         );
         // The journal is not an RSS limit: the ledger also retains decoded
         // receipts, Merkle leaves, checkpoint metadata and enrolment indexes.
@@ -376,7 +376,7 @@ impl Loaded {
         ensure!(
             file.memory_budget_bytes >= required
                 && file.memory_budget_bytes <= 8 * 1024 * 1024 * 1024,
-            "audit memory budget must reserve encoded-data and index capacity within8GiB"
+            "audit memory budget must reserve encoded-data and index capacity within 8 GiB"
         );
         for path in [
             &file.socket,

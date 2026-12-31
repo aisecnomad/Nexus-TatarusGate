@@ -448,7 +448,7 @@ async fn run_within(args: Args, limit: usize) -> Result<()> {
     // Each refusal names the input it is about, and nothing that input holds.
     let config: Config =
         json(&args.config, CONFIG_LIMIT).context("cannot use the configuration")?;
-    let budget = ScanBudget::resolve(
+    let budget = ScanBudget::new(
         config.max_copies,
         config.require_free_copies,
         config.deadline_ms,
@@ -551,24 +551,17 @@ async fn run_within(args: Args, limit: usize) -> Result<()> {
         .with_profile(profile)
         .with_byte_limit(budget.wal_bytes)
         .require_access_document(applied.0, applied.1);
+    let reader = budget.bound_retention(reader, 0)?;
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(config.deadline_ms))
         .context("deadline overflow")?;
-    let reader = if let Some(capacity) = config.capacity_plan {
-        reader.with_retained_byte_budget(capacity.memory_bytes)
-    } else {
-        reader
-    };
     let union = reader.read(&transport, now, deadline).await?;
     let healthy = union
         .heads()
         .values()
         .all(|head| head.dropped_bytes_at_open == 0 && head.conflicts_refused == 0);
     let anchor = (config.trust_roots_sha256, roots.custody());
-    let limit = match config.capacity_plan {
-        Some(capacity) => limit.min(capacity.output_limit(union.retained_bytes())?),
-        None => limit,
-    };
+    let limit = budget.output_limit(limit, union.retained_bytes())?;
     let encoded = encode(now, &config.deployment, anchor, profile, &union, limit)?;
     ensure!(encoded.len() <= limit, "the export exceeds its byte limit");
     // The listing is durable before the command says anything about it. A directory left
@@ -2558,10 +2551,23 @@ mod tests {
             2
         );
 
-        // Reserving one of seven copies admits the same complete listing.
+        // Both planned and default scans count all six copies before
+        // admitting one reserved slot or rejecting an extra reservation.
+        config["capacity_plan"]["memory_bytes"] = json!(536870912);
+        config["max_copies"] = json!(7);
+        config["require_free_copies"] = json!(1);
+        rig.export(&config, "planned-headroom").await.unwrap();
+        assert_eq!(
+            rig.listing("planned-headroom")["verified"],
+            rig.listing("within-budget")["verified"]
+        );
+        config["require_free_copies"] = json!(2);
+        let error = rig.refused(&config, "planned-shortfall").await;
+        assert!(error.to_string().contains("record budget"), "{error:#}");
+        assert!(!rig.path("planned-shortfall").exists());
+
         config["capacity_plan"] = serde_json::Value::Null;
         config["deadline_ms"] = json!(120_000);
-        config["max_copies"] = json!(7);
         config["require_free_copies"] = json!(1);
         rig.export(&config, "with-headroom").await.unwrap();
         assert_eq!(

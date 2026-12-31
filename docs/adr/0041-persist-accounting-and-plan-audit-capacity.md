@@ -1,14 +1,14 @@
-# 0037. Persist gateway accounting and make history capacity explicit
+# 0041. Persist gateway accounting and make history capacity explicit
 
-Status: Proposed
+Status: Proposed.
 
 ## Context
 
-The standalone gateway used in-memory counters. Restarting it granted fresh
-budget, and multiple replicas counted independently. The existing receipt
-receiver authenticates a local journal. Some deployments also require
-encryption and a hardware checkpoint key. Longer campaigns need explicit
-memory budgets for full-history scans and sufficient room for revocations.
+The standalone gateway's in-memory counters granted fresh budget after restart,
+and multiple replicas counted independently. The existing receipt receiver
+keeps a hash-chained journal. Some deployments also require encrypted storage
+and independently retained heads. Long campaigns require explicit planning
+of memory for full-history scans and capacity for revocation records.
 Coverage measurement could lag ordinary source PRs.
 
 None of these gaps is resolved by declaring a deployment qualified or by

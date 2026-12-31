@@ -1049,8 +1049,15 @@ impl DecisionEngine {
                 .collect(),
         )?;
         self.open_by_tree.clear();
+        let mut claimed = BTreeSet::new();
         for ((tenant, _), open) in &self.open_operations {
-            if self.budgets.reserved_units(open.reservation).is_none() {
+            // Each operation owns exactly one hold. Closing it must never
+            // release another operation's budget after a restart.
+            if !claimed.insert(open.reservation.0)
+                || !self
+                    .budgets
+                    .reservation_matches(open.reservation, tenant, &open.tree)
+            {
                 return Err(crate::AccountingError::Invalid);
             }
             let count = self

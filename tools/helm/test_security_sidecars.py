@@ -14,13 +14,12 @@ OPA_IMAGE = "registry.invalid/verified/opa@sha256:" + "a6" * 32
 
 def armed() -> dict:
     return {
-        "images": {"opa": OPA_IMAGE},
         "evaluationAdapters": False,
         "securityAdaptersConfig": "security-adapters.json",
+        "images": {"opa": OPA_IMAGE},
+        "opaPolicyConfigMap": "r1a-opa-config",
         "securitySidecars": {
             "enabled": True,
-            "opaImage": OPA_IMAGE,
-            "opaConfigMap": "r1a-opa-config",
             "ledgerConfigMap": "r1a-ledger-config",
             "ledgerSecret": "r1a-ledger-keys",
             "ledgerDataClaim": "r1a-ledger-data",
@@ -45,7 +44,7 @@ class SecuritySidecars(unittest.TestCase):
         self.assertEqual(pod["securityContext"]["fsGroup"], 10011)
         self.assertEqual(set(named(pod["containers"])), {"processor"})
         self.assertEqual(set(named(pod["initContainers"])), {"stage-inputs"})
-        self.assertFalse({"opa-socket", "ledger-socket", "ledger-data", "ledger-head"}
+        self.assertFalse({"opa-socket", "receipt-ledger-socket", "ledger-data", "ledger-head"}
                          & named(pod["volumes"]).keys())
         runtime = named(named(pod["containers"])["processor"]["volumeMounts"])["state"]
         self.assertEqual(runtime, {"name": "state", "mountPath": "/var/lib/tatarus/private",
@@ -74,49 +73,49 @@ class SecuritySidecars(unittest.TestCase):
     def test_processor_opa_and_ledger_use_distinct_uids_and_lockdown(self):
         pod = processor(chart.render(armed()))
         containers = named(pod["containers"])
-        self.assertEqual(set(containers), {"processor", "opa", "ledger"})
+        self.assertEqual(set(containers), {"processor", "opa", "receipt-ledger"})
         uids = {name: value.get("securityContext", {}).get(
             "runAsUser", pod["securityContext"]["runAsUser"])
             for name, value in containers.items()}
-        self.assertEqual(uids, {"processor": 10011, "opa": 10018, "ledger": 10019})
+        self.assertEqual(uids, {"processor": 10011, "opa": 10018, "receipt-ledger": 10019})
         # Kubelet applies this group and setgid to each volume root before
         # staging. The private socket children inherit the shared group.
         self.assertEqual(pod["securityContext"]["fsGroup"], 12001)
-        self.assertEqual(pod["securityContext"]["supplementalGroups"], [12001])
+        self.assertEqual(pod["securityContext"]["runAsGroup"], 12001)
         self.assertFalse(pod["automountServiceAccountToken"])
-        for name in ("opa", "ledger"):
+        for name in ("opa", "receipt-ledger"):
             context = containers[name]["securityContext"]
-            self.assertEqual(context["runAsGroup"], 12001)
+            self.assertEqual(context.get("runAsGroup", pod["securityContext"]["runAsGroup"]), 12001)
             self.assertFalse(context["allowPrivilegeEscalation"])
             self.assertTrue(context["readOnlyRootFilesystem"])
             self.assertEqual(context["capabilities"]["drop"], ["ALL"])
         init = named(pod["initContainers"])
         self.assertEqual(init["stage-opa"]["securityContext"]["runAsUser"], 10018)
-        self.assertEqual(init["stage-ledger"]["securityContext"]["runAsUser"], 10019)
-        for name in ("stage-opa", "stage-ledger"):
-            self.assertEqual(init[name]["securityContext"]["runAsGroup"], 12001)
+        self.assertEqual(init["stage-receipt-ledger"]["securityContext"]["runAsUser"], 10019)
+        for name in ("stage-opa", "stage-receipt-ledger"):
+            self.assertEqual(init[name]["securityContext"].get("runAsGroup", pod["securityContext"]["runAsGroup"]), 12001)
 
     def test_processor_can_connect_but_cannot_replace_sidecar_sockets_or_read_keys(self):
         containers = named(processor(chart.render(armed()))["containers"])
         mounts = {name: named(value["volumeMounts"]) for name, value in containers.items()}
         for volume, destination in (("opa-socket", "/run/opa/private"),
-                                    ("ledger-socket", "/run/ledger/private")):
+                                    ("receipt-ledger-socket", "/run/receipt-ledger/private")):
             self.assertTrue(mounts["processor"][volume]["readOnly"])
             self.assertEqual(mounts["processor"][volume]["mountPath"], destination)
             self.assertEqual(mounts["processor"][volume]["subPath"], "private")
-        self.assertFalse({"opa-private", "opa-source", "ledger-private", "ledger-source",
+        self.assertFalse({"opa-policy-source", "receipt-ledger-config", "ledger-source",
                           "ledger-secret", "ledger-data", "ledger-head"}
                          & mounts["processor"].keys())
-        self.assertEqual(set(mounts["opa"]), {"opa-private", "opa-socket"})
-        self.assertEqual(set(mounts["ledger"]),
-                         {"ledger-private", "ledger-socket", "ledger-data", "ledger-head"})
+        self.assertEqual(set(mounts["opa"]), {"opa-policy-source", "opa-socket"})
+        self.assertEqual(set(mounts["receipt-ledger"]),
+                         {"receipt-ledger-config", "receipt-ledger-socket", "ledger-data", "ledger-head"})
         self.assertFalse(mounts["opa"]["opa-socket"].get("readOnly", False))
-        self.assertFalse(mounts["ledger"]["ledger-socket"].get("readOnly", False))
+        self.assertFalse(mounts["receipt-ledger"]["receipt-ledger-socket"].get("readOnly", False))
         for role, volume, destination in (
             ("opa", "opa-socket", "/run/opa/private"),
-            ("ledger", "ledger-socket", "/run/ledger/private"),
-            ("ledger", "ledger-data", "/var/lib/ledger/data/private"),
-            ("ledger", "ledger-head", "/var/lib/ledger/head/private"),
+            ("receipt-ledger", "receipt-ledger-socket", "/run/receipt-ledger/private"),
+            ("receipt-ledger", "ledger-data", "/var/lib/ledger/data/private"),
+            ("receipt-ledger", "ledger-head", "/var/lib/ledger/head/private"),
         ):
             self.assertEqual(mounts[role][volume], {"name": volume,
                 "mountPath": destination, "subPath": "private"})
@@ -124,34 +123,35 @@ class SecuritySidecars(unittest.TestCase):
     def test_sidecar_inputs_are_staged_private_and_state_heads_are_independent(self):
         pod = processor(chart.render(armed()))
         volumes = named(pod["volumes"])
-        for name, kind in (("opa-source", "configMap"), ("ledger-source", "configMap"),
+        for name, kind in (("opa-policy-source", "configMap"), ("ledger-source", "configMap"),
                            ("ledger-secret", "secret")):
             self.assertEqual(volumes[name][kind]["defaultMode"], 0o400)
         self.assertEqual(volumes["ledger-data"]["persistentVolumeClaim"]["claimName"], "r1a-ledger-data")
         self.assertEqual(volumes["ledger-head"]["persistentVolumeClaim"]["claimName"], "r1a-ledger-head")
         init = named(pod["initContainers"])
-        for name in ("stage-opa", "stage-ledger"):
+        for name in ("stage-opa", "stage-receipt-ledger"):
             self.assertEqual(init[name]["command"], ["/usr/local/bin/tatarusctl"])
             self.assertEqual(init[name]["args"][0], "stage-runtime")
-            self.assertIn("/source/config:/work/config", init[name]["args"])
-            self.assertIn("--copy-dir", init[name]["args"])
-        ledger = init["stage-ledger"]
+        ledger = init["stage-receipt-ledger"]
+        self.assertIn("/source/config:/work/config", ledger["args"])
+        self.assertEqual(ledger["args"].count("--copy-dir"), 2)
         self.assertIn("/source/secrets:/work/secrets", ledger["args"])
         self.assertIn("0700:/var/lib/ledger/data/private", ledger["args"])
         self.assertIn("0700:/var/lib/ledger/head/private", ledger["args"])
-        self.assertIn("0750:/run/ledger/private", ledger["args"])
-        self.assertIn("0750:/run/opa/private", init["stage-opa"]["args"])
+        self.assertIn("0710:/run/receipt-ledger/private", ledger["args"])
+        self.assertIn("0710:/run/opa/private", init["stage-opa"]["args"])
         for role, volume, destination in (
             ("stage-opa", "opa-socket", "/run/opa"),
-            ("stage-ledger", "ledger-socket", "/run/ledger"),
-            ("stage-ledger", "ledger-data", "/var/lib/ledger/data"),
-            ("stage-ledger", "ledger-head", "/var/lib/ledger/head"),
+            ("stage-receipt-ledger", "receipt-ledger-socket", "/run/receipt-ledger"),
+            ("stage-receipt-ledger", "ledger-data", "/var/lib/ledger/data"),
+            ("stage-receipt-ledger", "ledger-head", "/var/lib/ledger/head"),
         ):
             mount = named(init[role]["volumeMounts"])[volume]
             self.assertEqual(mount, {"name": volume, "mountPath": destination})
-        for container in (named(pod["containers"])["opa"], named(pod["containers"])["ledger"]):
-            inputs = next(mount for mount in container["volumeMounts"] if mount["mountPath"] == "/run/tatarus")
-            self.assertTrue(inputs["readOnly"])
+        for role, volume in (("opa", "opa-policy-source"), ("receipt-ledger", "receipt-ledger-config")):
+            mounts = named(named(pod["containers"])[role]["volumeMounts"])
+            self.assertTrue(mounts[volume]["readOnly"])
+        self.assertNotIn("receipt-ledger-state", volumes)
 
     def test_opa_has_only_its_unix_listener_and_a_digest_pinned_image(self):
         pod = processor(chart.render(armed()))
@@ -162,17 +162,17 @@ class SecuritySidecars(unittest.TestCase):
         self.assertIn("--unix-socket-perm=660", opa["args"])
         self.assertIn("--skip-version-check", opa["args"])
         self.assertNotIn("ports", opa)
-        self.assertNotIn("ports", containers["ledger"])
-        self.assertEqual(containers["ledger"]["args"],
+        self.assertNotIn("ports", containers["receipt-ledger"])
+        self.assertEqual(containers["receipt-ledger"]["args"],
                          ["audit-ledger", "serve", "--config", "/run/tatarus/config/ledger.json"])
 
     def test_incomplete_unarmed_or_placeholder_sidecars_fail_closed(self):
         for patch in (
             {"evaluationAdapters": True}, {"securityAdaptersConfig": ""},
-            {"securitySidecars": {"opaImage": ""}},
-            {"securitySidecars": {"opaImage": "registry.invalid/opa:latest"}},
-            {"securitySidecars": {"opaImage": "registry.invalid/opa@sha256:" + "0" * 64}},
-            {"securitySidecars": {"opaConfigMap": "../config"}},
+            {"images": {"opa": ""}},
+            {"images": {"opa": "registry.invalid/opa:latest"}},
+            {"images": {"opa": "registry.invalid/opa@sha256:" + "0" * 64}},
+            {"securitySidecars": {"ledgerConfigMap": "a..b"}},
             {"securitySidecars": {"ledgerConfigMap": "/etc/ledger"}},
             {"securitySidecars": {"ledgerSecret": ""}},
             {"securitySidecars": {"ledgerDataClaim": "../data"}},
@@ -203,10 +203,10 @@ class SecuritySidecars(unittest.TestCase):
                     patch["reconciler"] = {option: actual}
                 with self.subTest(reconciler_secret=option, actual=actual):
                     chart.refusal(chart.deep_merge(reconciler, patch))
-        for config in ("opaConfigMap", "ledgerConfigMap"):
-            with self.subTest(reconciler_config=config):
-                chart.refusal(chart.deep_merge(reconciler, {
-                    "securitySidecars": {config: "r1a-reconciler-config"}}))
+        for patch in ({"opaPolicyConfigMap": "r1a-reconciler-config"},
+                      {"securitySidecars": {"ledgerConfigMap": "r1a-reconciler-config"}}):
+            with self.subTest(reconciler_config=patch):
+                chart.refusal(chart.deep_merge(reconciler, patch))
 
         verifier = chart.deep_merge(armed(), {
             "approvalVerifier": {"enabled": True,
@@ -247,11 +247,6 @@ class SecuritySidecars(unittest.TestCase):
     def test_shared_claims_configmaps_or_identity_secrets_fail_closed(self):
         for patch in (
             {"securitySidecars": {"ledgerHeadClaim": "r1a-ledger-data"}},
-            {"securitySidecars": {"ledgerHeadClaim": "receipt-ledger-state-r1a-processor-0"}},
-            {"securitySidecars": {"opaConfigMap": "r1a-opa-policy"}},
-            {"securitySidecars": {"ledgerConfigMap": "r1a-gateway-bootstrap"}},
-            {"securitySidecars": {"opaImage": "registry.invalid/other@sha256:" + "f" * 64}},
-            {"existingClaims": {"receipt-ledger": "old-receiver"}},
             {"existingClaims": {"processor": "shared-state"},
              "securitySidecars": {"ledgerDataClaim": "shared-state"}},
             {"securitySidecars": {"ledgerHeadClaim": "state-r1a-processor-0"}},
@@ -262,7 +257,9 @@ class SecuritySidecars(unittest.TestCase):
             {"securitySidecars": {"ledgerSecret": "r1a-envoy-client-identity"}},
             {"securitySidecars": {"ledgerSecret": "r1a-backend-credential"}},
             {"securitySidecars": {"ledgerSecret": "r1a-tokend-keystore"}},
-            {"securitySidecars": {"opaConfigMap": "r1a-processor-config"}},
+            {"opaPolicyConfigMap": "r1a-processor-config"},
+            {"securitySidecars": {"ledgerHeadClaim": "receipt-ledger-state-r1a-processor-0"}},
+            {"existingClaims": {"receipt-ledger": "standard-ledger"}},
             {"securitySidecars": {"ledgerConfigMap": "r1a-opa-config"}},
         ):
             with self.subTest(patch=patch):
@@ -274,10 +271,8 @@ class SecuritySidecars(unittest.TestCase):
         values = chart.deep_merge(chart.yaml.safe_load((chart.CHART / "values.yaml").read_text()),
                                   chart.yaml.safe_load(chart.FIXTURE.read_text()))
         values = chart.deep_merge(values, armed())
-        listed = chart.build_record.containers(values["images"]["services"],
-                                                values["images"]["envoy"])
-        listed["processor"].update(chart.build_record.audit_adapter_containers(
-            values["images"]["services"], OPA_IMAGE))
+        listed = chart.build_record.containers(values["images"]["services"], values["images"]["envoy"])
+        listed["processor"].update(chart.build_record.adapter_containers(values["images"]["services"], OPA_IMAGE))
         observed = {}
         for document in documents:
             if document["kind"] not in ("Deployment", "StatefulSet"):

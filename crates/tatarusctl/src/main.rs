@@ -178,12 +178,12 @@ enum Command {
         /// Require the stream to include the previous independently retained head.
         #[arg(long)]
         checkpoint: Option<PathBuf>,
-        /// Check that this tatarusctl authority has room for this many new operator kills.
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
-        require_free_slots: Option<u64>,
         /// Explicit retained-history plan shared by the authority and subscribers.
         #[arg(long)]
         journal_budget: Option<PathBuf>,
+        /// Check that this tatarusctl authority has room for this many new operator kills.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        require_free_slots: Option<u64>,
     },
     /// Append a JSON decision receipt from a local file.
     ReceiptAppend {
@@ -321,14 +321,21 @@ fn read_journal_budget(path: Option<&Path>) -> Result<JournalBudget> {
         .validate()
 }
 
-async fn capture_checkpoint(dir: &Path, mut replica: Replica) -> Result<Head> {
-    let mut io = transport::subscribe(dir, replica.head()).await?;
+async fn capture_checkpoint(
+    dir: &Path,
+    mut replica: Replica,
+    required_capacity: Option<usize>,
+) -> Result<Head> {
+    let mut io = transport::subscribe(dir, replica.head(), required_capacity).await?;
     loop {
         match transport::read(&mut io).await? {
             Frame::Entry(entry) => replica.apply_entry(&entry)?,
             Frame::Heartbeat(heartbeat) => {
                 replica.apply_heartbeat(&heartbeat, unix_ms()?, Instant::now())?;
                 return Ok(replica.head().clone());
+            }
+            Frame::Rejected if required_capacity.is_some() => {
+                bail!("authority refused the capacity preflight or checkpoint")
             }
             Frame::Rejected | Frame::More | Frame::Committed(_) => {
                 bail!("unexpected message on subscription")
@@ -489,11 +496,11 @@ async fn main() -> Result<()> {
             key,
             freshness_key,
             checkpoint,
-            require_free_slots,
             journal_budget,
+            require_free_slots,
         } => {
-            // `tatarusctl serve` always opens with this capacity. Refuse a plan
-            // that cannot fit even on an empty journal before opening a socket.
+            // Refuse an impossible plan before opening the socket. For a preflight,
+            // require the authority to confirm the same admission capacity.
             let budget = read_journal_budget(journal_budget.as_deref())?;
             let admission = AuthorityCapacity::for_journal(budget)?;
             let capacity = u64::try_from(admission.max_entries)?;
@@ -513,7 +520,11 @@ async fn main() -> Result<()> {
                 checkpoint,
                 budget,
             )?;
-            let capture = capture_checkpoint(&dir, replica);
+            let capture = capture_checkpoint(
+                &dir,
+                replica,
+                require_free_slots.map(|_| budget.max_entries),
+            );
             let head = if require_free_slots.is_some() {
                 tokio::time::timeout(REVOCATION_CAPACITY_TIMEOUT, capture)
                     .await

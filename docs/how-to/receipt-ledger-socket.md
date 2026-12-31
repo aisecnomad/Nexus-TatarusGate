@@ -5,8 +5,8 @@ The standalone processor uses an authenticated Unix socket when
 defaults to `tatarusctl receipt-ledger` when `securityAdaptersConfig` is set.
 For an encrypted journal and hardware checkpoint signing, select the
 [encrypted receiver](run-a-receipt-ledger.md) with `securitySidecars.enabled`.
-The two receivers have different storage formats, socket paths and custody
-requirements. A custom relay must wait for durable acknowledgement before
+The two receivers share the chart’s socket path but require different storage
+formats and key custody. A custom relay must wait for durable acknowledgement before
 confirming delivery. The protocol test peer provides no durable storage.
 
 ## Run the shipped receiver (`tatarusctl receipt-ledger`)

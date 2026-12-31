@@ -176,6 +176,8 @@ class ProcessBounds(unittest.TestCase):
             while time.monotonic() < deadline:
                 exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
                 if exited is not None:
+                    self.assertEqual(exited.si_code, os.CLD_EXITED)
+                    self.assertEqual(exited.si_status, 0, "fixture parent failed to spawn its descendant")
                     self.assertTrue(ready.exists(), "fixture parent exited before readiness")
                     # Hold the live child identity through cleanup. A reaped PID
                     # can be reused before the test's finally block runs.
@@ -188,7 +190,10 @@ class ProcessBounds(unittest.TestCase):
             with patch.object(smoke.subprocess, "Popen", side_effect=start_ready):
                 with self.assertRaisesRegex(ValueError, "time budget"):
                     smoke.execute([sys.executable, "-I", "-c", parent], log, timeout=0.2)
-            child = int(log.read_text().strip())
+            pid = log.read_text().strip()
+            self.assertTrue(pid.isdecimal(), "fixture did not report the child PID")
+            self.assertEqual(pid, ready.read_text())
+            child = int(pid)
             deadline = time.monotonic() + 1
             while time.monotonic() < deadline:
                 path = Path("/proc") / str(child) / "stat"

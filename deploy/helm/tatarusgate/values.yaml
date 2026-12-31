@@ -86,13 +86,10 @@ walAccess:
 # When empty, evaluationAdapters must be explicitly set to true for isolated evaluation.
 securityAdaptersConfig: ""
 evaluationAdapters: false
-# Select the encrypted receiver in place of the standard armed receipt-ledger.
-# Set opaImage to the same verified Linux amd64 digest as images.opa.
+# Opt into the encrypted audit receiver in the armed processor Pod.
 # Initialize both the accounting and ledger stores explicitly before resuming.
 securitySidecars:
   enabled: false
-  opaImage: ""
-  opaConfigMap: ""
   ledgerConfigMap: ""
   ledgerSecret: ""
   ledgerDataClaim: ""

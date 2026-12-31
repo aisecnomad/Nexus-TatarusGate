@@ -45,7 +45,6 @@ COMMANDS = {
     "processor": ("/usr/local/bin/tatarus-extproc-server", "serve"),
     "opa": ("/opa", "run"),
     "receipt-ledger": ("/usr/local/bin/tatarusctl", "receipt-ledger"),
-    "ledger": ("/usr/local/bin/tatarus-extproc-server", "audit-ledger"),
     "connector": ("/usr/local/bin/tatarus-connector", "serve"),
     "backend": ("/usr/local/bin/tatarus-connector", "backend"),
     "tokend": ("/usr/local/bin/tatarus-tokend", "serve"),
@@ -257,6 +256,9 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
     """Check the program, its mode and the options pinned by this deployment."""
     refusals = []
     binary, first = ("/usr/local/bin/tatarusctl", "stage-runtime") if container.startswith("stage-") else COMMANDS[container]
+    encrypted = container == "receipt-ledger" and deployment.encrypted_ledger
+    if encrypted:
+        binary, first = "/usr/local/bin/tatarus-extproc-server", "audit-ledger"
     args = image["args"]
     # The chart passes literal arguments. Kubelet expands $(VAR) before
     # exec, so an inventory containing it cannot identify the options.
@@ -264,13 +266,7 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
         args = []
     if image["command"] != [binary] or args[:1] != [first]:
         refusals.append(f"{name}/{container} is not started with the chart's command")
-    if container == "ledger" and args != ["audit-ledger", "serve", "--config", "/run/tatarus/config/ledger.json"]:
-        refusals.append("ledger does not use the chart's exact receiver command")
-    if container == "opa" and "ledger" in deployment.options:
-        if args != ["run", "--server", "--skip-version-check", "--addr=unix:///run/opa/private/opa.sock",
-                    "--unix-socket-perm=660", "--config-file=/run/tatarus/config/opa.yaml", "/run/tatarus/config/policy.rego"]:
-            refusals.append("OPA does not use the chart's pinned local-only command")
-    elif container == "opa" and args != [
+    if container == "opa" and args != [
         "run",
         "--server",
         "--addr=unix:///run/opa/private/opa.sock",
@@ -279,7 +275,10 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
         "/run/opa/policy",
     ]:
         refusals.append(f"{name}/opa passes unexpected arguments")
-    if container == "receipt-ledger":
+    if encrypted:
+        if args != ["audit-ledger", "serve", "--config", "/run/tatarus/config/ledger.json"]:
+            refusals.append(f"{name}/receipt-ledger passes unexpected arguments")
+    elif container == "receipt-ledger":
         expected_flags = {
             "--socket",
             "--processor-uid",
@@ -336,7 +335,7 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
     if "--expected-desk-port" in flags and not any(opt[0] == "--expected-desk-port" for opt in options):
         refusals.append(f"{name}/{container} declares an approval Desk outside the manifest")
     for sensitive in ("--write-authority-listen", "--grant-counter-dir", "--grant-counter-postgres",
-                      "--accounting-dir", "--journal-budget", "--revocation-journal-budget"):
+                      "--accounting-dir", "--revocation-journal-budget", "--journal-budget"):
         if sensitive in flags and not any(opt[0] == sensitive for opt in options):
             refusals.append(f"{name}/{container} declares {sensitive} outside the manifest")
     refusals += [f"{name} is not started with the manifest's {option[0]}"

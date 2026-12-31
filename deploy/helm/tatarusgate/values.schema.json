@@ -38,11 +38,9 @@
     "revocationJournalBudget": {"type": "string", "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$"},
     "securitySidecars": {
       "type": "object", "additionalProperties": false,
-      "required": ["enabled", "opaImage", "opaConfigMap", "ledgerConfigMap", "ledgerSecret", "ledgerDataClaim", "ledgerHeadClaim", "ledgerResources"],
+      "required": ["enabled", "ledgerConfigMap", "ledgerSecret", "ledgerDataClaim", "ledgerHeadClaim", "ledgerResources"],
       "properties": {
         "enabled": {"type": "boolean"},
-        "opaImage": {"type": "string"},
-        "opaConfigMap": {"type": "string"},
         "ledgerConfigMap": {"type": "string"},
         "ledgerSecret": {"type": "string"},
         "ledgerDataClaim": {"type": "string"},

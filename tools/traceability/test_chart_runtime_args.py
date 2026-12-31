@@ -66,12 +66,6 @@ class ExpectedRuntimeArgs(unittest.TestCase):
     def test_every_qualified_container_matches_chart_render(self):
         variants = (
             {},
-            {"evaluationAdapters": False, "securityAdaptersConfig": "adapters.json",
-             "revocationJournalBudget": "history.json",
-             "securitySidecars": {"enabled": True, "opaImage": self.base["images"]["opa"],
-                                  "opaConfigMap": "opa-config", "ledgerConfigMap": "ledger-config",
-                                  "ledgerSecret": "ledger-keys", "ledgerDataClaim": "ledger-data",
-                                  "ledgerHeadClaim": "ledger-head"}},
             {"bootstrap": {"backend": True, "revocation": True, "notAfter": 4102444800000}},
             {"grantCounter": {"mode": "dir"}, "refreshWorkingCertificates": True,
              "processorWalPkcs11Config": "wal-signer.json", "revocationDrillTiming": True,
@@ -115,6 +109,11 @@ class ExpectedRuntimeArgs(unittest.TestCase):
                  "podLabels": {"app": "notifier"}, "port": 8443,
              }}},
             {"securityAdaptersConfig": "adapters.json", "evaluationAdapters": False},
+            {"securityAdaptersConfig": "adapters.json", "evaluationAdapters": False,
+             "revocationJournalBudget": "capacity.json",
+             "securitySidecars": {"enabled": True, "ledgerConfigMap": "audit-config",
+                                  "ledgerSecret": "audit-secret", "ledgerDataClaim": "audit-data",
+                                  "ledgerHeadClaim": "audit-head"}},
         )
         for variant in variants:
             with self.subTest(variant=variant):

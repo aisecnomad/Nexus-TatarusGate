@@ -304,13 +304,15 @@ source and tests are in
 ## Plan a larger complete scan
 
 Both commands retain the default 10,000-copy and 120,000 ms limits when you
-omit the two options below. Choose at most one option for a larger scan.
+omit the two options below. The default also applies a 512 MiB reservation
+for retained data. Choose at most one option for a larger scan.
 The `require_free_copies` preflight applies in every mode.
 
 - `large_scan_max_bytes` sets a total encoded byte limit from 1 to
   4,294,967,296. The deadline can reach 3,600,000 ms. Receipt stream, event
   and export bounds scale with the byte limit up to 256 MiB, 150,000 events
-  and 384 MiB respectively.
+  and 384 MiB respectively. This option has no separate reservation for
+  retained memory.
 - `capacity_plan` adds explicit memory, receipt and output reservations.
   The reader also enforces the 4 GiB encoded byte limit. Both options cap
   the scan at 750,000 copies.
@@ -331,7 +333,8 @@ observed replica volumes and measured verification time. The deadline can
 reach 1,800,000 ms. The hard limits are 4 GiB of accounted memory, 256 MiB
 for the receipt stream, 1,000,000 receipt events and 256 MiB for the complete
 output. `export-wal` accepts the same object but reads no receipt stream.
-Only this mode applies the following memory accounting.
+The following memory accounting applies to both the default and the explicit
+`capacity_plan`.
 
 The reader charges a fixed 16 MiB for bounded network-page, canonicalization
 and verification work. Before fetching pages it charges every reported copy
@@ -343,7 +346,10 @@ representations conservatively. A record or page still cannot exceed its own
 64 KiB or 1 MiB wire bound.
 
 The receipt stream's opened file size is checked and charged 16 times before
-reading or deserialization; growth or shrinkage during that read is refused.
+reading or deserialization. Growth or shrinkage during that read is refused.
+The JSON parser allows at most 1,024 nodes per configured event in aggregate.
+The byte allowance also bounds this total to one node per 44 bytes, with
+a minimum of 1,000,000 and a maximum of 6,000,000 for this second limit.
 The event count is checked before building the ledger. The output's effective
 limit is the smaller of `output_bytes` and the remaining reservation divided by
 16. The existing reused-ticket, competing-grant and receipt-mismatch checks run

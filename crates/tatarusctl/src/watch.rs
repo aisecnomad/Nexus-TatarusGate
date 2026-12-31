@@ -177,7 +177,7 @@ async fn follow_push(source: Source<'_>, state: &RefCell<Watch>) {
 
 async fn read_stream(dir: &Path, state: &RefCell<Watch>) -> Result<()> {
     let head = state.borrow().push.head().clone();
-    let mut io = transport::subscribe(dir, &head).await?;
+    let mut io = transport::subscribe(dir, &head, None).await?;
     loop {
         let received = transport::read(&mut io).await;
         let mut watch = state.borrow_mut();

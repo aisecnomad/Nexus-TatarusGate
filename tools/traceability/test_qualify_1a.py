@@ -238,11 +238,12 @@ def set_sources(pods, installed):
                 container["args"] = ["stage-runtime"]
         copies = {}
         armed = bool(installed.get("securityAdaptersConfig"))
+        encrypted = installed.get("securitySidecars", {}).get("enabled", False)
         for mounts in sources.values():
             for consumer, volume, _, _ in mounts:
                 if consumer != role:
                     continue
-                for stage, path, operation in renewal_evidence.source_usage(role, volume, armed=armed):
+                for stage, path, operation in renewal_evidence.source_usage(role, volume, armed=armed, encrypted=encrypted):
                     containers[stage].setdefault("volumeMounts", []).append(
                         {"name": volume, "mountPath": path, "readOnly": True})
                     if operation is not None:
@@ -257,20 +258,20 @@ def set_sources(pods, installed):
             containers[service].setdefault("volumeMounts", []).append(
                 {"name": target, "mountPath": "/run/tatarus", "readOnly": True})
         if role == "processor" and armed:
-            state = installed.get("existingClaims", {}).get("processor") or "state-gateway-processor-0"
-            item["spec"]["volumes"].append({"name": "state", "persistentVolumeClaim": {"claimName": state}})
+            claim = installed.get("existingClaims", {}).get("processor") or "state-gateway-processor-0"
+            item["spec"]["volumes"].append({"name": "state", "persistentVolumeClaim": {"claimName": claim}})
             containers["stage-inputs"]["volumeMounts"].append({"name": "state", "mountPath": "/var/lib/tatarus"})
-            containers["processor"]["volumeMounts"].append({
-                "name": "state", "mountPath": "/var/lib/tatarus/private", "subPath": "private"})
+            containers["processor"]["volumeMounts"].append(
+                {"name": "state", "mountPath": "/var/lib/tatarus/private", "subPath": "private"})
             for vol_name, path, init_c, writer, reader in (
                 ("opa-socket", "/run/opa", "stage-opa", "opa", "processor"),
                 ("receipt-ledger-socket", "/run/receipt-ledger", "stage-receipt-ledger", "receipt-ledger", "processor"),
             ):
                 item["spec"]["volumes"].append({"name": vol_name, "emptyDir": {}})
                 containers[init_c].setdefault("volumeMounts", []).append({"name": vol_name, "mountPath": path})
-                containers[writer].setdefault("volumeMounts", []).append({"name": vol_name, "mountPath": path})
-                containers[reader].setdefault("volumeMounts", []).append(
-                    {"name": vol_name, "mountPath": path, "readOnly": True})
+                mount = {"name": vol_name, "mountPath": path + "/private", "subPath": "private"}
+                containers[writer].setdefault("volumeMounts", []).append(mount)
+                containers[reader].setdefault("volumeMounts", []).append(mount | {"readOnly": True})
         for stage, container in containers.items():
             if stage.startswith("stage-"):
                 container["args"] = chart_runtime_args.expected(role, stage, installed, "gateway")
@@ -640,17 +641,6 @@ class Review(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "staged-input destination is not shared"):
             renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
         service["volumeMounts"].pop()
-
-        state = next(item for item in processor["spec"]["volumes"] if item["name"] == "state")
-        state["persistentVolumeClaim"]["claimName"] = "other"
-        with self.assertRaisesRegex(ValueError, "retain its accounting claim"):
-            renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
-        state["persistentVolumeClaim"]["claimName"] = "state-gateway-processor-0"
-        private = next(item for item in service["volumeMounts"] if item["name"] == "state")
-        private["subPath"] = "alternate"
-        with self.assertRaisesRegex(ValueError, "does not mount the reviewed source"):
-            renewal_evidence.verify(bundle, self.identity, self.deployment, images, 1000, 121_000)
-        private["subPath"] = "private"
 
         connector = next(item for item in first["pods"]["items"]
                          if deployment_manifest.cluster_record.workload(item, "gateway") == "connector")

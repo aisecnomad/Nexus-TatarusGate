@@ -819,6 +819,19 @@ impl BudgetLedger {
             .map(|active| active.reserved_units)
     }
 
+    /// Recovery must bind each open operation back to the tenant and tree
+    /// that incurred the reservation before allowing any settlement.
+    pub(crate) fn reservation_matches(
+        &self,
+        reservation: Reservation,
+        tenant_id: &str,
+        txn: &Txn,
+    ) -> bool {
+        self.reservations
+            .get(&reservation.0)
+            .is_some_and(|active| active.txn_key.0 == tenant_id && active.txn_key.1 == txn.as_str())
+    }
+
     /// Calls counted so far for `(tenant_id, txn)`.
     #[must_use]
     pub fn txn_call_count(&self, tenant_id: &str, txn: &Txn) -> u64 {

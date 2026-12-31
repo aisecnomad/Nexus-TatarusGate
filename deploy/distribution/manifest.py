@@ -82,11 +82,6 @@ def containers(services, envoy):
     }
 
 
-def audit_adapter_containers(services, opa):
-    """Encrypted journal variant using the same two scanned platform images."""
-    return {"stage-opa": services, "stage-ledger": services, "opa": opa, "ledger": services}
-
-
 def adapter_containers(services, opa):
     """Additional processor Pod containers added when securityAdaptersConfig is armed (QL-4, QL-8)."""
     return {
@@ -223,7 +218,6 @@ def main():
         "envoy_index": args.envoy_image, "opa_index": args.opa_image, "opa_image": opa,
         "containers": containers(image, envoy),
         "security_adapter_containers": adapter_containers(image, opa),
-        "audit_adapter_containers": audit_adapter_containers(image, opa),
         "base_image": labels.get("org.opencontainers.image.base.name", ""),
         "floor_sha256": build["asset_sha256"]["share/tatarusgate/policy/release-1a.cedar"],
         "files": files,

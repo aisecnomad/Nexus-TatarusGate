@@ -43,7 +43,7 @@ RENEWED = frozenset({
     "tokend.approvalDesk.codeMasterSecret",
     "approvalVerifier.identitySecret", "approvalVerifier.originSecret",
     "reconciler.identitySecret", "reconciler.configMap", "reconciler.checkpointKeySecret",
-    "securitySidecars.opaConfigMap", "securitySidecars.ledgerConfigMap", "securitySidecars.ledgerSecret",
+    "securitySidecars.ledgerConfigMap", "securitySidecars.ledgerSecret",
 })
 RENEWED_PATHS = frozenset(tuple(key.split(".")) for key in RENEWED)
 RENEWED_PREFIXES = frozenset(path[:i] for path in RENEWED_PATHS for i in range(1, len(path)))
@@ -72,6 +72,7 @@ class Deployment:
     drill_timing: bool
     delegation_check: bool = False
     publication_check: bool = False
+    encrypted_ledger: bool = False
 
 
 def encode(record: dict) -> bytes:
@@ -124,7 +125,8 @@ def read_images(inventory: bytes) -> tuple[str, str, dict, dict, dict]:
     # Both the manifest and the Pod inventory could omit the same workload. Check
     # against the build recipe, independently of anything the collector supplied.
     envoy = containers.get("gateway", {}).get("gateway")
-    require(services and envoy and opa_image and opa_image != "sha256:" + "0" * 64 and len({services, envoy, opa_image}) == 3
+    require(services and envoy and opa_image and opa_image != "sha256:" + "0" * 64
+            and len({services, envoy, opa_image}) == 3
             and containers == build_record.containers(services, envoy)
             and adapters == build_record.adapter_containers(services, opa_image),
             "the image inventory does not list the chart's exact containers and image roles")
@@ -267,24 +269,20 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
             "security sidecars require a boolean switch")
     encrypted = sidecars.get("enabled", False)
     if encrypted:
-        require(bool(adapters) and sidecars.get("opaImage") == values["images"]["opa"],
-                "security sidecars require their inventoried OPA image and armed adapters")
+        data, head = sidecars.get("ledgerDataClaim"), sidecars.get("ledgerHeadClaim")
+        require(adapters and cluster_record.text(data) and cluster_record.text(head) and data != head,
+                "the encrypted receiver requires armed adapters and separate data and head claims")
         claims = values.get("existingClaims", {})
         require(isinstance(claims, dict) and not claims.get("receipt-ledger")
                 and all(isinstance(name, str) for name in claims.values()),
                 "encrypted ledger requires dedicated claims")
+        # State from a previous installation can survive even after a workload
+        # switches to an explicit PVC. Reserve both sets of names.
         protected = {f"state-{record['release']}-{role}-0" for role in containers}
         protected.add(f"receipt-ledger-state-{record['release']}-processor-0")
         protected.update(claims.values())
-        ledger_claims = [sidecars.get(key) for key in ("ledgerDataClaim", "ledgerHeadClaim")]
-        require(all(cluster_record.text(claim) and claim not in protected for claim in ledger_claims)
-                and len(set(ledger_claims)) == 2, "encrypted ledger requires dedicated claims")
-        listed = cluster_record.parse(inventory).get("audit_adapter_containers")
-        require(isinstance(listed, dict)
-                and {name: cluster_record.image_digest(image) for name, image in listed.items()}
-                == build_record.audit_adapter_containers(images["services"], images["opa"]),
-                "encrypted audit sidecar inventory differs from the build")
-        adapter_containers = build_record.audit_adapter_containers(images["services"], images["opa"])
+        require(data not in protected and head not in protected,
+                "encrypted ledger requires dedicated claims")
     require(hex_value(roots, 64) and hex_value(pin, 64) and positive_integer(version)
             and "0" * 64 not in (roots, pin),
             "the values pin no trust roots or no WAL access document")
@@ -312,11 +310,16 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
         "backend": [["--require-attribution"]],
         "tokend": [["--expected-token-port", "8443"]],
     }
+    budget = values.get("revocationJournalBudget", "")
+    require(isinstance(budget, str) and (not budget or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}", budget)),
+            "invalid revocation capacity plan filename")
+    if budget:
+        options["processor"].append(["--revocation-journal-budget", "/run/tatarus/config/" + budget])
+        options["revocation"] = [["--journal-budget", "/run/tatarus/config/" + budget]]
     if adapters:
+        options["processor"].append(["--accounting-dir", "/var/lib/tatarus/private/accounting"])
         containers = {workload: dict(roles) for workload, roles in containers.items()}
         containers["processor"].update(adapter_containers)
-        options["processor"].append(["--accounting-dir", "/var/lib/tatarus/private/accounting"])
-    if adapters and not encrypted:
         options["opa"] = [
             ["--server"],
             ["--addr=unix:///run/opa/private/opa.sock"],
@@ -331,25 +334,20 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
             and bool(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*", domain)),
             "invalid trustDomain for armed receipt-ledger",
         )
-        options["receipt-ledger"] = [
-            ["serve"],
-            ["--socket", "/run/receipt-ledger/private/ledger.sock"],
-            ["--processor-uid", "10011"],
-            ["--socket-group", "12001"],
-            ["--state-dir", "/var/lib/tatarus/receipt-ledger/private"],
-            ["--trust-roots", "/run/tatarus/config/trust-roots.json"],
-            trusted,
-            ["--node-chain", "/run/tatarus/config/node-chain.json"],
-            ["--ledger-identity", f"spiffe://{domain}/ns/audit/sa/receipt-ledger"],
-        ]
-    budget = values.get("revocationJournalBudget", "")
-    require(isinstance(budget, str) and (not budget or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}", budget)),
-            "invalid revocation capacity plan filename")
-    if budget:
-        options["processor"].append(["--revocation-journal-budget", "/run/tatarus/config/" + budget])
-        options["revocation"] = [["--journal-budget", "/run/tatarus/config/" + budget]]
-    if encrypted:
-        options["ledger"] = [["serve"], ["--config", "/run/tatarus/config/ledger.json"]]
+        if encrypted:
+            options["receipt-ledger"] = [["serve"], ["--config", "/run/tatarus/config/ledger.json"]]
+        else:
+            options["receipt-ledger"] = [
+                ["serve"],
+                ["--socket", "/run/receipt-ledger/private/ledger.sock"],
+                ["--processor-uid", "10011"],
+                ["--socket-group", "12001"],
+                ["--state-dir", "/var/lib/tatarus/receipt-ledger/private"],
+                ["--trust-roots", "/run/tatarus/config/trust-roots.json"],
+                trusted,
+                ["--node-chain", "/run/tatarus/config/node-chain.json"],
+                ["--ledger-identity", f"spiffe://{domain}/ns/audit/sa/receipt-ledger"],
+            ]
     if "processorWalPkcs11Config" in values:
         signer = values["processorWalPkcs11Config"]
         require(isinstance(signer, str) and (not signer or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}", signer)),
@@ -392,7 +390,7 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
         sha256=hashlib.sha256(manifest).hexdigest(), commit=commit, release=record["release"],
         namespace=record["namespace"], kubernetes_version=record["kubernetes_version"],
         containers=containers, options=options, adapters=bool(adapters), programs=programs,
-        drill_timing=timing, delegation_check=delegation, publication_check=publication,
+        encrypted_ledger=encrypted, drill_timing=timing, delegation_check=delegation, publication_check=publication,
     )
 
 

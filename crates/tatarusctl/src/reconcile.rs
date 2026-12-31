@@ -47,107 +47,99 @@ pub(crate) const CONFIG_LIMIT: usize = 64 * 1024;
 const REPORT_LIMIT: usize = 16 * 1024 * 1024;
 
 /// The two audit commands must apply the same copy, byte and time ceilings.
-/// Omitting the opt-in preserves the original limits, including those of the JSON inputs.
+/// The byte-volume profile predates retained-memory accounting and has its own
+/// stream, event and output bounds. Never silently override a selected profile.
 pub(crate) struct ScanBudget {
     pub(crate) scan_copies: u64,
     pub(crate) wal_bytes: u64,
     pub(crate) export_limit: usize,
+    report_limit: usize,
     stream: Limits,
     events: usize,
+    capacity: Option<CapacityPlan>,
 }
 
 impl ScanBudget {
-    pub(crate) fn resolve(
+    pub(crate) fn new(
         copies: u64,
         require_free_copies: u64,
         deadline_ms: u64,
         large_scan_max_bytes: Option<u64>,
         capacity_plan: Option<CapacityPlan>,
     ) -> Result<Self> {
-        let Some(capacity) = capacity_plan else {
-            return Self::new(
-                copies,
-                require_free_copies,
-                deadline_ms,
-                large_scan_max_bytes,
-            );
-        };
+        const MAX_WAL_BYTES: u64 = 4_294_967_296;
         ensure!(
-            large_scan_max_bytes.is_none(),
-            "choose either capacity_plan or large_scan_max_bytes"
+            large_scan_max_bytes.is_none() || capacity_plan.is_none(),
+            "choose either large_scan_max_bytes or capacity_plan"
         );
-        CapacityPlan::resolve(Some(capacity), copies, deadline_ms)
-            .context("invalid scan budget or deadline")?;
-        // Keep the aggregate encoded-byte and copy-count limits in addition to
-        // the plan's retained-memory accounting, even for duplicate records.
-        let mut scan = Self::new(
-            copies,
-            require_free_copies,
-            deadline_ms,
-            Some(4_294_967_296),
-        )?;
-        scan.export_limit = capacity.output_bytes;
-        Ok(scan)
-    }
-
-    pub(crate) fn new(
-        copies: u64,
-        require_free_copies: u64,
-        deadline_ms: u64,
-        large_scan_max_bytes: Option<u64>,
-    ) -> Result<Self> {
-        const STANDARD_STREAM_BYTES: u64 = 16 * 1024 * 1024;
-        const MAX_STREAM_BYTES: u64 = 256 * 1024 * 1024;
-        const STANDARD_EVENTS: u64 = 10_000;
-        const MAX_EVENTS: u64 = 150_000;
-        const STANDARD_EXPORT_BYTES: u64 = 16 * 1024 * 1024;
-        const MAX_EXPORT_BYTES: u64 = 384 * 1024 * 1024;
-        let (max_copies, max_ms) = match large_scan_max_bytes {
-            None => (10_000, 120_000),
-            Some(bytes) => {
-                ensure!(
-                    (1..=4_294_967_296).contains(&bytes),
-                    "invalid large scan byte limit"
-                );
-                (750_000, 3_600_000)
-            }
-        };
         ensure!(
-            (1..=max_copies).contains(&copies) && (1..=max_ms).contains(&deadline_ms),
+            (1..=750_000).contains(&copies),
             "invalid scan budget or deadline"
         );
         let scan_copies = copies.checked_sub(require_free_copies).with_context(|| {
             format!("required free WAL copies ({require_free_copies}) exceed max_copies ({copies})")
         })?;
-        let budget = match large_scan_max_bytes {
-            None => Self {
+        if let Some(bytes) = large_scan_max_bytes {
+            ensure!(
+                (1..=MAX_WAL_BYTES).contains(&bytes),
+                "invalid large scan byte limit"
+            );
+            ensure!(
+                (1..=3_600_000).contains(&deadline_ms),
+                "invalid scan budget or deadline"
+            );
+            let stream_bytes = (bytes / 16).clamp(16 * 1024 * 1024, 256 * 1024 * 1024);
+            let stream_tokens = usize::try_from((stream_bytes / 44).clamp(1_000_000, 6_000_000))?;
+            let events = usize::try_from((bytes / 28_633).clamp(10_000, 150_000))?;
+            let export_limit = usize::try_from(
+                bytes
+                    .saturating_mul(2)
+                    .clamp(16 * 1024 * 1024, 384 * 1024 * 1024),
+            )?;
+            return Ok(Self {
                 scan_copies,
-                wal_bytes: 10_000 * 64 * 1024,
-                export_limit: usize::try_from(STANDARD_EXPORT_BYTES)?,
-                stream: Limits::new(usize::try_from(STANDARD_STREAM_BYTES)?, 32, 1_000_000),
-                events: usize::try_from(STANDARD_EVENTS)?,
+                wal_bytes: bytes,
+                export_limit,
+                report_limit: REPORT_LIMIT,
+                stream: Limits::new(usize::try_from(stream_bytes)?, 32, stream_tokens),
+                events,
+                capacity: None,
+            });
+        }
+
+        let capacity = CapacityPlan::resolve(capacity_plan, copies, deadline_ms)
+            .context("invalid scan budget or deadline")?;
+        Ok(Self {
+            scan_copies,
+            wal_bytes: if capacity_plan.is_some() {
+                MAX_WAL_BYTES
+            } else {
+                10_000 * 64 * 1024
             },
-            Some(bytes) => {
-                let stream_bytes_u64 = (bytes / 16).clamp(STANDARD_STREAM_BYTES, MAX_STREAM_BYTES);
-                let stream_bytes = usize::try_from(stream_bytes_u64)?;
-                let stream_tokens =
-                    usize::try_from((stream_bytes_u64 / 44).clamp(1_000_000, 6_000_000))?;
-                let events = usize::try_from((bytes / 28_633).clamp(STANDARD_EVENTS, MAX_EVENTS))?;
-                let export_limit = usize::try_from(
-                    bytes
-                        .saturating_mul(2)
-                        .clamp(STANDARD_EXPORT_BYTES, MAX_EXPORT_BYTES),
-                )?;
-                Self {
-                    scan_copies,
-                    wal_bytes: bytes,
-                    export_limit,
-                    stream: Limits::new(stream_bytes, 32, stream_tokens),
-                    events,
-                }
-            }
-        };
-        Ok(budget)
+            export_limit: capacity.output_bytes,
+            report_limit: capacity.output_bytes,
+            stream: capacity.stream_limits(),
+            events: capacity.receipt_events,
+            capacity: Some(capacity),
+        })
+    }
+
+    pub(crate) fn bound_retention<'a>(
+        &self,
+        reader: UnionReader<'a>,
+        reserved: usize,
+    ) -> Result<UnionReader<'a>> {
+        match self.capacity {
+            Some(plan) => Ok(reader.with_retained_byte_budget(plan.remaining(reserved)?)),
+            None => Ok(reader),
+        }
+    }
+
+    pub(crate) fn output_limit(&self, limit: usize, reserved: usize) -> Result<usize> {
+        match self.capacity {
+            Some(plan) => Ok(limit.min(plan.output_limit(reserved)?)),
+            None => Ok(limit),
+        }
     }
 }
 
@@ -715,18 +707,18 @@ fn receipt_ledger(
     roots: &TrustRoots,
     now: tatarus_core::UnixMillis,
     budget: &ScanBudget,
-    capacity: Option<CapacityPlan>,
 ) -> Result<(AuditLedger, ReceiptCounts, usize)> {
-    let (events, reserved) = if let Some(plan) = capacity {
-        plan.receipts(path)?
-    } else {
-        let events: Vec<ReceiptEvent> =
-            parse_as(&read(path, budget.stream.max_bytes)?, &budget.stream)?;
-        ensure!(
-            events.len() <= budget.events,
-            "receipt stream exceeds event limit"
-        );
-        (events, 0)
+    let (events, reserved): (Vec<ReceiptEvent>, _) = match budget.capacity {
+        Some(plan) => plan.receipts(path)?,
+        None => {
+            let events: Vec<ReceiptEvent> =
+                parse_as(&read(path, budget.stream.max_bytes)?, &budget.stream)?;
+            ensure!(
+                events.len() <= budget.events,
+                "receipt stream exceeds event limit"
+            );
+            (events, 0)
+        }
     };
     let mut ledger = AuditLedger::new(identity);
     let mut counts = ReceiptCounts::default();
@@ -839,12 +831,12 @@ impl ScanReport<'_> {
 }
 
 pub(crate) async fn run(args: Args) -> Result<()> {
-    run_within(args, usize::MAX).await
+    run_within(args, 256 * 1024 * 1024).await
 }
 
 async fn run_within(args: Args, report_limit: usize) -> Result<()> {
     let config: Config = json(&args.config, CONFIG_LIMIT)?;
-    let budget = ScanBudget::resolve(
+    let budget = ScanBudget::new(
         config.max_copies,
         config.require_free_copies,
         config.deadline_ms,
@@ -995,7 +987,6 @@ async fn run_within(args: Args, report_limit: usize) -> Result<()> {
         &roots,
         now,
         &budget,
-        config.capacity_plan,
     )?;
     let prior = match (&args.previous_checkpoint, expected) {
         (None, Some(pin)) if args.auto_chain => Some(
@@ -1018,14 +1009,10 @@ async fn run_within(args: Args, report_limit: usize) -> Result<()> {
         .with_profile(profile)
         .with_byte_limit(budget.wal_bytes)
         .require_access_document(applied.0, applied.1);
+    let reader = budget.bound_retention(reader, receipt_reserved)?;
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(config.deadline_ms))
         .context("deadline overflow")?;
-    let reader = if let Some(capacity) = config.capacity_plan {
-        reader.with_retained_byte_budget(capacity.remaining(receipt_reserved)?)
-    } else {
-        reader
-    };
     let union = match prior.as_ref() {
         Some(checkpoint) => {
             reader
@@ -1037,10 +1024,7 @@ async fn run_within(args: Args, report_limit: usize) -> Result<()> {
     let reserved = receipt_reserved
         .checked_add(union.retained_bytes())
         .context("audit reservation overflow")?;
-    let report_limit = match config.capacity_plan {
-        Some(capacity) => report_limit.min(capacity.output_limit(reserved)?),
-        None => report_limit.min(REPORT_LIMIT),
-    };
+    let report_limit = budget.output_limit(report_limit.min(budget.report_limit), reserved)?;
     let records = union.records();
     let references = ticket_references(records.approval_uses.iter().map(|approval| {
         let statement = approval.statement();
@@ -1143,52 +1127,52 @@ mod tests {
 
     #[test]
     fn extended_scans_require_explicit_bounded_capacity() {
-        let plan = CapacityPlan {
-            memory_bytes: 512 * 1024 * 1024,
-            receipt_stream_bytes: 16 * 1024 * 1024,
-            receipt_events: 10_001,
-            output_bytes: 16 * 1024 * 1024,
-        };
-        assert!(ScanBudget::resolve(10_001, 1, 2_000, Some(1), Some(plan)).is_err());
-        assert!(ScanBudget::resolve(750_001, 0, 2_000, None, Some(plan)).is_err());
-        assert_eq!(
-            ScanBudget::resolve(10_001, 1, 2_000, None, Some(plan))
-                .unwrap()
-                .scan_copies,
-            10_000
-        );
-        let standard = ScanBudget::new(10_000, 0, 120_000, None).unwrap();
+        let standard = ScanBudget::new(10_000, 0, 120_000, None, None).unwrap();
         assert_eq!(standard.scan_copies, 10_000);
         assert_eq!(standard.wal_bytes, 655_360_000);
         assert_eq!(standard.events, 10_000);
         assert_eq!(standard.export_limit, 16 * 1024 * 1024);
-        assert!(ScanBudget::new(10_001, 0, 120_000, None).is_err());
-        assert!(ScanBudget::new(1, 0, 120_001, None).is_err());
-        assert!(ScanBudget::new(10, 11, 1_000, None).is_err());
-        assert_eq!(ScanBudget::new(10, 10, 1_000, None).unwrap().scan_copies, 0);
+        assert!(ScanBudget::new(10_001, 0, 120_000, None, None).is_err());
+        assert!(ScanBudget::new(1, 0, 120_001, None, None).is_err());
+        assert!(ScanBudget::new(10, 11, 1_000, None, None).is_err());
+        assert_eq!(
+            ScanBudget::new(10, 10, 1_000, None, None)
+                .unwrap()
+                .scan_copies,
+            0
+        );
 
-        let tiny = ScanBudget::new(10_000, 0, 120_000, Some(1)).unwrap();
+        let tiny = ScanBudget::new(10_000, 0, 120_000, Some(1), None).unwrap();
         assert_eq!(tiny.wal_bytes, 1);
         assert_eq!(tiny.events, 10_000);
         assert_eq!(tiny.stream.max_bytes, 16 * 1024 * 1024);
         assert_eq!(tiny.export_limit, 16 * 1024 * 1024);
 
         let bytes = Some(4_294_967_296);
-        let large = ScanBudget::new(750_000, 1_000, 3_600_000, bytes).unwrap();
+        let large = ScanBudget::new(750_000, 1_000, 3_600_000, bytes, None).unwrap();
         assert_eq!(large.scan_copies, 749_000);
         assert_eq!(large.events, 150_000);
         assert_eq!(large.stream.max_bytes, 256 * 1024 * 1024);
         assert_eq!(large.export_limit, 384 * 1024 * 1024);
-        assert!(ScanBudget::new(0, 0, 1, bytes).is_err());
-        assert!(ScanBudget::new(1, 0, 0, bytes).is_err());
-        assert!(ScanBudget::new(750_001, 0, 1, bytes).is_err());
-        assert!(ScanBudget::new(1, 0, 3_600_001, bytes).is_err());
-        assert!(ScanBudget::new(1, 0, 1, Some(0)).is_err());
-        assert!(ScanBudget::new(1, 0, 1, Some(4_294_967_297)).is_err());
+        assert!(ScanBudget::new(0, 0, 1, bytes, None).is_err());
+        assert!(ScanBudget::new(1, 0, 0, bytes, None).is_err());
+        assert!(ScanBudget::new(750_001, 0, 1, bytes, None).is_err());
+        assert!(ScanBudget::new(1, 0, 3_600_001, bytes, None).is_err());
+        assert!(ScanBudget::new(1, 0, 1, Some(0), None).is_err());
+        assert!(ScanBudget::new(1, 0, 1, Some(4_294_967_297), None).is_err());
+        let plan = CapacityPlan::resolve(None, 1, 1000).unwrap();
+        assert!(ScanBudget::new(1, 0, 1, bytes, Some(plan)).is_err());
+        assert!(ScanBudget::new(750_001, 0, 1, None, Some(plan)).is_err());
+        let explicit = ScanBudget::new(10_001, 1, 120_001, None, Some(plan)).unwrap();
+        assert_eq!(explicit.scan_copies, 10_000);
+        assert_eq!(explicit.wal_bytes, 4_294_967_296);
+        assert_eq!(explicit.output_limit(1024, 0).unwrap(), 1024);
+        assert!(explicit.output_limit(1024, plan.memory_bytes).is_err());
+        assert_eq!(standard.stream.max_nodes, 1_000_000);
         // Capacity model only. Five 6 KiB copies per replica and minute
         // include a four-record read plus the revocation entry itself.
         let copies = 43_200 * 5 * 3;
-        let campaign = ScanBudget::new(copies, 0, 3_600_000, bytes).unwrap();
+        let campaign = ScanBudget::new(copies, 0, 3_600_000, bytes, None).unwrap();
         assert!(copies.saturating_mul(6144) <= campaign.wal_bytes);
     }
 
@@ -1683,7 +1667,7 @@ mod tests {
             checkpoint_store: Some(store_dir.path().to_path_buf()),
         };
         let mut reservation = config.clone();
-        reservation["require_free_copies"] = serde_json::json!(10002);
+        reservation["require_free_copies"] = serde_json::json!(10_002);
         fs::write(&config_file, canonical_bytes_of(&reservation).unwrap()).unwrap();
         let error = run(initialize()).await.unwrap_err();
         assert!(error.to_string().contains("exceed max_copies"), "{error:#}");
@@ -1692,7 +1676,7 @@ mod tests {
         assert!(!store_dir.path().join("store.lock").exists());
 
         // An empty log fits when the full copy budget is reserved.
-        reservation["require_free_copies"] = serde_json::json!(10001);
+        reservation["require_free_copies"] = serde_json::json!(10_001);
         fs::write(&config_file, canonical_bytes_of(&reservation).unwrap()).unwrap();
         run(initialize()).await.unwrap();
         fs::write(&config_file, canonical_bytes_of(&config).unwrap()).unwrap();

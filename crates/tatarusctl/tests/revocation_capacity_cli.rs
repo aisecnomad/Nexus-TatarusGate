@@ -101,6 +101,33 @@ fn capacity_preflight_uses_verified_head_and_leaves_the_journal_unchanged() -> R
         thread::sleep(Duration::from_millis(10));
     }
 
+    // The signed journal head alone cannot attest the authority's configured
+    // capacity. An incorrect larger plan must not overstate available slots.
+    let budget = work.path().join("budget.json");
+    fs::write(
+        &budget,
+        br#"{"max_entries":65536,"reserved_bytes":536870912}"#,
+    )?;
+    let mismatched = cli()
+        .args([
+            "revocation-checkpoint",
+            "--dir",
+            ".",
+            "--cluster",
+            "drill",
+            "--key",
+            "entry.pub",
+            "--freshness-key",
+            "freshness.pub",
+            "--journal-budget",
+            "budget.json",
+            "--require-free-slots",
+            "65536",
+        ])
+        .output()?;
+    assert!(!mismatched.status.success());
+    assert!(mismatched.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&mismatched.stderr).contains("capacity"));
     let legacy_empty = checkpoint(None)?;
     assert!(!legacy_empty.status.success());
     assert!(

@@ -451,6 +451,48 @@ fn local_accounting_survives_engine_reload_and_refuses_unchecked_replacement() {
 
 #[cfg(unix)]
 #[test]
+fn local_accounting_rejects_misbound_or_reused_reservations_on_restart() {
+    let directory = private_accounting_dir();
+    {
+        let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+        shared
+            .enable_local_accounting(directory.path(), true)
+            .unwrap();
+        for call in [Call::new(1, 1), Call::new(1, 2)] {
+            let output = shared
+                .evaluate_call(&call.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+                .unwrap();
+            assert_eq!(output.record.outcome, RecordedOutcome::Allow);
+        }
+    }
+
+    let path = directory.path().join("accounting.json");
+    let committed = std::fs::read(&path).unwrap();
+    let (_, payload) = committed.split_at_checked(65).unwrap();
+    let snapshot: serde_json::Value = serde_json::from_slice(payload).unwrap();
+    let mut wrong_tenant = snapshot.clone();
+    wrong_tenant["open"][0][0][0] = serde_json::json!("tenant-b");
+    let mut wrong_tree = snapshot.clone();
+    wrong_tree["open"][0][1] = serde_json::json!(Txn::from_random([2; 16]));
+    let mut duplicate = snapshot.clone();
+    duplicate["open"][1][2] = snapshot["open"][0][2].clone();
+
+    for invalid in [wrong_tenant, wrong_tree, duplicate] {
+        // A valid checksum is insufficient proof of internal consistency.
+        let payload = serde_json::to_string(&invalid).unwrap();
+        let digest = tatarus_crypto::sha256(payload.as_bytes()).to_hex();
+        std::fs::write(&path, format!("{digest}\n{payload}")).unwrap();
+        let recovered = SharedEngine::new(engine(BudgetPolicy::default()));
+        assert!(matches!(
+            recovered.enable_local_accounting(directory.path(), false),
+            Err(tatarus_engine::AccountingError::Invalid)
+        ));
+        assert!(recovered.with(|_| ()).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn local_accounting_does_not_restore_a_spent_tree_budget_on_restart() {
     let directory = private_accounting_dir();
     let policy = BudgetPolicy {

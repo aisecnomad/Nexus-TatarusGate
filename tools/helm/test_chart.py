@@ -2385,8 +2385,6 @@ class CompositeChartTests(unittest.TestCase):
             "opa_index": opa_index, "opa_image": values["images"]["opa"],
             "programs": {name: "d" * 64 for name in build_record.SERVICES},
             "containers": build_record.containers(values["images"]["services"], values["images"]["envoy"]),
-            "audit_adapter_containers": build_record.audit_adapter_containers(
-                values["images"]["services"], values["images"]["opa"]),
             "security_adapter_containers": build_record.adapter_containers(
                 values["images"]["services"], values["images"]["opa"]),
         }).encode()
@@ -2421,7 +2419,7 @@ class CompositeChartTests(unittest.TestCase):
             renewal_evidence.installed_sources({"kind": "List", "items": pods}, installed, sources, values)
             processor = next(pod["spec"] for pod in pods if pod["metadata"]["name"] == "r1a-processor-0")
             for mount in processor["containers"][0]["volumeMounts"]:
-                if mount["name"] == "ledger-socket":
+                if mount["name"] == "receipt-ledger-socket":
                     mount["subPath"] = "other"
             with self.assertRaisesRegex(ValueError, "does not mount the reviewed source"):
                 renewal_evidence.installed_sources({"kind": "List", "items": pods}, installed, sources, values)
@@ -2438,12 +2436,10 @@ class CompositeChartTests(unittest.TestCase):
         self.assertEqual(len(manifests), 4)
 
     def test_armed_encrypted_ledger_matches_the_build_and_renewal_mounts(self):
-        opa = yaml.safe_load((CHART / "values.yaml").read_text())["images"]["opa"]
         _, refusals, _ = self.deployed({
             "securityAdaptersConfig": "security-adapters.json", "evaluationAdapters": False,
             "revocationJournalBudget": "journal.json",
-            "securitySidecars": {"enabled": True, "opaImage": opa.partition("@")[0] + "@sha256:" + "f" * 64,
-                                 "opaConfigMap": "opa-config", "ledgerConfigMap": "ledger-config",
+            "securitySidecars": {"enabled": True, "ledgerConfigMap": "ledger-config",
                                  "ledgerSecret": "ledger-keys", "ledgerDataClaim": "ledger-data",
                                  "ledgerHeadClaim": "ledger-head"}})
         self.assertEqual(refusals, [])
@@ -2533,7 +2529,6 @@ class CompositeChartTests(unittest.TestCase):
             "approvalVerifier.identitySecret": "verifier-identity-v2", "approvalVerifier.originSecret": "origin-v2",
             "reconciler.identitySecret": "reconciler-identity-v2", "reconciler.configMap": "reconciler-config-v2",
             "reconciler.checkpointKeySecret": "checkpoint-key-v2",
-            "securitySidecars.opaConfigMap": "opa-config-v2",
             "securitySidecars.ledgerConfigMap": "ledger-config-v2",
             "securitySidecars.ledgerSecret": "ledger-keys-v2",
         }

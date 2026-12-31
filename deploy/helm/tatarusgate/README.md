@@ -9,7 +9,7 @@ This chart creates eight single-port ClusterIP Services. Replace `NAME` with the
 | Service | Workload and containers | Persistent state |
 | --- | --- | --- |
 | `NAME-gateway:8443` | Deployment with stock Envoy (UID 10010) listening with mutual TLS. | None. Its staged identities use a memory volume. |
-| `NAME-processor:9443` | StatefulSet with the external processor (10011). Armed deployments add OPA (10018) and a receipt receiver (10019). | Version guards, accepted policy floor and signed outcome journal under `/var/lib/tatarus/private`. Armed adapters require separately initialized durable accounting. The encrypted ledger uses separate data and head claims. |
+| `NAME-processor:9443` | StatefulSet with the external processor (10011). Armed adapters add same-Pod OPA (10018) and a receipt receiver (10019). | Version guards, accepted policy floor and signed outcome journal under `/var/lib/tatarus/private`. Armed adapters require separately initialized durable accounting. The encrypted receiver uses separate existing data and head claims. |
 | `NAME-connector:8443` | StatefulSet with the connector (10012) and backend (10013) sharing only the local socket at `/run/backend/private/records.sock`. The backend owns the socket directory and grants traversal to GID 12000. | The backend alone mounts the volume containing `/var/lib/tatarus/store`. |
 | `NAME-tokend:8443` | Token Service StatefulSet (10014). | Version guards and replay state as configured. The software key store is evaluation custody. |
 | `NAME-revocation:8443` | Revocation StatefulSet (10015) with an mTLS reader and private operator socket. | `/var/lib/tatarus/private/journal` and the private operator directory. |
@@ -35,30 +35,26 @@ symlink or a private directory owned by another UID; it does not change
 ownership, erase state or reset accounting. Correct ownership offline before
 starting a restored claim.
 
-By default an armed deployment runs `tatarusctl receipt-ledger` with OPA.
-Setting `securitySidecars.enabled=true` selects the encrypted `audit-ledger`
-receiver and private OPA staging. Use a new installation with separately
-provisioned claims. This changes the StatefulSet volume templates and the
-receiver storage format. Fence the prior writer and retain its history.
-Set `securitySidecars.opaImage` to the same verified Linux amd64 manifest as
-`images.opa`. Supply distinct `opaConfigMap`,
-`ledgerConfigMap` and `ledgerSecret`, and independently protected `ledgerDataClaim`
-and `ledgerHeadClaim`. The processor can connect through read-only socket mounts;
-it receives no ledger keys or storage mounts. Sidecar inputs are copied as private
-files under their own UIDs. See [receipt receiver commissioning](../../../docs/how-to/run-a-receipt-ledger.md)
+`securityAdaptersConfig` adds the local OPA and `tatarusctl receipt-ledger`
+containers. To run the encrypted receiver in the same ledger role, also set
+`securitySidecars.enabled=true`. Supply `ledgerConfigMap`, `ledgerSecret`,
+`ledgerDataClaim` and `ledgerHeadClaim` under `securitySidecars`. The claims
+must have independent custody. Leave `existingClaims.receipt-ledger` unset
+in this mode. The two journal formats are distinct. Preserve the old writer's
+journal and verify continuity before switching modes. The chart performs no
+automatic migration. See [receiver commissioning](../../../docs/how-to/run-a-receipt-ledger.md)
 for hardware custody, roster, explicit initialization, capacity planning and export.
-The default ledger memory limit is 3 GiB. Review the configured reservation and
+Review the 3 GiB default memory limit against the configured reservation and
 runtime headroom before installation.
 
-Sidecar Pods use `fsGroup: 12001`. Kubelet's setgid volume roots let the staged
-socket directories inherit that shared group. OPA owns its `private` socket
-directory as UID `10018`, and the ledger owns its socket directory as UID
-`10019`, each mode `0750`. Their runtime mounts, including the processor's
-read-only peer mounts, expose only this `private` subpath. The ledger similarly
-mounts the `private` subpath of each journal claim at the existing
-`/var/lib/ledger/data/private` and `/var/lib/ledger/head/private` paths, owned by
-UID `10019` with mode `0700`. These writable state and socket volume roots are
-visible only during staging.
+The armed processor Pod uses `fsGroup: 12001`. Kubelet's setgid volume roots
+let the staged socket directories inherit that shared group. The OPA and
+ledger UIDs own their respective socket directories with mode `0710`. The
+runtime containers mount only the `private` subpaths. The processor mounts
+both read-only and has no access to ledger keys or data. The encrypted ledger
+mounts the `private` subpath of each journal claim at
+`/var/lib/ledger/data/private` and `/var/lib/ledger/head/private`, owned by
+UID `10019` with mode `0700`. Only the init container sees their volume roots.
 This layout keeps writable `fsGroup` roots out of the runtime paths checked by
 the accounting and receiver guards. Keep the image's `/run` and `/var/lib`
 ancestors owned by root with no group/world write permission; unsafe images or
@@ -89,10 +85,10 @@ ledger Secret must also be separate from the enabled reconciler's identity and
 checkpoint key, the approval verifier's identity and origin, and the Approval
 Desk's code master. The chart checks both default names and explicit overrides.
 
-The distribution records the standard and encrypted sidecar roles in
-`security_adapter_containers` and `audit_adapter_containers`. The installed
-containers must match the selected inventory. Retain independent OPA image
-signature and vendor module verification with the candidate.
+Use the generated `image-values.yaml` with the verified OPA platform manifest.
+The four additional container roles are listed in `distribution.json` in
+`security_adapter_containers`. Retain independent verification of the OPA
+image signature and vendor module with the candidate.
 
 For a larger revocation history, `revocationJournalBudget` names a reviewed plan
 in the authority and processor ConfigMaps. Set the Token Service's inline
@@ -231,9 +227,9 @@ Because the chart configures three receipt WAL replicas, you must set `walAccess
 
 By default `evaluationAdapters` is `false` and `securityAdaptersConfig` is empty, so rendering fails closed until you choose one mode explicitly:
 
-- **Armed security adapters** with the default receiver. Place your adapter configuration file (for example `security-adapters.json`) in ConfigMap `NAME-processor-config` — which `stage-inputs` copies to `/run/tatarus/config/` with mode `0400` owned by UID `10011` — stage your Rego policy bundle in `opaPolicyConfigMap` (default `NAME-opa-policy`), and set `securityAdaptersConfig: security-adapters.json` (with `evaluationAdapters: false`). The chart automatically adds two UID-isolated sidecars to the processor Pod under shared GID `12001`:
+- **Armed security adapters:** Place your adapter configuration file (for example `security-adapters.json`) in ConfigMap `NAME-processor-config` — which `stage-inputs` copies to `/run/tatarus/config/` with mode `0400` owned by UID `10011` — stage your Rego policy bundle in `opaPolicyConfigMap` (default `NAME-opa-policy`), and set `securityAdaptersConfig: security-adapters.json` (with `evaluationAdapters: false`). The chart automatically adds two UID-isolated sidecars to the processor Pod under shared GID `12001`:
   - `opa` (UID `10018`, digest-pinned static distroless `images.opa`) listening on `/run/opa/private/opa.sock` (`0660`), mounting only `opa-policy-source` read-only and its socket directory (zero Secrets).
-  - `receipt-ledger` (UID `10019`, `tatarusctl receipt-ledger serve`) listening on `/run/receipt-ledger/private/ledger.sock` (`0660`, verified `SO_PEERCRED` for UID `10011`), persisting verified hash-chained receipts to its own `receipt-ledger-state` PVC (overrideable via `existingClaims.receipt-ledger`) with zero processor identity Secrets.
+  - `receipt-ledger` (UID `10019`, by default `tatarusctl receipt-ledger serve`) listening on `/run/receipt-ledger/private/ledger.sock` (`0660`, verified `SO_PEERCRED` for UID `10011`), persisting verified hash-chained receipts to its own `receipt-ledger-state` PVC (overrideable via `existingClaims.receipt-ledger`) with zero processor identity Secrets. The [encrypted mode](#security-services-and-durable-initialization) replaces this command and volume with its own configuration and separate data and head claims.
   Point `security-adapters.json` at `/run/opa/private/opa.sock` (UID `10018`) and `/run/receipt-ledger/private/ledger.sock` (UID `10019`), and use the distribution's `image-values.yaml` so `images.services`, `images.envoy`, and `images.opa` match the exact `linux/amd64` manifests checked by [release qualification](../../../docs/how-to/qualify-release-1a.md#the-cluster-record). External OpenFGA and Vault peers are admitted via `externalDependencies.openfga` and `externalDependencies.vault`.
 - **Isolated engineering evaluation:** Set `evaluationAdapters: true` (never combined with `securityAdaptersConfig`) when exercising the governed read pilot without OPA, OpenFGA, receipt spool, or Vault adapters.
 

@@ -308,10 +308,6 @@ class BuildRecord(unittest.TestCase):
             "opa": self.opa_ref,
             "receipt-ledger": inventory["oci_image"],
         })
-        self.assertEqual(inventory["audit_adapter_containers"], {
-            "stage-opa": inventory["oci_image"], "stage-ledger": inventory["oci_image"],
-            "opa": self.opa_ref, "ledger": inventory["oci_image"],
-        })
         values = (self.root / "image-values.yaml").read_bytes()
         self.assertEqual(
             values.decode(),
