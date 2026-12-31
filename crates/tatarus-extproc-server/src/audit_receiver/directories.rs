@@ -7,7 +7,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path};
 
 use anyhow::{Result, ensure};
-use rustix::fs::{AtFlags, Mode, OFlags, linkat, open, openat, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, fstat, linkat, open, openat, statat, unlinkat};
 
 #[derive(Clone, Copy)]
 pub(super) enum Access {
@@ -143,13 +143,30 @@ impl Directory {
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o600),
         )?);
-        write(&mut file)?;
-        file.sync_all()?;
-        self.check()?;
-        linkat(self.file(), &staged, self.file(), name, AtFlags::empty())?;
-        self.file().sync_all()?;
+        // Cleanup starts only after exclusive creation. Keep the descriptor
+        // open and check the staged name both before linking and before removal.
+        let check_staged = |file: &File| -> Result<()> {
+            let held = fstat(file)?;
+            let current = statat(self.file(), &staged, AtFlags::SYMLINK_NOFOLLOW)?;
+            ensure!(
+                held.st_dev == current.st_dev && held.st_ino == current.st_ino,
+                "staged audit export was replaced"
+            );
+            Ok(())
+        };
+        let published = (|| -> Result<()> {
+            write(&mut file)?;
+            file.sync_all()?;
+            self.check()?;
+            check_staged(&file)?;
+            linkat(self.file(), &staged, self.file(), name, AtFlags::empty())?;
+            self.file().sync_all()?;
+            Ok(())
+        })();
+        check_staged(&file)?;
         unlinkat(self.file(), &staged, AtFlags::empty())?;
         self.file().sync_all()?;
+        published?;
         self.check()?;
         Ok(())
     }
@@ -209,7 +226,32 @@ mod tests {
         assert!(result.is_err());
         assert!(held.check().is_err());
         assert!(!parent.join("receipts.json").exists());
-        assert!(!old.join("receipts.json").exists());
+        assert_eq!(fs::read_dir(&old).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn failed_writes_remove_partial_exports_but_never_remove_a_replacement() {
+        let root = private();
+        let held = Directory::open(root.path(), Access::Private).unwrap();
+        let name = OsStr::new("receipts.json");
+        let partial = held.publish(name, |file| {
+            file.write_all(b"partial")?;
+            anyhow::bail!("simulated write failure")
+        });
+        assert!(partial.is_err());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+
+        let replaced = held.publish(name, |file| {
+            file.write_all(b"original")?;
+            let staged = fs::read_dir(root.path())?.next().unwrap()?.path();
+            fs::remove_file(&staged)?;
+            fs::write(staged, b"replacement")?;
+            Ok(())
+        });
+        assert!(replaced.is_err());
+        assert!(!root.path().join(name).exists());
+        let replacement = fs::read_dir(root.path()).unwrap().next().unwrap().unwrap();
+        assert_eq!(fs::read(replacement.path()).unwrap(), b"replacement");
     }
 
     #[test]
@@ -244,5 +286,10 @@ mod tests {
             fs::read(root.path().join("receipts.json")).unwrap(),
             b"evidence"
         );
+        let entries: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![OsStr::new("receipts.json")]);
     }
 }
