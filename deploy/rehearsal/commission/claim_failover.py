@@ -34,7 +34,15 @@ try:
     session.do_handshake()
 except ssl.SSLWantReadError:
     pass
-with socket.create_connection((sys.argv[1], 8443), timeout=3) as sock:
+try:
+    connection = socket.create_connection((sys.argv[1], 8443), timeout=3)
+except TimeoutError:
+    print("connect-timeout")
+    sys.exit(1)
+except OSError:
+    print("connect-error")
+    sys.exit(1)
+with connection as sock:
     sock.sendall(outgoing.read())
     try:
         first = sock.recv(1)
@@ -130,12 +138,25 @@ def _state(target):
     return row[2]
 
 
+class _ProbeConnectTimeout(RuntimeError):
+    """No TCP connection was established, so a TLS stall cannot be inferred."""
+
+
+class _ProbeConnectError(RuntimeError):
+    """A DNS or connection error is also inconclusive."""
+
+
 def _check(ns, role, target, paused):
     """Corroborate task state with a new connection through the Service."""
     _require(_state(target) == ("PAUSED" if paused else "RUNNING"))
-    response = _output(*commission.observer_kube(ns), "exec", commission.AUDITOR, "-c", "reader", "--",
-                       "python3", "-I", "-B", "-c", TLS_PROBE, commission.service_host(role), limit=128)
-    _require(response == (b"timeout\n" if paused else b"handshake\n"))
+    command = (*commission.observer_kube(ns), "exec", commission.AUDITOR, "-c", "reader", "--",
+               "python3", "-I", "-B", "-c", TLS_PROBE, commission.service_host(role))
+    code, response = commission.bounded_output(command, 128, 15)
+    if code and response == b"connect-timeout\n":
+        raise _ProbeConnectTimeout
+    if code and response == b"connect-error\n":
+        raise _ProbeConnectError
+    _require(code == 0 and response == (b"timeout\n" if paused else b"handshake\n"))
 
 
 def _read(kube, fixture, uids, digest, *options, timeout=45):
@@ -184,8 +205,8 @@ def run(kube, fixture, uids, *, measure_latency=False):
         targets = {role: _target(ns, nodes, uids, role) for role in commission.WALS}
         _require({node for node, _ in targets.values()} == set(nodes.values()))
         _require(len({task for _, task in targets.values()}) == len(targets))
-        stage = "initial TLS response"
         for role, target in targets.items():
+            stage = f"{role} initial TLS response"
             _check(ns, role, target, False)
         measurements = {}
         if measure_latency:
@@ -198,8 +219,9 @@ def run(kube, fixture, uids, *, measure_latency=False):
         for role, target in targets.items():
             node, task = target
             samples, during, after = [], [], []
-            for _ in range(batches):
-                stage = "task identity before pause"
+            for batch in range(1, batches + 1):
+                probe = f"{role} batch {batch}/{batches}"
+                stage = f"{probe} task identity before pause"
                 _require(target == _target(ns, nodes, uids, role) and _state(target) == "RUNNING")
                 paused_or_ambiguous = True
                 try:
@@ -211,17 +233,18 @@ def run(kube, fixture, uids, *, measure_latency=False):
                     except Exception:
                         paused_or_ambiguous = _state(target) != "RUNNING"
                         raise
-                    stage = "paused service"
+                    stage = f"{probe} paused TLS probe before reads"
                     _check(ns, role, target, True)
+                    stage = f"{probe} other replica states before reads"
                     _require(all(_state(other) == "RUNNING" for other in targets.values() if other != target))
-                    stage = "read during pause"
+                    stage = f"{probe} read during pause"
                     during.append(_read(kube, fixture, uids, digest) is not None)
                     if measure_latency:
-                        stage = "read latency during verified pause"
+                        stage = f"{probe} read latency during verified pause"
                         samples.extend(read_latency(kube, fixture, uids, digest, paused=True))
-                    stage = "other replica states after reads"
+                    stage = f"{probe} other replica states after reads"
                     _require(all(_state(other) == "RUNNING" for other in targets.values() if other != target))
-                    stage = "paused TLS probe after reads"
+                    stage = f"{probe} paused TLS probe after reads"
                     _check(ns, role, target, True)
                 finally:
                     # A timed-out or ambiguous pause can have taken effect. Always
@@ -231,10 +254,11 @@ def run(kube, fixture, uids, *, measure_latency=False):
                         previous, stage = stage, "resume"
                         _tasks(node, "resume", task)
                         stage = previous
-                stage = "restored service"
+                stage = f"{probe} restored service"
                 _check(ns, role, target, False)
+                stage = f"{probe} restored task identity"
                 _require(target == _target(ns, nodes, uids, role))
-                stage = "read after resume"
+                stage = f"{probe} read after resume"
                 after.append(_read(kube, fixture, uids, digest) is not None)
             # Each replica counts only if every one of its probes succeeded.
             served += all(during)
@@ -251,6 +275,12 @@ def run(kube, fixture, uids, *, measure_latency=False):
                 "conditions": measurements,
             }
         return result
+    except _ProbeConnectTimeout:
+        stage += " (TCP connect timed out)"
+    except _ProbeConnectError:
+        stage += " (DNS or TCP connection failed)"
+    except subprocess.TimeoutExpired:
+        stage += " (command timed out)"
     except (OSError, subprocess.SubprocessError, KeyError, IndexError, TypeError, ValueError, RuntimeError):
         pass
     raise RuntimeError(f"WAL failover diagnostic failed during {stage}")
