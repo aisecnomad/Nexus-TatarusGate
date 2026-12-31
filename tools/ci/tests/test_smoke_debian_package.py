@@ -163,8 +163,10 @@ class ProcessBounds(unittest.TestCase):
                   f"Path({str(ready)!r}).write_text(str(child.pid))")
         real_popen = smoke.subprocess.Popen
         processes = []
+        child_handle = None
 
         def start_ready(*args, **kwargs):
+            nonlocal child_handle
             process = real_popen(*args, **kwargs)
             processes.append(process)
             # Synchronize fixture startup before execute starts its deadline.
@@ -175,6 +177,9 @@ class ProcessBounds(unittest.TestCase):
                 exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
                 if exited is not None:
                     self.assertTrue(ready.exists(), "fixture parent exited before readiness")
+                    # Hold the live child identity through cleanup. A reaped PID
+                    # can be reused before the test's finally block runs.
+                    child_handle = os.pidfd_open(int(ready.read_text()))
                     return process
                 time.sleep(0.01)
             self.fail("fixture parent did not finish spawning its descendant")
@@ -204,11 +209,13 @@ class ProcessBounds(unittest.TestCase):
                     smoke.stop(process)
                 if process.stdout is not None:
                     process.stdout.close()
-            if ready.exists():
+            if child_handle is not None:
                 try:
-                    os.kill(int(ready.read_text()), signal.SIGKILL)
+                    signal.pidfd_send_signal(child_handle, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+                finally:
+                    os.close(child_handle)
 
     def test_ambient_secrets_are_not_forwarded(self):
         with patch.dict(os.environ, {"GH_TOKEN": "fixture-secret-not-a-credential", "DPKG_ROOT": "/wrong"}):

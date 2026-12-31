@@ -267,8 +267,18 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
             "security sidecars require a boolean switch")
     encrypted = sidecars.get("enabled", False)
     if encrypted:
-        require(bool(adapters) and cluster_record.image_digest(sidecars.get("opaImage")) == images["opa"],
+        require(bool(adapters) and sidecars.get("opaImage") == values["images"]["opa"],
                 "security sidecars require their inventoried OPA image and armed adapters")
+        claims = values.get("existingClaims", {})
+        require(isinstance(claims, dict) and not claims.get("receipt-ledger")
+                and all(isinstance(name, str) for name in claims.values()),
+                "encrypted ledger requires dedicated claims")
+        protected = {f"state-{record['release']}-{role}-0" for role in containers}
+        protected.add(f"receipt-ledger-state-{record['release']}-processor-0")
+        protected.update(claims.values())
+        ledger_claims = [sidecars.get(key) for key in ("ledgerDataClaim", "ledgerHeadClaim")]
+        require(all(cluster_record.text(claim) and claim not in protected for claim in ledger_claims)
+                and len(set(ledger_claims)) == 2, "encrypted ledger requires dedicated claims")
         listed = cluster_record.parse(inventory).get("audit_adapter_containers")
         require(isinstance(listed, dict)
                 and {name: cluster_record.image_digest(image) for name, image in listed.items()}
