@@ -83,6 +83,20 @@ class SecuritySidecarInventory(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 deployment(configured=configured)
 
+    def test_encrypted_receiver_refuses_missing_or_reused_claims(self):
+        for value in (None, "", 3, "ledger-data", "state-gateway-processor-0",
+                      "receipt-ledger-state-gateway-processor-0", "processor-disk"):
+            configured = settings()
+            configured["existingClaims"] = {"processor": "processor-disk"}
+            configured["securitySidecars"]["ledgerHeadClaim"] = value
+            with self.subTest(claim=value), self.assertRaisesRegex(ValueError, "dedicated claims"):
+                deployment(configured=configured)
+        configured = settings()
+        configured["securitySidecars"]["enabled"] = False
+        expected = deployment(configured=configured)
+        self.assertIn("receipt-ledger", expected.containers["processor"])
+        self.assertNotIn("ledger", expected.containers["processor"])
+
     def test_inventory_cannot_omit_or_add_security_containers(self):
         for name in ("stage-opa", "stage-ledger", "opa", "ledger"):
             image = build()
