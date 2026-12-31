@@ -357,8 +357,12 @@ fn read_nofollow_regular(path: &Path, limit: usize) -> Result<Vec<u8>> {
         "{} must be a regular file, not a symlink",
         path.display()
     );
-    let fd = open(path, OFlags::RDONLY | OFlags::NOFOLLOW, Mode::empty())
-        .with_context(|| format!("open {}", path.display()))?;
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("open {}", path.display()))?;
     let file = File::from(fd);
     let opened = file.metadata()?;
     ensure!(
@@ -786,6 +790,13 @@ impl StoreState {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
 
+        // The pinned directory can be renamed without changing the locked
+        // store, but loosening its permissions must stop new writes.
+        if !self.state_dir.metadata().is_ok_and(|meta| {
+            meta.is_dir() && check_private_meta(&meta, self.owner, "state directory").is_ok()
+        }) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         if self.journal_file.is_none() {
             let fd = openat(
                 &self.state_dir,
@@ -824,6 +835,18 @@ impl StoreState {
         let Some(file) = self.journal_file.as_mut() else {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         };
+        let current = statat(&self.state_dir, JOURNAL_FILE, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let opened = fstat(&*file).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if current.st_dev != opened.st_dev
+            || current.st_ino != opened.st_ino
+            || opened.st_nlink != 1
+            || opened.st_uid != self.owner
+            || opened.st_mode & 0o077 != 0
+            || u64::try_from(opened.st_size).ok() != Some(self.bytes)
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         if file.write_all(&buf).is_err() || file.sync_data().is_err() {
             if file
                 .set_len(self.bytes)
@@ -1621,12 +1644,43 @@ mod tests {
         .unwrap();
         fs::rename(&state, &locked).unwrap();
         std::os::unix::fs::symlink(&other, &state).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            store
+                .register_chains(vec![fix.node_chain.clone()], &fix.roots, fix.now)
+                .is_err()
+        );
+        assert!(!locked.join(JOURNAL_FILE).exists());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
         store
             .register_chains(vec![fix.node_chain], &fix.roots, fix.now)
             .unwrap();
         assert!(locked.join(JOURNAL_FILE).is_file());
         assert!(!other.join(JOURNAL_FILE).exists());
         assert!(open_state_dir(&state.join("."), owner).is_err());
+
+        // A replaced journal name must never acknowledge a detached append.
+        let original = locked.join("old-journal");
+        fs::rename(locked.join(JOURNAL_FILE), &original).unwrap();
+        fs::write(locked.join(JOURNAL_FILE), b"replacement").unwrap();
+        let before = fs::read(&original).unwrap();
+        assert_eq!(
+            store.persist_events(
+                vec![LedgerEvent::CloseFlushed {
+                    stream: fix.stream,
+                    position: Head {
+                        receipts: 0,
+                        checkpoints: 0
+                    },
+                }],
+                fix.now,
+                vec![],
+                vec![],
+            ),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(fs::read(original).unwrap(), before);
     }
 
     #[tokio::test]

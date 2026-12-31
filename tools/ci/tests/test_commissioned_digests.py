@@ -115,8 +115,8 @@ class CommissionedDigestsTests(unittest.TestCase):
         reads = []
         hash_regular = commissioned_digests._hash_regular
 
-        def record_read(parent, name):
-            digest = hash_regular(parent, name)
+        def record_read(parent, name, expected):
+            digest = hash_regular(parent, name, expected)
             if name == "a-scan.json":
                 reads.append(digest)
             return digest
@@ -147,6 +147,64 @@ class CommissionedDigestsTests(unittest.TestCase):
         with mock.patch("os.fdopen", side_effect=replace_after_open):
             with self.assertRaisesRegex(SystemExit, "file changed"):
                 commissioned_digests.digests(self.root)
+
+    def test_refuses_symlinked_root_and_hardlinked_files(self):
+        with tempfile.TemporaryDirectory() as links:
+            root_link = Path(links) / "root"
+            root_link.symlink_to(self.root)
+            with self.assertRaises(SystemExit):
+                commissioned_digests.digests(root_link)
+        for path in ("backend-recovery.json", "commissioned-scans/summary.json"):
+            with self.subTest(path=path):
+                alias = self.root / "alias.json"
+                os.link(self.root / path, alias)
+                with self.assertRaisesRegex(SystemExit, "bounded regular file"):
+                    commissioned_digests.digests(self.root)
+                alias.unlink()
+
+    def test_refuses_excessive_nesting_and_file_count(self):
+        with mock.patch.object(commissioned_digests, "MAX_SCAN_FILES", 3):
+            self.assertEqual(len(commissioned_digests.digests(self.root)), 3)
+        with mock.patch.object(commissioned_digests, "MAX_SCAN_FILES", 2):
+            with self.assertRaisesRegex(SystemExit, "file count"):
+                commissioned_digests.digests(self.root)
+        deep = self.root / "commissioned-scans"
+        for i in range(commissioned_digests.MAX_SCAN_DEPTH):
+            deep = deep / f"d{i}"
+        deep.mkdir(parents=True)
+        (deep / "leaf.json").write_bytes(b"{}")
+        self.assertEqual(len(commissioned_digests.digests(self.root)), 4)
+        (deep / "extra").mkdir()
+        with self.assertRaisesRegex(SystemExit, "nesting"):
+            commissioned_digests.digests(self.root)
+
+    def test_empty_directories_are_bounded_across_the_tree(self):
+        (self.root / "commissioned-scans" / "nested" / "empty").mkdir()
+        with mock.patch.object(commissioned_digests, "MAX_SCAN_DIRS", 2):
+            with self.assertRaisesRegex(SystemExit, "directory count"):
+                commissioned_digests.digests(self.root)
+
+    def test_refuses_a_different_file_or_directory_before_open(self):
+        open_file = os.open
+        for name in ("backend-recovery.json", "nested"):
+            with self.subTest(name=name):
+                target = self.root / name if name.endswith(".json") else self.root / "commissioned-scans" / name
+                replacement = self.root / "replacement"
+                if target.is_dir():
+                    replacement.mkdir()
+                    (replacement / "a-scan.json").write_bytes(b"changed")
+                else:
+                    replacement.write_bytes(b"changed")
+
+                def replace_before_open(path, flags, **kwargs):
+                    if path == name:
+                        target.rename(self.root / f"old-{name}")
+                        replacement.rename(target)
+                    return open_file(path, flags, **kwargs)
+
+                with mock.patch("os.open", side_effect=replace_before_open):
+                    with self.assertRaisesRegex(SystemExit, "changed before hashing"):
+                        commissioned_digests.digests(self.root)
 
 
 if __name__ == "__main__":

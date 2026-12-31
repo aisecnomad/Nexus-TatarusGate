@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tatarus_core::{Clock, OperationId, Sha256Digest, SystemClock, UnixMillis};
 
 mod arrivals;
+mod directory;
 mod snapshot;
 use arrivals::{ArrivalBook, PendingArrival};
 const MAX_PENDING_ARRIVALS: usize = 64;
@@ -286,7 +287,7 @@ impl MemoryBackend {
         max_arrival_bytes: u64,
     ) -> std::io::Result<Self> {
         let mut backend = Self::with_clock(clock);
-        backend.snapshot = Some(if let Some(records) = seed {
+        let snapshot = if let Some(records) = seed {
             for record in records {
                 backend.seed(record).map_err(std::io::Error::other)?;
             }
@@ -299,12 +300,12 @@ impl MemoryBackend {
             let snapshot = Snapshot::open(directory, false, owner)?;
             backend.state = Mutex::new(snapshot.load()?);
             snapshot
-        });
+        };
         backend.arrivals = Mutex::new(ArrivalBook::open_durable(
-            directory,
-            owner,
+            snapshot.directory.clone(),
             max_arrival_bytes,
         )?);
+        backend.snapshot = Some(snapshot);
         {
             let mut state = backend.lock();
             backend.flush_pending_arrivals(&mut state).map_err(|_| {
@@ -455,8 +456,14 @@ impl MemoryBackend {
     }
 
     fn check_store(&self) -> Result<(), BackendError> {
-        if self.snapshot.as_ref().is_some_and(Snapshot::uncertain) {
-            return Err(BackendError::OutcomeUnknown);
+        if let Some(snapshot) = &self.snapshot {
+            if snapshot.uncertain() {
+                return Err(BackendError::OutcomeUnknown);
+            }
+            snapshot
+                .directory
+                .check()
+                .map_err(|_| BackendError::Unavailable)?;
         }
         Ok(())
     }
@@ -812,6 +819,40 @@ mod tests {
         drop(backend);
         std::fs::write(path.join("records.v1"), b"corrupt").unwrap();
         assert!(open(None).is_err(), "do not start from a partial snapshot");
+    }
+
+    #[test]
+    fn expiry_cleanup_stays_in_the_locked_store_if_its_path_is_replaced() {
+        use std::fs;
+        use std::path::PathBuf;
+        #[derive(Debug)]
+        struct ReplaceDirectory(PathBuf);
+        impl Clock for ReplaceDirectory {
+            fn now(&self) -> UnixMillis {
+                fs::rename(self.0.join("store"), self.0.join("locked")).unwrap();
+                fs::rename(self.0.join("other"), self.0.join("store")).unwrap();
+                UnixMillis(11)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let owner = dir.path().metadata().unwrap().uid();
+        let snapshot = Snapshot::open(&path, true, owner).unwrap();
+        let other = dir.path().join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("records.pending"), b"untouched").unwrap();
+        let clock = ReplaceDirectory(dir.path().to_path_buf());
+        let backend = backend();
+        assert_eq!(
+            snapshot.save(&backend.lock(), Some((&clock, UnixMillis(11)))),
+            Err(BackendError::Expired)
+        );
+        assert!(!dir.path().join("locked/records.pending").exists());
+        assert_eq!(
+            fs::read(path.join("records.pending")).unwrap(),
+            b"untouched"
+        );
     }
 
     #[test]

@@ -19,7 +19,8 @@ not the last, because a flood is how an attacker buys a tired approver.
    subject, requesting workload and logical agent. Verify the suspected
    source against the deployment's own record of live trees before revoking
    anything; no tool in this repository lists the live trees of an agent or
-   workload. The desk's `GET /v1/tickets/{id}` returns ticket status. Its
+   workload. Poll `GET /v1/tickets/{id}` with the intake identity that
+   created the ticket to retrieve its status. Its
    response contains neither the subject nor the actor chain.
 
 3. Quarantine the source. Kill the workload the alert names, with
@@ -29,10 +30,10 @@ not the last, because a flood is how an attacker buys a tired approver.
    logical agent with `--kind logical-agent`. A logical-agent kill stops the
    trees carrying that label but is advisory, because the label is the
    runtime's word (`REV-023`). Record the reason code `approval_flood`. Then
-   cancel the pending tickets of those trees through the deployment's own
-   control: the ticket desk in this repository has no cancel or void route.
-   If cancellation is unavailable, block redemption until the affected
-   tickets have expired.
+   use the creating intake identity to send an empty
+   `POST /v1/tickets/{id}/void` for each pending ticket. If the identity is
+   compromised or unavailable, or a ticket has already been handed off,
+   block redemption until the affected tickets have expired.
 
    ```bash
    tatarusctl kill --dir "$REVOCATION_DIR" --cluster "$CLUSTER" --key "$REVOCATION_PUBKEY" \

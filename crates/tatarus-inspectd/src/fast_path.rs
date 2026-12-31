@@ -734,10 +734,14 @@ fn contains_normalized_secret(text: &str) -> bool {
     if contains_normalized_secret_raw(&lowered) {
         return true;
     }
-    if let Some(unescaped) = unescape_json_and_url_delimiters(&lowered) {
-        return contains_normalized_secret_raw(&unescaped);
-    }
-    false
+    let Some(views) = unescape_json_and_url_delimiters(&lowered) else {
+        return false;
+    };
+    contains_normalized_secret_raw(&views.decoded)
+        || views
+            .separated
+            .as_deref()
+            .is_some_and(contains_normalized_secret_raw)
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
@@ -749,21 +753,59 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn unescape_json_and_url_delimiters(text: &str) -> Option<String> {
+// Escaped punctuation can be part of a PEM label or JWT, or a separator
+// beside one. Decode once, forking a second view only where they differ.
+// Neither buffer grows beyond the original input, and neither is decoded again.
+struct SecretViews {
+    decoded: String,
+    separated: Option<String>,
+}
+
+impl SecretViews {
+    fn with_prefix(text: &str, end: usize) -> Self {
+        let mut decoded = String::with_capacity(text.len());
+        decoded.push_str(text.get(..end).unwrap_or_default());
+        Self {
+            decoded,
+            separated: None,
+        }
+    }
+
+    fn push(&mut self, ch: char) {
+        self.decoded.push(ch);
+        if let Some(separated) = &mut self.separated {
+            separated.push(ch);
+        }
+    }
+
+    fn push_escape(&mut self, ch: char) {
+        if matches!(ch, '-' | '.' | '_') {
+            let separated = self.separated.get_or_insert_with(|| {
+                let mut text = String::with_capacity(self.decoded.capacity());
+                text.push_str(&self.decoded);
+                text
+            });
+            separated.push(' ');
+            self.decoded.push(ch);
+        } else if ch.is_ascii_alphanumeric() {
+            self.push(ch.to_ascii_lowercase());
+        } else {
+            self.push(' ');
+        }
+    }
+}
+
+fn unescape_json_and_url_delimiters(text: &str) -> Option<SecretViews> {
     if !text.as_bytes().iter().any(|&b| b == b'\\' || b == b'%') {
         return None;
     }
     let bytes = text.as_bytes();
-    let mut out: Option<String> = None;
+    let mut out: Option<SecretViews> = None;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes.get(i).copied().unwrap_or(0);
         if b == b'\\' {
-            let buf = out.get_or_insert_with(|| {
-                let mut s = String::with_capacity(text.len());
-                s.push_str(text.get(..i).unwrap_or(""));
-                s
-            });
+            let buf = out.get_or_insert_with(|| SecretViews::with_prefix(text, i));
             if let Some(&next) = bytes.get(i.saturating_add(1)) {
                 if matches!(
                     next,
@@ -785,11 +827,7 @@ fn unescape_json_and_url_delimiters(text: &str) -> Option<String> {
                     && let (Some(hi), Some(lo)) = (hex_nibble(h2), hex_nibble(h3))
                 {
                     let ch = char::from((hi << 4) | lo);
-                    buf.push(if ch.is_ascii_alphanumeric() {
-                        ch.to_ascii_lowercase()
-                    } else {
-                        ' '
-                    });
+                    buf.push_escape(ch);
                     i = i.saturating_add(6);
                     continue;
                 }
@@ -807,17 +845,9 @@ fn unescape_json_and_url_delimiters(text: &str) -> Option<String> {
         {
             let decoded = (hi << 4) | lo;
             if decoded < 0x80 {
-                let buf = out.get_or_insert_with(|| {
-                    let mut s = String::with_capacity(text.len());
-                    s.push_str(text.get(..i).unwrap_or(""));
-                    s
-                });
+                let buf = out.get_or_insert_with(|| SecretViews::with_prefix(text, i));
                 let ch = char::from(decoded);
-                buf.push(if ch.is_ascii_alphanumeric() {
-                    ch.to_ascii_lowercase()
-                } else {
-                    ' '
-                });
+                buf.push_escape(ch);
                 i = i.saturating_add(3);
                 continue;
             }
@@ -1162,6 +1192,22 @@ mod tests {
     }
 
     #[test]
+    fn escaped_punctuation_can_still_separate_credentials() {
+        // Literal dots inside the token must survive even when the leading
+        // escape is treated as a separator.
+        let token = "eyjheaderabc.eyjpayloadxyz.abcdefghijklmnop";
+        for boundary in ["%2D", "%5F", r"\u002d", r"\u005f"] {
+            assert!(contains_normalized_secret(&format!(
+                "field{boundary}{token}"
+            )));
+        }
+        assert!(contains_normalized_secret(
+            r"-----BEGIN%2EPRIVATE\u005fKEY-----"
+        ));
+        assert!(!contains_normalized_secret("field%2dordinary.value%5fhere"));
+    }
+
+    #[test]
     fn normalized_secret_guard_catches_case_folded_credentials_without_false_positives() {
         assert!(contains_normalized_secret(
             "use key akiaiosfodnn7example to read"
@@ -1182,6 +1228,18 @@ mod tests {
         ));
         assert!(contains_normalized_secret(
             "-----Begin RSA Private Key----- body -----End RSA Private Key-----"
+        ));
+        assert!(contains_normalized_secret(
+            "%2d%2d%2d%2d%2dBEGIN%20PRIVATE%20KEY%2d%2d%2d%2d%2d"
+        ));
+        assert!(contains_normalized_secret(
+            r"\u002d\u002d\u002d\u002d\u002dBEGIN\u0020RSA\u0020PRIVATE\u0020KEY\u002d\u002d\u002d\u002d\u002d"
+        ));
+        assert!(contains_normalized_secret(
+            "tok%3deyJhbGciOiJIUzI1NiIs%2eeyJzdWIiOiIxMjM0NTY3ODkwIn0%2ec2lnbmF0dXJl%2d%5f12345"
+        ));
+        assert!(contains_normalized_secret(
+            r#"{"t":"eyJhbGciOiJIUzI1NiIs\u002eeyJzdWIiOiIxMjM0NTY3ODkwIn0\u002ec2lnbmF0dXJl\u002d\u005f12345"}"#
         ));
         assert!(contains_normalized_secret("AkIaIOSFODNN7EXAMPLE"));
         assert!(!contains_normalized_secret(

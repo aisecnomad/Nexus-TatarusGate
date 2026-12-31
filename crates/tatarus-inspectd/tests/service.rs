@@ -730,6 +730,25 @@ async fn upstream_classifier_blocks_subtle_injection_never_clears_local_secret_a
         }
     ));
 
+    // Cover both interpretations of escaped punctuation through the real
+    // classifier client. A clean upstream response must never be requested.
+    for encoded in [
+        "field%2Deyjheaderabc.eyjpayloadxyz.abcdefghijklmnop",
+        r"-----BEGIN%2EPRIVATE\u005fKEY-----",
+        "eyjheaderabc%2Eeyjpayloadxyz%2Eabcdefghijklmno%5F",
+        r"\u002d\u002d\u002d\u002d\u002dBEGIN PRIVATE KEY-----",
+    ] {
+        let screened = c1.screen(&input("acme", encoded)).await.unwrap();
+        assert_eq!(screened.action, InspectionAction::Block);
+        assert!(matches!(
+            screened.remote,
+            RemoteScreen::Verdict {
+                verdict: ContentClassifierVerdict::MaliciousBlock,
+                ..
+            }
+        ));
+    }
+
     assert_eq!(fake.requests(), 1, "local blocks must not leave inspectd");
     served.stop().await;
     fake.stop().await;

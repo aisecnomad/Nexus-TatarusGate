@@ -3,15 +3,16 @@
 //! publishes the complete transaction. Only a synchronized directory can
 //! acknowledge it. A second process must open the same store after failover.
 
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rustix::fs::{AtFlags, OFlags, renameat, unlinkat};
 use tatarus_core::{Clock, UnixMillis};
 use tatarus_crypto::sha256;
 
+use super::directory::StoreDir;
 use super::{BackendError, State};
 
 const COMMITTED: &str = "records.v1";
@@ -22,46 +23,17 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(super) struct Snapshot {
-    path: PathBuf,
     // The lock is on the directory because each commit replaces the file.
-    directory: File,
-    owner: u32,
+    pub(super) directory: Arc<StoreDir>,
     uncertain: AtomicBool,
-}
-
-fn private(metadata: &Metadata, owner: u32) -> io::Result<()> {
-    if metadata.mode() & 0o077 != 0 || metadata.uid() != owner {
-        Err(io::Error::other("store must be private to its owner"))
-    } else {
-        Ok(())
-    }
 }
 
 impl Snapshot {
     pub(super) fn open(path: &Path, create: bool, owner: u32) -> io::Result<Self> {
-        if create {
-            DirBuilder::new().mode(0o700).create(path)?;
-            let parent = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            File::open(parent)?.sync_all()?;
-        }
-        let metadata = fs::symlink_metadata(path)?;
-        private(&metadata, owner)?;
-        if !metadata.is_dir() {
-            return Err(io::Error::other("expected a private store directory"));
-        }
-        let directory = File::open(path)?;
-        let opened = directory.metadata()?;
-        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
-            return Err(io::Error::other("store changed while opening"));
-        }
-        directory.try_lock().map_err(io::Error::other)?;
+        let directory = Arc::new(StoreDir::open(path, owner, create)?);
+        directory.file.try_lock().map_err(io::Error::other)?;
         Ok(Self {
-            path: path.to_owned(),
             directory,
-            owner,
             uncertain: AtomicBool::new(false),
         })
     }
@@ -71,14 +43,12 @@ impl Snapshot {
     }
 
     pub(super) fn load(&self) -> io::Result<State> {
-        let path = self.path.join(COMMITTED);
-        let metadata = fs::symlink_metadata(&path)?;
-        private(&metadata, self.owner)?;
-        if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_BYTES {
-            return Err(io::Error::other("invalid store file or size"));
-        }
+        let (file, len) = self
+            .directory
+            .read_file(COMMITTED, MAX_BYTES)?
+            .ok_or_else(|| io::Error::other("missing record store"))?;
         let mut bytes = Vec::new();
-        File::open(path)?
+        (&file)
             .take(MAX_BYTES.saturating_add(1))
             .read_to_end(&mut bytes)?;
         let Some((checksum, payload)) = bytes.split_at_checked(32) else {
@@ -86,7 +56,8 @@ impl Snapshot {
         };
         // This detects storage corruption. Directory ownership and the
         // operator's storage controls are the integrity boundary.
-        if u64::try_from(bytes.len()).ok() != Some(metadata.len())
+        if u64::try_from(bytes.len()).ok() != Some(len)
+            || self.directory.check_file(COMMITTED, &file)? != len
             || sha256(payload).as_bytes() != checksum
         {
             return Err(io::Error::other("corrupt record store"));
@@ -118,12 +89,12 @@ impl Snapshot {
         }
         // A leftover staging file was never committed. It must never
         // replace the published snapshot on recovery.
-        match fs::remove_file(self.path.join(PENDING)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        self.directory.check()?;
+        match unlinkat(&self.directory.file, PENDING, AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
         }
-        self.directory.sync_all()?;
+        self.directory.file.sync_all()?;
         Ok(state)
     }
 
@@ -140,31 +111,44 @@ impl Snapshot {
         {
             return Err(BackendError::Unavailable);
         }
-        let temporary = self.path.join(PENDING);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)
+        let mut file = self
+            .directory
+            .open_file(PENDING, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)
             .map_err(|_| BackendError::Unavailable)?;
-        let publish = || {
+        let mut publish = || {
             file.write_all(sha256(&payload).as_bytes())
                 .and_then(|()| file.write_all(&payload))
                 .and_then(|()| file.sync_all())
                 .map_err(|_| BackendError::Unavailable)?;
-            drop(file);
+            self.directory
+                .check()
+                .map_err(|_| BackendError::Unavailable)?;
+            self.directory
+                .check_file(PENDING, &file)
+                .map_err(|_| BackendError::Unavailable)?;
             // The token can expire during synchronization. Recheck at the
             // publication point while still holding the write lock.
             if expiry.is_some_and(|(clock, at)| clock.now() >= at) {
                 return Err(BackendError::Expired);
             }
-            fs::rename(&temporary, self.path.join(COMMITTED)).map_err(|_| BackendError::Unavailable)
+            renameat(
+                &self.directory.file,
+                PENDING,
+                &self.directory.file,
+                COMMITTED,
+            )
+            .map_err(|_| BackendError::Unavailable)
         };
         if let Err(error) = publish() {
-            drop(fs::remove_file(&temporary));
+            if self.directory.check_file(PENDING, &file).is_ok() {
+                let _removed = unlinkat(&self.directory.file, PENDING, AtFlags::empty());
+            }
             return Err(error);
         }
-        if self.directory.sync_all().is_err() {
+        if self.directory.file.sync_all().is_err()
+            || self.directory.check().is_err()
+            || self.directory.check_file(COMMITTED, &file).is_err()
+        {
             // The old and new states are both possible after a crash.
             // Require a reopen before answering from memory or writing again.
             self.uncertain.store(true, Ordering::Release);

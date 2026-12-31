@@ -359,6 +359,9 @@ The following constraints apply at startup and during operation.
 - `intake_callers` and `ceremony_callers` must each be non-empty, mutually
   disjoint, inside the pinned trust domain, and distinct from both
   `notifier.identity` and the Token Service's own SPIFFE ID.
+- Use the same intake SPIFFE ID to create a ticket, poll its status and
+  void it while pending. Other intake identities receive 404 even during
+  handoff. The creator also receives 404 until notice delivery completes.
 - `code_master_secret` must be owner-only (`0600` or `0400`) containing 32 raw
   bytes or 64 hex characters. The `registry` must verify under the pinned
   `trust_roots`, obey monotonic version checks in `state_dir`, and contain at
