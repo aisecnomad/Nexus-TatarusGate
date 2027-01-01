@@ -758,3 +758,51 @@ fn clock_refusal_after_verifying_pending_receipts_is_consistent_across_replay() 
         1
     );
 }
+
+#[test]
+fn journal_refuses_symlinked_directories_parent_traversal_and_writable_modes() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new();
+    let j = DurableAuditLedger::create(f.config()).unwrap();
+    let floor = j.head().unwrap();
+    drop(j);
+
+    let outer = TempDir::new().unwrap();
+    fs::set_permissions(outer.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let data_link = outer.path().join("data-link");
+    symlink(f.data.path(), &data_link).unwrap();
+    let head_link = outer.path().join("head-link");
+    symlink(f.witness.path(), &head_link).unwrap();
+
+    // Symlinked data_dir or head_dir must be refused on both open and open_read_only.
+    let mut cfg = f.config();
+    cfg.data_dir = &data_link;
+    assert!(DurableAuditLedger::open(cfg, floor).is_err());
+    let mut cfg = f.config();
+    cfg.data_dir = &data_link;
+    assert!(DurableAuditLedger::open_read_only(cfg, floor).is_err());
+
+    let mut cfg = f.config();
+    cfg.head_dir = &head_link;
+    assert!(DurableAuditLedger::open(cfg, floor).is_err());
+    let mut cfg = f.config();
+    cfg.head_dir = &head_link;
+    assert!(DurableAuditLedger::open_read_only(cfg, floor).is_err());
+
+    // Parent traversal (`..`) components must be refused even when resolving to the real directory.
+    let data_name = f.data.path().file_name().unwrap();
+    let traversal = f.data.path().join("..").join(data_name);
+    let mut cfg = f.config();
+    cfg.data_dir = &traversal;
+    assert!(DurableAuditLedger::open(cfg, floor).is_err());
+    let mut cfg = f.config();
+    cfg.data_dir = &traversal;
+    assert!(DurableAuditLedger::open_read_only(cfg, floor).is_err());
+
+    // Group-writable data_dir must be refused even in open_read_only.
+    fs::set_permissions(f.data.path(), fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(DurableAuditLedger::open_read_only(f.config(), floor).is_err());
+    fs::set_permissions(f.data.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(DurableAuditLedger::open_read_only(f.config(), floor).is_ok());
+}

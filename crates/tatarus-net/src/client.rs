@@ -121,10 +121,21 @@ impl Address {
             && host.split('.').all(|label| {
                 !label.is_empty()
                     && label.len() <= MAX_LABEL_BYTES
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
                     && label
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            });
+            })
+            // Require the final label to start with an ASCII letter (all IANA
+            // TLDs including `xn--` punycode and single-label service names do).
+            // Rejects non-canonical `inet_aton`/`getaddrinfo` IPv4 disguises
+            // such as `0177.0.0.1`, `0x7f.0x1`, `127.1` and `2130706433`.
+            && host
+                .rsplit('.')
+                .next()
+                .and_then(|tld| tld.as_bytes().first())
+                .is_some_and(u8::is_ascii_alphabetic);
         if !well_formed {
             return Err(AddressError::InvalidHost);
         }
@@ -1125,6 +1136,13 @@ mod tests {
             ".",
             "a..b",
             "a.b.",
+            "-bad.internal",
+            "bad-.internal",
+            "0177.0.0.1",
+            "0x7f.0x1",
+            "127.1",
+            "2130706433",
+            "169.254.0xa9fe",
             "host name",
             "host/path",
             "user@host",

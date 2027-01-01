@@ -3421,6 +3421,90 @@ class CompositeChartTests(unittest.TestCase):
             with self.subTest(skip_schema=skip_bad):
                 refusal(skip_bad, "--skip-schema-validation")
 
+    def test_pod_disruption_budget_and_spiffe_csi_opt_in_boundaries(self) -> None:
+        default_docs = render()
+        self.assertEqual(by_kind(default_docs, "PodDisruptionBudget"), [])
+        for workload in by_kind(default_docs, "Deployment") + by_kind(default_docs, "StatefulSet"):
+            vols = {v["name"] for v in workload["spec"]["template"]["spec"].get("volumes", [])}
+            self.assertNotIn("spiffe-workload-api", vols)
+
+        digest = "ghcr.io/aisecnomad/tatarus-approval-verifier@sha256:" + "d" * 64
+        enabled_docs = render({
+            "podDisruptionBudget": {"enabled": True, "walMaxUnavailable": 1},
+            "spiffeCsi": {
+                "enabled": True,
+                "driver": "csi.spiffe.io",
+                "mountPath": "/run/spire/sockets",
+            },
+            "tokend": {
+                "approvalDesk": {
+                    "enabled": True,
+                    "allowProcessorIntake": True,
+                }
+            },
+            "externalDependencies": {
+                "notifier": {
+                    "namespaceLabels": {"kubernetes.io/metadata.name": "notify-ns"},
+                    "podLabels": {"app": "notifier"},
+                    "port": 8443,
+                }
+            },
+            "approvalVerifier": {
+                "enabled": True,
+                "image": digest,
+                "spiffeId": "spiffe://tatarus.example/ns/gateway/sa/approval-verifier",
+                "origin": "https://approve.tatarus.example",
+                "useTokendDesk": True,
+            },
+        })
+        pdbs = by_kind(enabled_docs, "PodDisruptionBudget")
+        self.assertEqual(len(pdbs), 1)
+        pdb = pdbs[0]
+        self.assertEqual(pdb["apiVersion"], "policy/v1")
+        self.assertEqual(pdb["metadata"]["name"], "r1a-wal-quorum")
+        self.assertEqual(pdb["spec"]["maxUnavailable"], 1)
+        self.assertEqual(pdb["spec"]["selector"]["matchLabels"], {
+            "app.kubernetes.io/name": "tatarusgate",
+            "app.kubernetes.io/instance": "r1a",
+            "app.kubernetes.io/component": "wal",
+        })
+
+        workloads = by_kind(enabled_docs, "Deployment") + by_kind(enabled_docs, "StatefulSet")
+        self.assertEqual(len(workloads), 9)  # gateway + 7 core roles + approval-verifier
+        for workload in workloads:
+            pod_spec = workload["spec"]["template"]["spec"]
+            csi_vols = [v for v in pod_spec.get("volumes", []) if v["name"] == "spiffe-workload-api"]
+            self.assertEqual(csi_vols, [{
+                "name": "spiffe-workload-api",
+                "csi": {"driver": "csi.spiffe.io", "readOnly": True},
+            }])
+            primary = pod_spec["containers"][0]
+            csi_mounts = [m for m in primary.get("volumeMounts", []) if m["name"] == "spiffe-workload-api"]
+            self.assertEqual(csi_mounts, [{
+                "name": "spiffe-workload-api",
+                "mountPath": "/run/spire/sockets",
+                "readOnly": True,
+            }])
+            for sidecar_or_init in pod_spec["containers"][1:] + pod_spec.get("initContainers", []):
+                names = {m["name"] for m in sidecar_or_init.get("volumeMounts", [])}
+                self.assertNotIn("spiffe-workload-api", names)
+
+        for bad in (
+            {"podDisruptionBudget": {"enabled": True, "walMaxUnavailable": 0}},
+            {"podDisruptionBudget": {"enabled": True, "walMaxUnavailable": 2}},
+            {"spiffeCsi": {"enabled": True, "driver": "../evil"}},
+            {"spiffeCsi": {"enabled": True, "driver": "UPPERCASE.csi"}},
+            {"spiffeCsi": {"enabled": True, "mountPath": "relative/path"}},
+            {"spiffeCsi": {"enabled": True, "mountPath": "/run"}},
+            {"spiffeCsi": {"enabled": True, "mountPath": "/run/tatarus"}},
+            {"spiffeCsi": {"enabled": True, "mountPath": "/run/tatarus/spire"}},
+            {"spiffeCsi": {"enabled": True, "mountPath": "/var/lib/tatarus"}},
+            {"spiffeCsi": {"enabled": True, "mountPath": "/etc/tatarus"}},
+        ):
+            with self.subTest(bad=bad):
+                render(bad, success=False)
+                refusal(bad, "--skip-schema-validation")
+
 
 def main(argv: list[str] | None = None) -> int:
     global HELM

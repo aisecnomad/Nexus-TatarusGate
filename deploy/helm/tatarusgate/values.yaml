@@ -197,3 +197,12 @@ externalDependencies:
     namespaceLabels: {}
     podLabels: {}
     port: 8443
+# Opt-in PodDisruptionBudget preserving 2-of-3 Receipt WAL quorum during voluntary node drains.
+podDisruptionBudget:
+  enabled: false
+  walMaxUnavailable: 1
+# Opt-in read-only SPIFFE CSI driver socket mount for live X.509-SVID Workload API rotation.
+spiffeCsi:
+  enabled: false
+  driver: csi.spiffe.io
+  mountPath: /run/spire/sockets

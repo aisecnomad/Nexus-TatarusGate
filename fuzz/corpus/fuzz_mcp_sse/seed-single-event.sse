@@ -1,0 +1,5 @@
+: keepalive
+event: message
+id: 1
+data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}}
+

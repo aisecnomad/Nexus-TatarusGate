@@ -40,7 +40,43 @@ pub(crate) fn io_error(during: &'static str) -> impl FnOnce(io::Error) -> SpoolE
 #[derive(Debug)]
 pub(crate) struct Directory {
     pub(crate) path: PathBuf,
-    _lock: File,
+    dir_fd: File,
+    dev: u64,
+    ino: u64,
+}
+
+fn check_spool_ancestors(path: &Path) -> Result<(), SpoolError> {
+    if path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(SpoolError::NotPlain);
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(io_error("resolving the current directory"))?
+            .join(path)
+    };
+    let euid = rustix::process::geteuid().as_raw();
+    for ancestor in absolute.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        let anc_meta =
+            fs::metadata(ancestor).map_err(io_error("inspecting a spool ancestor directory"))?;
+        if !anc_meta.is_dir() {
+            return Err(SpoolError::NotPlain);
+        }
+        let trusted_owner = anc_meta.uid() == 0 || anc_meta.uid() == euid;
+        let sticky_trusted = trusted_owner && (anc_meta.mode() & 0o1000 != 0);
+        if !trusted_owner || (anc_meta.mode() & 0o022 != 0 && !sticky_trusted) {
+            return Err(SpoolError::InsecurePermissions);
+        }
+    }
+    Ok(())
 }
 
 impl Directory {
@@ -48,6 +84,7 @@ impl Directory {
     /// creating it with mode 0700 first if `create` is set and it does not
     /// exist, and locks it.
     pub(crate) fn open(path: &Path, create: bool) -> Result<Self, SpoolError> {
+        check_spool_ancestors(path)?;
         match fs::symlink_metadata(path) {
             Ok(_) => {
                 check_plain(path, true)?;
@@ -102,13 +139,36 @@ impl Directory {
         }
         Ok(Self {
             path: path.to_path_buf(),
-            _lock: lock,
+            dir_fd: lock,
+            dev: lock_meta.dev(),
+            ino: lock_meta.ino(),
         })
     }
 
-    /// Makes the directory's entries durable: a created or removed file.
+    /// Verifies the directory path still resolves to the locked `(dev, ino)` FD.
+    pub(crate) fn check_fenced(&self) -> Result<(), SpoolError> {
+        check_spool_ancestors(&self.path)?;
+        let current =
+            fs::symlink_metadata(&self.path).map_err(io_error("rechecking the spool directory"))?;
+        if !current.file_type().is_dir() {
+            return Err(SpoolError::NotPlain);
+        }
+        if current.dev() != self.dev
+            || current.ino() != self.ino
+            || current.uid() != rustix::process::geteuid().as_raw()
+            || current.mode() & OTHERS_MASK != 0
+        {
+            return Err(SpoolError::InsecurePermissions);
+        }
+        Ok(())
+    }
+
+    /// Makes the directory's entries durable on the pinned directory descriptor.
     pub(crate) fn sync(&self) -> Result<(), SpoolError> {
-        sync_directory(&self.path).map_err(io_error("syncing the spool directory"))
+        self.check_fenced()?;
+        self.dir_fd
+            .sync_all()
+            .map_err(io_error("syncing the spool directory"))
     }
 }
 
@@ -613,10 +673,13 @@ pub(crate) fn create_segment(
     });
     let frame =
         seal_frame(key, stream, first_index, first_index, &header).map_err(|_| SpoolError::Key)?;
-    let path = dir.path.join(segment_name(first_index));
+    dir.check_fenced()?;
+    let name = segment_name(first_index);
+    let path = dir.path.join(&name);
     let mut file = File::from(
-        rustix::fs::open(
-            &path,
+        rustix::fs::openat(
+            &dir.dir_fd,
+            &name,
             rustix::fs::OFlags::WRONLY
                 | rustix::fs::OFlags::APPEND
                 | rustix::fs::OFlags::CREATE
@@ -693,7 +756,10 @@ pub(crate) fn reopen_for_append(segment: &Segment) -> Result<File, SpoolError> {
 /// Removes a segment the ledger holds, and makes the removal durable before
 /// the next one, so that a crash leaves the remaining segments contiguous.
 pub(crate) fn remove_segment(dir: &Directory, segment: &Segment) -> Result<(), SpoolError> {
-    fs::remove_file(&segment.path).map_err(io_error("removing a delivered segment"))?;
+    dir.check_fenced()?;
+    let name = segment_name(segment.first_index);
+    rustix::fs::unlinkat(&dir.dir_fd, &name, rustix::fs::AtFlags::empty())
+        .map_err(|source| io_error("removing a delivered segment")(source.into()))?;
     dir.sync()
 }
 
@@ -966,5 +1032,35 @@ mod tests {
             scan_segment(&fifo, 1, &stream, &key, None, true),
             Err(SpoolError::NotPlain)
         ));
+    }
+
+    #[test]
+    fn directory_refuses_traversal_writable_ancestors_and_fences_replacement() {
+        let outer = tempfile::tempdir().unwrap();
+        let traversal = outer.path().join("sub").join("..").join("spool");
+        assert!(matches!(
+            super::Directory::open(&traversal, true),
+            Err(SpoolError::NotPlain)
+        ));
+
+        let writable_parent = outer.path().join("shared");
+        std::fs::create_dir(&writable_parent).unwrap();
+        std::fs::set_permissions(&writable_parent, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(matches!(
+            super::Directory::open(&writable_parent.join("spool"), true),
+            Err(SpoolError::InsecurePermissions)
+        ));
+
+        std::fs::set_permissions(&writable_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let spool_path = writable_parent.join("spool");
+        let dir = super::Directory::open(&spool_path, true).unwrap();
+        assert!(dir.sync().is_ok());
+
+        // Renaming the directory away and replacing it with another directory fences the held handle.
+        let moved = writable_parent.join("moved");
+        std::fs::rename(&spool_path, &moved).unwrap();
+        std::fs::create_dir(&spool_path).unwrap();
+        std::fs::set_permissions(&spool_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(dir.sync(), Err(SpoolError::InsecurePermissions)));
     }
 }
