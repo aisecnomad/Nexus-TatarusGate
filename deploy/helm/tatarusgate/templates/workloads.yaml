@@ -411,7 +411,7 @@ spec:
             {{- end }}
             {{- if $connector }}
             - {name: socket, mountPath: /run/backend, readOnly: true}
-            {{- else if or $processor $wal }}
+            {{- else if or $processor $wal (eq $roleName "revocation") }}
             - {name: state, mountPath: /var/lib/tatarus/private, subPath: private}
             {{- else }}
             - {name: state, mountPath: /var/lib/tatarus}
@@ -481,7 +481,7 @@ spec:
             - {name: ledger-data, mountPath: /var/lib/ledger/data/private, subPath: private}
             - {name: ledger-head, mountPath: /var/lib/ledger/head/private, subPath: private}
             {{- else }}
-            - {name: receipt-ledger-state, mountPath: /var/lib/tatarus/receipt-ledger}
+            - {name: receipt-ledger-state, mountPath: /var/lib/tatarus/receipt-ledger/private, subPath: private}
             {{- end }}
         {{- end }}
         {{- if $connector }}

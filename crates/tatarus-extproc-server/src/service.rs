@@ -151,6 +151,18 @@ impl CallWorkerPool {
     }
 
     fn execute(&self, job: CallJob) -> std::io::Result<()> {
+        self.execute_with_spawner(job, |inner, initial| {
+            std::thread::Builder::new()
+                .name("tatarus-call".to_owned())
+                .spawn(move || call_worker_loop(&inner, initial))
+                .map(drop)
+        })
+    }
+
+    fn execute_with_spawner<F>(&self, job: CallJob, spawn: F) -> std::io::Result<()>
+    where
+        F: FnOnce(Arc<PoolInner>, CallJob) -> std::io::Result<()>,
+    {
         if self.inner.max_workers == 0 {
             return Err(std::io::Error::other(
                 "worker pool configured with zero workers",
@@ -186,14 +198,21 @@ impl CallWorkerPool {
             return Err(std::io::Error::other("missing initial worker job"));
         };
         let inner = Arc::clone(&self.inner);
-        let spawned = std::thread::Builder::new()
-            .name("tatarus-call".to_owned())
-            .spawn(move || call_worker_loop(&inner, initial));
-        if let Err(err) = spawned {
-            if let Ok(mut state) = self.inner.state.lock() {
+        if let Err(err) = spawn(inner, initial) {
+            let orphaned = if let Ok(mut state) = self.inner.state.lock() {
                 state.alive = state.alive.saturating_sub(1);
                 state.active_jobs = state.active_jobs.saturating_sub(1);
-            }
+                if state.alive == 0 {
+                    let drained: Vec<CallJob> = state.queue.drain(..).collect();
+                    state.active_jobs = state.active_jobs.saturating_sub(drained.len());
+                    drained
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            drop(orphaned);
             return Err(err);
         }
         Ok(())
@@ -1549,5 +1568,21 @@ mod tests {
             .is_ok()
         );
         assert_eq!(after_rx.recv_timeout(Duration::from_secs(2)), Ok(true));
+
+        // 4. Thread-spawn failure rolls back `alive`/`active_jobs` and does not leak queue slots.
+        let failing_pool = CallWorkerPool::new(1);
+        let err = failing_pool
+            .execute_with_spawner(Box::new(|| {}), |_inner, _job| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated spawn failure",
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        let state = failing_pool.inner.state.lock().unwrap();
+        assert_eq!(state.alive, 0);
+        assert_eq!(state.active_jobs, 0);
+        assert!(state.queue.is_empty());
     }
 }

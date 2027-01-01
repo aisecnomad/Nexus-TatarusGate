@@ -3480,6 +3480,44 @@ class CompositeChartTests(unittest.TestCase):
                 render(bad, success=False)
                 refusal(bad, "--skip-schema-validation")
 
+    def test_wal_revocation_and_ledger_runtime_containers_isolate_private_subpaths(self) -> None:
+        armed_docs = render({
+            "evaluationAdapters": False,
+            "securityAdaptersConfig": "security-adapters.json",
+        })
+        by_name = {
+            doc["metadata"]["name"]: doc
+            for doc in by_kind(armed_docs, "StatefulSet")
+        }
+        for workload in ("r1a-processor", "r1a-revocation", "r1a-wal-0", "r1a-wal-1", "r1a-wal-2"):
+            pod = by_name[workload]["spec"]["template"]["spec"]
+            init = next(c for c in pod["initContainers"] if c["name"] == "stage-inputs")
+            self.assertIn({"name": "state", "mountPath": "/var/lib/tatarus"}, init["volumeMounts"])
+            primary = pod["containers"][0]
+            state_mounts = [m for m in primary["volumeMounts"] if m["name"] == "state"]
+            self.assertEqual(
+                state_mounts,
+                [{"name": "state", "mountPath": "/var/lib/tatarus/private", "subPath": "private"}],
+                workload,
+            )
+
+        proc_pod = by_name["r1a-processor"]["spec"]["template"]["spec"]
+        ledger_init = next(c for c in proc_pod["initContainers"] if c["name"] == "stage-receipt-ledger")
+        self.assertIn(
+            {"name": "receipt-ledger-state", "mountPath": "/var/lib/tatarus/receipt-ledger"},
+            ledger_init["volumeMounts"],
+        )
+        ledger = next(c for c in proc_pod["containers"] if c["name"] == "receipt-ledger")
+        ledger_mounts = [m for m in ledger["volumeMounts"] if m["name"] == "receipt-ledger-state"]
+        self.assertEqual(
+            ledger_mounts,
+            [{
+                "name": "receipt-ledger-state",
+                "mountPath": "/var/lib/tatarus/receipt-ledger/private",
+                "subPath": "private",
+            }],
+        )
+
 
 def main(argv: list[str] | None = None) -> int:
     global HELM
