@@ -37,6 +37,7 @@
 
 pub mod body;
 pub mod client;
+pub mod dial;
 pub mod forwarded;
 pub mod headers;
 pub mod identity;
@@ -52,6 +53,7 @@ pub use client::{
     Address, AddressError, AfterSendError, Client, ClientError, Destination, InvalidRequest,
     RequestBody, server_identity,
 };
+pub use dial::{DialPolicy, MAX_RESOLVED_ADDRESSES, RefusedAddressError};
 pub use forwarded::{ForwardedActor, ForwardedSvid, ForwardedSvidError};
 pub use headers::strip_untrusted_headers;
 pub use identity::{IdentityError, IdentityPart, IdentityPaths, IdentitySource, WorkloadIdentity};

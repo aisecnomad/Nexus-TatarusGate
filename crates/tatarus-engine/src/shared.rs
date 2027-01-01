@@ -46,6 +46,21 @@ struct State {
     used: bool,
 }
 
+struct DebitPanicGuard<'a> {
+    shared: &'a SharedEngine,
+    armed: bool,
+}
+
+impl Drop for DebitPanicGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut state) = self.shared.engine.lock()
+        {
+            state.failed = true;
+        }
+    }
+}
+
 impl SharedEngine {
     /// Shares `engine`.
     #[must_use]
@@ -168,11 +183,13 @@ impl SharedEngine {
     }
 
     /// Evaluates one call as [`DecisionEngine::evaluate_call`] does, without
-    /// holding up the others while `advisor` answers.
+    /// holding up the others while `advisor` or [`crate::GrantCounter::debit`]
+    /// answers.
     ///
-    /// The time is read from `clock` twice: when the call is judged, and
-    /// again under the lock when it is committed. Budgets, windows and limits
-    /// then see calls in the order in which they were counted.
+    /// The time is read from `clock` when the call is judged, and again under
+    /// the lock when it is committed. Budgets, windows and limits see calls in
+    /// the order in which they were counted, while external cumulative grant
+    /// debits execute outside the global mutex against fenced reservations.
     ///
     /// # Errors
     /// [`EnginePoisoned`] when the engine's state cannot be trusted. Nothing
@@ -185,7 +202,18 @@ impl SharedEngine {
     ) -> Result<EvaluationOutput, EnginePoisoned> {
         let evaluation = self.inspect(|engine| engine.begin(req))?;
         let judgement = evaluation.judge(req, advisor, clock.now());
-        self.with(|engine| engine.commit(req, judgement, clock.now()))
+        match self.with(|engine| engine.prepare_commit(req, judgement, clock.now()))? {
+            std::ops::ControlFlow::Break(output) => Ok(output),
+            std::ops::ControlFlow::Continue(pending) => {
+                let mut guard = DebitPanicGuard {
+                    shared: self,
+                    armed: true,
+                };
+                let debited = pending.execute_debit(&req.operation_id);
+                guard.armed = false;
+                self.with(|engine| engine.finish_grant_debit(req, *pending, debited, clock.now()))
+            }
+        }
     }
 
     /// Assesses a call through Gate 4, Cedar, and any configured advisor

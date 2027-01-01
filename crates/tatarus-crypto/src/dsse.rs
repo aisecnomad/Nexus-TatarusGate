@@ -1071,4 +1071,37 @@ mod tests {
         assert!(!shown.contains(&format!("{:?}", &secret_payload[..8])));
         assert!(!shown.contains(&format!("{:?}", &envelope.signatures[0].sig[..8])));
     }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        #[test]
+        fn arbitrary_dsse_json_and_envelopes_never_panic_and_refuse_forgeries(
+            raw_json in "\\PC{0,256}",
+            payload_type in "\\PC{0,300}",
+            payload in proptest::collection::vec(any::<u8>(), 0..128),
+            sigs in proptest::collection::vec(
+                proptest::collection::vec(any::<u8>(), 0..80),
+                0..20,
+            ),
+        ) {
+            let key = ed25519();
+            let keys = resolver(&[&key]);
+            if let Ok(parsed) = serde_json::from_str::<Envelope>(&raw_json) {
+                prop_assert!(verify(&parsed, &keys, 256).is_err());
+            }
+
+            let forged = Envelope {
+                payload_type,
+                payload,
+                signatures: sigs
+                    .into_iter()
+                    .map(|sig| EnvelopeSignature {
+                        keyid: key.key_id(),
+                        sig,
+                    })
+                    .collect(),
+            };
+            prop_assert!(verify(&forged, &keys, 64).is_err());
+        }
+    }
 }

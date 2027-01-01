@@ -720,4 +720,35 @@ mod tests {
             Err(X509Error::TooManyNames)
         );
     }
+
+    proptest::proptest! {
+        #[test]
+        fn arbitrary_and_mutated_der_bytes_never_panic_and_respect_bounds(
+            raw in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512),
+            flip in 0usize..512,
+            mask in 1u8..=255u8,
+        ) {
+            take_der_sequence(&raw).ok();
+            validity_window(&raw).ok();
+            if let Ok(facts) = leaf_facts(&raw) {
+                proptest::prop_assert!(facts.uri_names.len() <= MAX_NAMES);
+                proptest::prop_assert!(facts.dns_names.len() <= MAX_NAMES);
+            }
+
+            let mut mutated = certificate(
+                Some(&san_extension(&tlv(URI_NAME, b"spiffe://a.example/x"))),
+                &[],
+            );
+            let idx = flip.checked_rem(mutated.len()).unwrap_or(0);
+            if let Some(slot) = mutated.get_mut(idx) {
+                *slot ^= mask;
+            }
+            take_der_sequence(&mutated).ok();
+            validity_window(&mutated).ok();
+            if let Ok(facts) = leaf_facts(&mutated) {
+                proptest::prop_assert!(facts.uri_names.len() <= MAX_NAMES);
+                proptest::prop_assert!(facts.dns_names.len() <= MAX_NAMES);
+            }
+        }
+    }
 }

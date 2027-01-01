@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"catalog_lookup","description":"Lookup","inputSchema":{"type":"object","properties":{"path":{"type":"string","x-mcp-header":"path"}}}}]}}

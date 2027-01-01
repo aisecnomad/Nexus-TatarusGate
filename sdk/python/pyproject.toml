@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=75.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tatarusgate-sdk"
+version = "0.1.0"
+description = "Fail-closed POSIX skill, workstation rule, and tool-invocation hooks for Nexus TatarusGate."
+readme = "README.md"
+requires-python = ">=3.12"
+license = {text = "MIT"}
+authors = [
+    {name = "Nexus TatarusGate Contributors"},
+]
+keywords = ["mcp", "agent-security", "zero-trust", "spiffe", "cedar"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+admission = ["cryptography>=44.0.0"]
+
+[project.urls]
+Repository = "https://github.com/aisecnomad/Nexus-TatarusGate"
+Security = "https://github.com/aisecnomad/Nexus-TatarusGate/blob/main/SECURITY.md"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["tatarusgate_hooks*", "tatarusgate_middleware*"]
+exclude = ["tests*", "framework_tests*", "adk_tests*", "crewai_tests*"]

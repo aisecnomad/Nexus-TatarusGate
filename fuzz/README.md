@@ -36,6 +36,7 @@ cargo +nightly-2026-12-06 fuzz run fuzz_canon_parse -- -max_total_time=60
 ```
 
 Crash artifacts are written to `fuzz/artifacts/` (never committed); the
-fuzzer prints the reproduce and minimise commands for each one. Please
-report a genuine crash through [SECURITY.md](../SECURITY.md) rather than a
-public issue.
+fuzzer prints the reproduce and minimise commands for each one. Baseline seed
+inputs live under `fuzz/corpus/<target>/seed-*` while libFuzzer-generated
+mutations remain untracked. Please report a genuine crash through
+[SECURITY.md](../SECURITY.md) rather than a public issue.

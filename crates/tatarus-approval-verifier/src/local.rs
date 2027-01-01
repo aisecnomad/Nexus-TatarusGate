@@ -34,11 +34,11 @@ use tatarus_approval::payment::{PaymentConfirmation, PaymentRoute};
 use tatarus_approval::{
     ApprovalError, ApprovalSubject, ApproverCount, Approvers, ArgumentMetadata, AssertionError,
     AssertionResponse, AuditorVerdict, CHALLENGE_TTL, Ceremony, ChallengeId, CodeMode,
-    CumulativeSpendSummary, DEFAULT_DISTINCT_PERSON_ACROSS_RULES, DEFAULT_MIN_READ_DURATION,
-    DisplayInput, EntryCodeKey, ExclusionContext, HoldingRule, MAX_WRONG_CODE_ATTEMPTS, NoticeCode,
-    PreviewBanner, PreviewBinding, RelyingParty, SigningPageCode, SigningPageView, Ticket,
-    TicketProgress, TicketSpec, TicketState, VerifiedAssertion, VerifiedDenial, VoidReason,
-    render_views, verify_assertion, verify_denial,
+    CumulativeSpendSummary, DEFAULT_CROSS_MIDNIGHT_GRACE, DEFAULT_DISTINCT_PERSON_ACROSS_RULES,
+    DEFAULT_MIN_READ_DURATION, DisplayInput, EntryCodeKey, ExclusionContext, HoldingRule,
+    MAX_WRONG_CODE_ATTEMPTS, NoticeCode, PreviewBanner, PreviewBinding, RelyingParty,
+    SigningPageCode, SigningPageView, Ticket, TicketProgress, TicketSpec, TicketState,
+    VerifiedAssertion, VerifiedDenial, VoidReason, render_views, verify_assertion, verify_denial,
 };
 use tatarus_canon::{Value, from_serde_json};
 use tatarus_core::{
@@ -120,6 +120,10 @@ pub struct DeskLimits {
     /// (`max_wrong_code_attempts`); this counts signatures that did not
     /// verify, so that a ticket cannot be used to try credentials.
     pub max_refused_assertions: u8,
+    /// How long after UTC midnight a ticket created on the previous UTC day may
+    /// still verify against that previous day's entry-code key (`AG-AUD-058`),
+    /// clamped at [`DEFAULT_CROSS_MIDNIGHT_GRACE`].
+    pub cross_midnight_grace: Duration,
 }
 
 impl Default for DeskLimits {
@@ -127,6 +131,7 @@ impl Default for DeskLimits {
         Self {
             max_tickets: 65_536,
             max_refused_assertions: 16,
+            cross_midnight_grace: DEFAULT_CROSS_MIDNIGHT_GRACE,
         }
     }
 }
@@ -1145,10 +1150,15 @@ impl LocalDesk {
 
         let outcome = match prepared.verified {
             Signed::Approval(verified) => {
-                let key = match EntryCodeKey::derive(
+                let grace = self
+                    .limits
+                    .cross_midnight_grace
+                    .min(DEFAULT_CROSS_MIDNIGHT_GRACE);
+                let key = match EntryCodeKey::derive_for_timestamp_with_grace(
                     &self.code_master,
                     held.ticket.tenant(),
-                    held.ticket.created_utc_day(),
+                    now,
+                    grace,
                 ) {
                     Ok(key) => key,
                     Err(err) => return Err(DeskError::Ticket(err)),
