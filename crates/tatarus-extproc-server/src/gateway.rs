@@ -88,6 +88,14 @@ pub trait ResponseHooks: Send + Sync {
         response: BackendResponse,
     ) -> Port<ResponseReply<Vec<u8>>>;
 
+    /// Called once after recording an answered operation, even if the caller
+    /// disconnects. Only a durable quorum permits a deferred write to close.
+    /// Return a blocking task for a pending write. Its result is false
+    /// when accounting is incomplete and the caller must be notified.
+    fn write_settlement(&mut self, _durable: bool) -> Option<Box<dyn FnOnce() -> bool + Send>> {
+        None
+    }
+
     /// The response was released, and its receipt could not be spooled.
     ///
     /// The caller still receives the response. The server marks it unrecorded
@@ -227,8 +235,8 @@ pub trait Gateway: Send + Sync + 'static {
     fn begin(&self, route: &RouteId, peer: Option<&PresentedPeer>) -> CallParts<Self>;
 
     /// Takes the reservation of a call whose response was released to the
-    /// caller: the operation is closed as committed or rejected, as the
-    /// response hooks said, and the reservation is settled. Must not block.
+    /// caller. Settle the route slot only. The response hooks may retain
+    /// an open accounting reservation for reconciliation. Must not block.
     fn delivered(&self, operation: &OperationId, settled: Reservation);
 
     /// Takes a reservation the pipeline could not settle itself: a call

@@ -69,7 +69,7 @@ mod pilot;
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -188,7 +188,8 @@ struct ServeArgs {
     /// write-authority control plane (`POST /v1/task-grants`,
     /// `POST /v1/write-ceremonies`, `POST /v1/write-ceremonies/{id}/commit`).
     /// Must be distinct from `--listen` and mutually exclusive with
-    /// `--engineering-approval-pilot`.
+    /// `--engineering-approval-pilot`. With `--security-adapters`, configure
+    /// either `--grant-counter-dir` or `--grant-counter-postgres`.
     #[arg(
         long,
         conflicts_with = "engineering_approval_pilot",
@@ -433,6 +434,24 @@ async fn main() -> Result<()> {
     }
 }
 
+/// Apply the same durable grant-counter requirement as the armed Helm deployment.
+fn check_write_counter(
+    adapters: Option<&Path>,
+    authority: Option<SocketAddr>,
+    directory: Option<&Path>,
+    postgres: Option<&Path>,
+) -> Result<()> {
+    if adapters.is_some() && authority.is_some() {
+        let counter = directory.xor(postgres);
+        ensure!(
+            counter.is_some_and(|path| !path.as_os_str().is_empty()),
+            "--write-authority-listen with --security-adapters requires exactly one of \
+             --grant-counter-dir or --grant-counter-postgres"
+        );
+    }
+    Ok(())
+}
+
 async fn run(args: ServeArgs) -> Result<()> {
     // Installed before anything else: until a handler is installed, SIGHUP's
     // default action ends the process, so a reload sent while the server
@@ -550,6 +569,12 @@ async fn run(args: ServeArgs) -> Result<()> {
         args.security_adapters.is_none() || args.accounting_dir.is_some(),
         "--security-adapters requires --accounting-dir on persistent storage; initialize once with --initialize-accounting and resume without that flag"
     );
+    check_write_counter(
+        args.security_adapters.as_deref(),
+        args.write_authority_listen,
+        args.grant_counter_dir.as_deref(),
+        args.grant_counter_postgres.as_deref(),
+    )?;
     let roots = Sha256Digest::from_hex(&args.trust_roots_sha256).context("--trust-roots-sha256")?;
     let paths = InputPaths {
         trust_roots: args.trust_roots,
@@ -1527,6 +1552,28 @@ async fn stopped(mut terminate: Signal, mut interrupt: Signal) {
     tokio::select! {
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
+    }
+}
+
+#[cfg(test)]
+mod write_counter_tests {
+    use super::{Path, SocketAddr, check_write_counter};
+
+    #[test]
+    fn armed_write_authority_requires_one_durable_grant_counter() {
+        let adapters = Some(Path::new("security.json"));
+        let listen = Some(SocketAddr::from(([127, 0, 0, 1], 9444)));
+        let dir = Some(Path::new("grants"));
+        let pg = Some(Path::new("postgres.json"));
+        let check = |local, remote| check_write_counter(adapters, listen, local, remote);
+
+        assert!(check(None, None).is_err());
+        assert!(check(dir, pg).is_err());
+        assert!(check(Some(Path::new("")), None).is_err());
+        assert!(check(dir, None).is_ok());
+        assert!(check(None, pg).is_ok());
+        assert!(check_write_counter(adapters, None, None, None).is_ok());
+        assert!(check_write_counter(None, listen, None, None).is_ok());
     }
 }
 

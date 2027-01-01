@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -654,6 +654,26 @@ impl Recorder {
     /// # Errors
     /// [`RecordError`]: the receipt is not recorded.
     pub fn record(&self, receipt: ReceiptBody) -> Result<(), RecordError> {
+        self.enqueue(receipt, None)
+    }
+
+    /// As [`Self::record`], with a one-shot confirmation after local disk
+    /// sync. Disconnect or timeout leaves durability unknown. This does
+    /// not wait for delivery to the ledger.
+    ///
+    /// # Errors
+    /// [`RecordError`] if the receipt could not be queued.
+    pub fn record_with_ack(&self, receipt: ReceiptBody) -> Result<Receiver<()>, RecordError> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        self.enqueue(receipt, Some(sender))?;
+        Ok(receiver)
+    }
+
+    fn enqueue(
+        &self,
+        receipt: ReceiptBody,
+        ack: Option<mpsc::SyncSender<()>>,
+    ) -> Result<(), RecordError> {
         if self.shared.failed.load(Ordering::SeqCst) {
             return Err(RecordError::Failed);
         }
@@ -674,7 +694,7 @@ impl Recorder {
         if !self.shared.accepting.load(Ordering::SeqCst)
             || self
                 .commands
-                .send(Command::Record(Box::new(receipt)))
+                .send(Command::Record(Box::new(receipt), ack))
                 .is_err()
         {
             self.shared.finish_queued(1);

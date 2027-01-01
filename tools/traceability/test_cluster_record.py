@@ -209,6 +209,38 @@ class Containers(unittest.TestCase):
         self.check(lambda pods: pods["tokend"]["status"]["containerStatuses"][0].update(
             imageID="mirror.invalid/copy@" + services))
 
+    def test_processor_staging_requires_the_assigned_pod_and_exact_downward_api_binding(self):
+        def alter(edit):
+            def mutate(pods):
+                processor = pods["processor"]
+                edit(processor, processor["spec"]["initContainers"][0])
+            return mutate
+
+        for edit in (
+            lambda p, s: p["metadata"].update(name="gateway-processor-1"),
+            lambda p, s: s.pop("env"),
+            lambda p, s: s["env"][0].update(value="gateway-processor-0"),
+            lambda p, s: s["env"][0]["valueFrom"]["fieldRef"].update(fieldPath="metadata.namespace"),
+            lambda p, s: s.update(envFrom=[{"configMapRef": {"name": "different"}}]),
+            lambda p, s: s.update(args=["stage-runtime"]),
+            lambda p, s: s["args"].extend(["--require-pod-name", "gateway-processor-0"]),
+            lambda p, s: s["args"].__setitem__(2, "gateway-processor-1"),
+        ):
+            with self.subTest(edit=edit):
+                self.assertIn("single assigned Pod", self.refused(alter(edit)))
+
+    def test_private_backend_requires_the_socket_peer_and_credential_in_both_containers(self):
+        for index, flag in ((0, "--backend-socket"), (0, "--backend-uid"), (0, "--backend-credential"),
+                            (1, "--socket"), (1, "--connector-uid"), (1, "--credential")):
+            def change(pods):
+                args = pods["connector"]["spec"]["containers"][index]["args"]
+                args[args.index(flag) + 1] = "other"
+            with self.subTest(flag=flag):
+                self.assertIn("private backend socket binding", self.refused(change))
+        self.assertIn("host network", self.refused(lambda p: p["connector"]["spec"].update(hostNetwork=True)))
+        self.assertIn("network port", self.refused(lambda p: p["connector"]["spec"]["containers"][1].update(
+            ports=[{"containerPort": 8443}])))
+
     def test_a_changed_image_is_refused_wherever_it_shows(self):
         reason = " runs another image than the inventory lists"
         for workload, group, position, name in (

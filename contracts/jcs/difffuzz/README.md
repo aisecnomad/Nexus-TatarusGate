@@ -17,6 +17,19 @@ as in the corpus: Rust reports lone surrogates as `syntax`.
 
 ## Cases
 
+Each invocation starts with eight fixed controls before the seeded run.
+They pass the same bytes through the Rust and Go helpers and the Python
+oracle. Each result must match the explicit expected bytes or error class.
+A shared mistake fails this check even when all three implementations agree.
+
+The controls include the 66,667-object input from [#265](https://github.com/aisecnomad/Nexus-TatarusGate/issues/265)
+and escaped names with negative zero at 200,000 and 200,001 nodes.
+At depth 64 they combine UTF-16 key ordering, canonical re-encoding,
+duplicate names and the safe integer boundary. Depth 65 must fail.
+A failed control prints its name, the disagreeing implementations and an
+input digest. The controls run once per process, consume no random draws
+and do not count toward `--cases` or the campaign duration.
+
 Two seeded generators alternate deterministically (even indices
 structured, odd mutated):
 
@@ -46,7 +59,7 @@ Helper paths default to `target/debug/canon-difffuzz` and
 runs longer than 60 seconds (`TimeoutExpired` is a harness error, not a
 mismatch). Exit status: 0 zero mismatches, 1 mismatch, 2 harness error.
 
-Every mismatch prints the seed, case index, mode, the input as base64,
+Every seeded mismatch prints the seed, case index, mode, the input as base64,
 each implementation's verdict/class/canonical bytes, and a
 corpus-regression NDJSON line (expectations from the Python oracle).
 Reproduce with `--seed <seed> --cases <index+1>`. Before landing a fix:
@@ -75,10 +88,9 @@ fails on any mismatch. It runs directly after the
           python3 contracts/jcs/difffuzz/difffuzz.py --seed 20261217 --cases 10000
 ```
 
-Measured locally at ~4 s for the 10,000 cases plus helper builds, well
-inside the contracts job's 10-minute timeout. The seed is fixed so a
-red run reproduces exactly; rotate it deliberately in a reviewed
-change, not per run.
+The 10-minute contracts job includes the helper builds, fixed controls
+and seeded run. Keep the seed fixed for reproducibility. Rotate it only
+in a reviewed change.
 
 ## Release gate (applied)
 

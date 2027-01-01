@@ -20,6 +20,10 @@ const MAX_GENERATION_RETRIES: usize = 3;
 
 #[derive(clap::Args)]
 pub(crate) struct StageArgs {
+    /// Require the Downward API's `TATARUS_STAGE_POD_NAME` to match this Pod
+    /// before touching any directory, projected input or persistent state.
+    #[arg(long, value_name = "POD")]
+    pub require_pod_name: Option<String>,
     /// Copy every non-hidden regular file from `SOURCE_DIR` into a fresh `0700`
     /// `DEST_DIR` with mode `0400` (`SOURCE_DIR:DEST_DIR`). Verifies atomic
     /// Kubernetes `..data` generation consistency across the copy. A relative
@@ -51,6 +55,15 @@ pub(crate) struct StageArgs {
 }
 
 pub(crate) fn run_stage(args: StageArgs) -> Result<()> {
+    // A StatefulSet scale-out gives each ordinal a different volume. The
+    // chart pins one ordinal for the entire lifetime of local accounting.
+    if let Some(expected) = args.require_pod_name.as_deref() {
+        let actual = std::env::var("TATARUS_STAGE_POD_NAME").context("missing Pod name")?;
+        ensure!(
+            !expected.is_empty() && actual == expected,
+            "staging refused outside the assigned Pod"
+        );
+    }
     run_stage_at(args, &SystemClock)
 }
 
@@ -883,6 +896,7 @@ mod tests {
     fn mkdir(path: &Path, mode: u32) -> Result<()> {
         run_stage_at(
             StageArgs {
+                require_pod_name: None,
                 copy_dirs: vec![],
                 copy_files: vec![],
                 mkdirs: vec![format!("{mode:04o}:{}", path.display())],
@@ -1022,6 +1036,7 @@ mod tests {
 
         // The CLI entry point applies the same validation.
         let args = StageArgs {
+            require_pod_name: None,
             copy_dirs: vec![],
             copy_files: vec![],
             mkdirs: vec![format!("0700:{}/.", link.display())],
