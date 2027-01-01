@@ -411,7 +411,7 @@ spec:
             {{- end }}
             {{- if $connector }}
             - {name: socket, mountPath: /run/backend, readOnly: true}
-            {{- else if $processor }}
+            {{- else if or $processor $wal }}
             - {name: state, mountPath: /var/lib/tatarus/private, subPath: private}
             {{- else }}
             - {name: state, mountPath: /var/lib/tatarus}

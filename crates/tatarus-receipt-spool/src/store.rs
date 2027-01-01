@@ -1,9 +1,9 @@
 //! The spool's directory and segment files: opening, recovery after a crash,
 //! appending and reading frames.
 
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use tatarus_audit_ledger::merkle::hash_leaf;
@@ -45,17 +45,12 @@ pub(crate) struct Directory {
     ino: u64,
 }
 
-fn is_trusted_ancestor(uid: u32, gid: u32, mode: u32, euid: u32, egid: u32) -> bool {
+fn is_trusted_ancestor(uid: u32, mode: u32, euid: u32) -> bool {
     let trusted_owner = uid == 0 || uid == euid;
-    let sticky_trusted = trusted_owner && (mode & 0o1000 != 0);
-    // Kubernetes fsGroup-managed volume roots (e.g. /var/lib/tatarus) are
-    // owned by root:<pod-gid> and group-writable to this pod's own gid
-    // without the sticky bit; private subdirectories underneath remain 0700.
-    let trusted_fs_group = uid == 0 && gid == egid && (mode & 0o002 == 0);
-    trusted_owner && (mode & 0o022 == 0 || sticky_trusted || trusted_fs_group)
+    trusted_owner && (mode & 0o022 == 0 || mode & 0o1000 != 0)
 }
 
-fn check_spool_ancestors(path: &Path) -> Result<(), SpoolError> {
+fn split_verified_components(path: &Path) -> Result<Vec<std::ffi::OsString>, SpoolError> {
     if path.as_os_str().is_empty()
         || path
             .components()
@@ -70,22 +65,79 @@ fn check_spool_ancestors(path: &Path) -> Result<(), SpoolError> {
             .map_err(io_error("resolving the current directory"))?
             .join(path)
     };
-    let euid = rustix::process::geteuid().as_raw();
-    let egid = rustix::process::getegid().as_raw();
-    for ancestor in absolute.ancestors().skip(1) {
-        if ancestor.as_os_str().is_empty() {
-            continue;
-        }
-        let anc_meta =
-            fs::metadata(ancestor).map_err(io_error("inspecting a spool ancestor directory"))?;
-        if !anc_meta.is_dir() {
-            return Err(SpoolError::NotPlain);
-        }
-        if !is_trusted_ancestor(anc_meta.uid(), anc_meta.gid(), anc_meta.mode(), euid, egid) {
-            return Err(SpoolError::InsecurePermissions);
+    let mut parts = Vec::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => parts.push(seg.to_os_string()),
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
+                return Err(SpoolError::NotPlain);
+            }
         }
     }
-    Ok(())
+    if parts.is_empty() {
+        return Err(SpoolError::NotPlain);
+    }
+    Ok(parts)
+}
+
+fn open_verified_parent(parts: &[std::ffi::OsString]) -> Result<File, SpoolError> {
+    let euid = rustix::process::geteuid().as_raw();
+    let dir_flags = rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC;
+    let mut cur = File::from(
+        rustix::fs::open("/", dir_flags, rustix::fs::Mode::empty())
+            .map_err(|source| io_error("opening root directory")(source.into()))?,
+    );
+    let root_meta = cur
+        .metadata()
+        .map_err(io_error("inspecting root directory"))?;
+    if !root_meta.is_dir() {
+        return Err(SpoolError::NotPlain);
+    }
+    if !is_trusted_ancestor(root_meta.uid(), root_meta.mode(), euid) {
+        return Err(SpoolError::InsecurePermissions);
+    }
+    for seg in parts {
+        let next =
+            match rustix::fs::openat(&cur, seg.as_os_str(), dir_flags, rustix::fs::Mode::empty()) {
+                Ok(fd) => File::from(fd),
+                Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                    return Err(SpoolError::NotPlain);
+                }
+                Err(source) => {
+                    return Err(io_error("inspecting a spool ancestor directory")(
+                        source.into(),
+                    ));
+                }
+            };
+        let meta = next
+            .metadata()
+            .map_err(io_error("inspecting a spool ancestor directory"))?;
+        if !meta.is_dir() {
+            return Err(SpoolError::NotPlain);
+        }
+        if !is_trusted_ancestor(meta.uid(), meta.mode(), euid) {
+            return Err(SpoolError::InsecurePermissions);
+        }
+        cur = next;
+    }
+    Ok(cur)
+}
+
+fn open_dir_nofollow(parent: &File, name: &std::ffi::OsStr) -> Result<File, rustix::io::Errno> {
+    rustix::fs::openat(
+        parent,
+        name,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(File::from)
 }
 
 impl Directory {
@@ -93,38 +145,40 @@ impl Directory {
     /// creating it with mode 0700 first if `create` is set and it does not
     /// exist, and locks it.
     pub(crate) fn open(path: &Path, create: bool) -> Result<Self, SpoolError> {
-        check_spool_ancestors(path)?;
-        match fs::symlink_metadata(path) {
-            Ok(_) => {
-                check_plain(path, true)?;
-            }
-            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
-                DirBuilder::new()
-                    .mode(DIRECTORY_MODE)
-                    .create(path)
-                    .map_err(io_error("creating the spool directory"))?;
-                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    sync_directory(parent).map_err(io_error("syncing the parent directory"))?;
+        let parts = split_verified_components(path)?;
+        let Some((leaf, ancestors)) = parts.split_last() else {
+            return Err(SpoolError::NotPlain);
+        };
+        let parent_fd = open_verified_parent(ancestors)?;
+        let lock = match open_dir_nofollow(&parent_fd, leaf.as_os_str()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) if create => {
+                rustix::fs::mkdirat(
+                    &parent_fd,
+                    leaf.as_os_str(),
+                    rustix::fs::Mode::from_raw_mode(DIRECTORY_MODE),
+                )
+                .map_err(|source| io_error("creating the spool directory")(source.into()))?;
+                parent_fd
+                    .sync_all()
+                    .map_err(io_error("syncing the parent directory"))?;
+                match open_dir_nofollow(&parent_fd, leaf.as_os_str()) {
+                    Ok(fd) => fd,
+                    Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                        return Err(SpoolError::NotPlain);
+                    }
+                    Err(source) => {
+                        return Err(io_error("opening the spool directory")(source.into()));
+                    }
                 }
-                check_plain(path, true)?;
+            }
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Err(SpoolError::NotPlain);
             }
             Err(source) => {
-                return Err(SpoolError::Io {
-                    during: "inspecting the spool directory",
-                    source,
-                });
+                return Err(io_error("opening the spool directory")(source.into()));
             }
-        }
-        let lock = rustix::fs::open(
-            path,
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .map(File::from)
-        .map_err(|source| io_error("opening the spool directory")(source.into()))?;
+        };
         let lock_meta = lock
             .metadata()
             .map_err(io_error("inspecting the opened spool directory"))?;
@@ -146,20 +200,42 @@ impl Directory {
                 });
             }
         }
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(io_error("resolving the current directory"))?
+                .join(path)
+        };
         Ok(Self {
-            path: path.to_path_buf(),
+            path: absolute,
             dir_fd: lock,
             dev: lock_meta.dev(),
             ino: lock_meta.ino(),
         })
     }
 
-    /// Verifies the directory path still resolves to the locked `(dev, ino)` FD.
+    /// Verifies the directory path still resolves without symlinks through
+    /// trusted ancestors to the locked `(dev, ino)` descriptor.
     pub(crate) fn check_fenced(&self) -> Result<(), SpoolError> {
-        check_spool_ancestors(&self.path)?;
-        let current =
-            fs::symlink_metadata(&self.path).map_err(io_error("rechecking the spool directory"))?;
-        if !current.file_type().is_dir() {
+        let parts = split_verified_components(&self.path)?;
+        let Some((leaf, ancestors)) = parts.split_last() else {
+            return Err(SpoolError::NotPlain);
+        };
+        let parent_fd = open_verified_parent(ancestors)?;
+        let current_fd = match open_dir_nofollow(&parent_fd, leaf.as_os_str()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Err(SpoolError::NotPlain);
+            }
+            Err(source) => {
+                return Err(io_error("rechecking the spool directory")(source.into()));
+            }
+        };
+        let current = current_fd
+            .metadata()
+            .map_err(io_error("rechecking the spool directory"))?;
+        if !current.is_dir() {
             return Err(SpoolError::NotPlain);
         }
         if current.dev() != self.dev
@@ -181,35 +257,28 @@ impl Directory {
     }
 }
 
-fn sync_directory(path: &Path) -> io::Result<()> {
-    let dir = File::from(rustix::fs::open(
-        path,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )?);
-    dir.sync_all()
-}
-
-/// Checks that `path` is a plain directory or file, not a link, owned by the
-/// current effective user, that only its owner can use.
-fn check_plain(path: &Path, directory: bool) -> Result<(), SpoolError> {
-    let metadata =
-        fs::symlink_metadata(path).map_err(io_error("inspecting an entry of the spool"))?;
+/// Checks that `name` inside `dir_fd` is a plain directory or file, not a link,
+/// owned by the current effective user, that only its owner can use.
+fn check_plain_at(
+    dir_fd: &File,
+    name: &std::ffi::OsStr,
+    directory: bool,
+) -> Result<(), SpoolError> {
+    let metadata = rustix::fs::statat(dir_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|source| io_error("inspecting an entry of the spool")(source.into()))?;
+    let file_type = rustix::fs::FileType::from_raw_mode(metadata.st_mode);
     let kind = if directory {
-        metadata.file_type().is_dir()
+        file_type == rustix::fs::FileType::Directory
     } else {
-        metadata.file_type().is_file()
+        file_type == rustix::fs::FileType::RegularFile
     };
     if !kind {
         return Err(SpoolError::NotPlain);
     }
-    if metadata.uid() != rustix::process::geteuid().as_raw() {
+    if metadata.st_uid != rustix::process::geteuid().as_raw() {
         return Err(SpoolError::InsecurePermissions);
     }
-    if metadata.mode() & OTHERS_MASK != 0 {
+    if metadata.st_mode & OTHERS_MASK != 0 {
         return Err(SpoolError::InsecurePermissions);
     }
     Ok(())
@@ -274,38 +343,63 @@ pub(crate) fn recover(
     mode: Mode<'_>,
 ) -> Result<Recovered, SpoolError> {
     let repair = matches!(mode, Mode::Repair(_));
-    let mut found: Vec<(u64, PathBuf)> = Vec::new();
-    for entry in fs::read_dir(&dir.path).map_err(io_error("listing the spool directory"))? {
-        let entry = entry.map_err(io_error("listing the spool directory"))?;
-        let name = entry.file_name();
-        let Some(first_index) = name.to_str().and_then(parse_segment_name) else {
+    let mut found: Vec<(u64, std::ffi::OsString, PathBuf)> = Vec::new();
+    let scan_fd = rustix::fs::openat(
+        &dir.dir_fd,
+        ".",
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|source| io_error("listing the spool directory")(source.into()))?;
+    let iter = rustix::fs::Dir::read_from(&scan_fd)
+        .map_err(|source| io_error("listing the spool directory")(source.into()))?;
+    for entry in iter {
+        let entry =
+            entry.map_err(|source| io_error("listing the spool directory")(source.into()))?;
+        let raw_name = entry.file_name();
+        let Ok(name_str) = raw_name.to_str() else {
             continue;
         };
-        check_plain(&entry.path(), false)?;
-        found.push((first_index, entry.path()));
+        let Some(first_index) = parse_segment_name(name_str) else {
+            continue;
+        };
+        let name = std::ffi::OsString::from(name_str);
+        check_plain_at(&dir.dir_fd, name.as_os_str(), false)?;
+        let path = dir.path.join(&name);
+        found.push((first_index, name, path));
     }
-    found.sort_by_key(|(first_index, _)| *first_index);
+    found.sort_by_key(|(first_index, _, _)| *first_index);
 
     let last_position = found.len().checked_sub(1);
     let mut segments: Vec<Segment> = Vec::with_capacity(found.len());
     let mut chain: Option<ChainState> = None;
-    for (position, (first_index, path)) in found.into_iter().enumerate() {
+    for (position, (first_index, name, path)) in found.into_iter().enumerate() {
         let is_last = Some(position) == last_position;
         if let Some(previous) = segments.last()
             && previous.last_index.checked_add(1) != Some(first_index)
         {
             return Err(SpoolError::Gap);
         }
-        let scanned = scan_segment(&path, first_index, stream, key, chain.as_ref(), is_last)
-            .map_err(|error| {
-                // Nothing of the spool opens: the key, or the stream, is not
-                // the one it was written for.
-                if segments.is_empty() && matches!(error, SpoolError::Damaged { offset: 0, .. }) {
-                    SpoolError::WrongKey
-                } else {
-                    error
-                }
-            })?;
+        let scanned = scan_segment_at(
+            &dir.dir_fd,
+            name.as_os_str(),
+            &path,
+            first_index,
+            stream,
+            key,
+            chain.as_ref(),
+            is_last,
+        )
+        .map_err(|error| {
+            // Nothing of the spool opens: the key, or the stream, is not
+            // the one it was written for.
+            if segments.is_empty() && matches!(error, SpoolError::Damaged { offset: 0, .. }) {
+                SpoolError::WrongKey
+            } else {
+                error
+            }
+        })?;
         match scanned {
             Scanned::Complete {
                 segment,
@@ -313,8 +407,9 @@ pub(crate) fn recover(
                 cut,
             } => {
                 if cut > 0 && repair {
-                    let file = rustix::fs::open(
-                        &path,
+                    let file = rustix::fs::openat(
+                        &dir.dir_fd,
+                        name.as_os_str(),
                         rustix::fs::OFlags::WRONLY
                             | rustix::fs::OFlags::NOFOLLOW
                             | rustix::fs::OFlags::NONBLOCK
@@ -347,8 +442,15 @@ pub(crate) fn recover(
                     return Err(SpoolError::WrongKey);
                 }
                 if repair {
-                    fs::remove_file(&path)
-                        .map_err(io_error("removing a segment with no header"))?;
+                    dir.check_fenced()?;
+                    rustix::fs::unlinkat(
+                        &dir.dir_fd,
+                        name.as_os_str(),
+                        rustix::fs::AtFlags::empty(),
+                    )
+                    .map_err(|source| {
+                        io_error("removing a segment with no header")(source.into())
+                    })?;
                     dir.sync()?;
                 }
             }
@@ -412,7 +514,10 @@ fn require_private_file(file: &File) -> Result<fs::Metadata, SpoolError> {
 /// does not open with nothing but zero bytes after it (a file system may show
 /// zeros where an unsynchronised write did not land). Anything else that does
 /// not open, or that opens and does not continue the chain, is damage.
-fn scan_segment(
+#[allow(clippy::too_many_arguments)]
+fn scan_segment_at(
+    dir_fd: &File,
+    name: &std::ffi::OsStr,
     path: &Path,
     first_index: u64,
     stream: &NodeInstanceId,
@@ -420,8 +525,9 @@ fn scan_segment(
     before: Option<&ChainState>,
     is_last: bool,
 ) -> Result<Scanned, SpoolError> {
-    let file = rustix::fs::open(
-        path,
+    let file = rustix::fs::openat(
+        dir_fd,
+        name,
         rustix::fs::OFlags::RDONLY
             | rustix::fs::OFlags::NOFOLLOW
             | rustix::fs::OFlags::NONBLOCK
@@ -745,10 +851,12 @@ pub(crate) fn compact(
     Ok(Some(segment))
 }
 
-/// Opens the last segment to append to it.
-pub(crate) fn reopen_for_append(segment: &Segment) -> Result<File, SpoolError> {
-    let file = rustix::fs::open(
-        &segment.path,
+/// Opens the last segment to append to it relative to the pinned spool descriptor.
+pub(crate) fn reopen_for_append(dir: &Directory, segment: &Segment) -> Result<File, SpoolError> {
+    let name = segment_name(segment.first_index);
+    let file = rustix::fs::openat(
+        &dir.dir_fd,
+        &name,
         rustix::fs::OFlags::WRONLY
             | rustix::fs::OFlags::APPEND
             | rustix::fs::OFlags::NOFOLLOW
@@ -784,10 +892,12 @@ pub(crate) struct SegmentReader {
 }
 
 impl SegmentReader {
-    /// A reader at the start of `segment`.
-    pub(crate) fn open(segment: &Segment) -> Result<Self, SpoolError> {
-        let file = rustix::fs::open(
-            &segment.path,
+    /// A reader at the start of `segment` opened relative to the pinned spool descriptor.
+    pub(crate) fn open(dir: &Directory, segment: &Segment) -> Result<Self, SpoolError> {
+        let name = segment_name(segment.first_index);
+        let file = rustix::fs::openat(
+            &dir.dir_fd,
+            &name,
             rustix::fs::OFlags::RDONLY
                 | rustix::fs::OFlags::NOFOLLOW
                 | rustix::fs::OFlags::NONBLOCK
@@ -869,7 +979,9 @@ impl SegmentReader {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
-    use super::{Segment, SegmentReader, reopen_for_append, require_private_file};
+    use super::{
+        Directory, Segment, SegmentReader, reopen_for_append, require_private_file, segment_name,
+    };
     use crate::SpoolError;
     use tatarus_core::KeyId;
 
@@ -892,43 +1004,45 @@ mod tests {
         path
     }
 
-    /// Every open of an existing segment holds the file to what `scan_segment`
+    /// Every open of an existing segment holds the file to what `scan_segment_at`
     /// demands, because the file can change between the scan and the open.
     #[test]
     fn each_open_of_a_segment_checks_the_file_it_got() {
         let dir = tempfile::tempdir().unwrap();
-        let path = private_file(dir.path(), "segment");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let spool_dir = Directory::open(dir.path(), false).unwrap();
+        let path = private_file(dir.path(), &segment_name(1));
         let segment = segment_at(&path);
-        assert!(reopen_for_append(&segment).is_ok());
-        assert!(SegmentReader::open(&segment).is_ok());
+        assert!(reopen_for_append(&spool_dir, &segment).is_ok());
+        assert!(SegmentReader::open(&spool_dir, &segment).is_ok());
 
         // A second name for the same inode is another way in to the file.
         let alias = dir.path().join("alias");
         std::fs::hard_link(&path, &alias).unwrap();
         assert!(matches!(
-            reopen_for_append(&segment),
+            reopen_for_append(&spool_dir, &segment),
             Err(SpoolError::NotPlain)
         ));
         assert!(matches!(
-            SegmentReader::open(&segment),
+            SegmentReader::open(&spool_dir, &segment),
             Err(SpoolError::NotPlain)
         ));
         std::fs::remove_file(&alias).unwrap();
-        assert!(reopen_for_append(&segment).is_ok());
+        assert!(reopen_for_append(&spool_dir, &segment).is_ok());
 
         // Group and other access are refused whatever the owner.
         for mode in [0o640, 0o604, 0o660, 0o666, 0o644] {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
             assert!(
                 matches!(
-                    reopen_for_append(&segment),
+                    reopen_for_append(&spool_dir, &segment),
                     Err(SpoolError::InsecurePermissions)
                 ),
                 "{mode:o}"
             );
             assert!(
                 matches!(
-                    SegmentReader::open(&segment),
+                    SegmentReader::open(&spool_dir, &segment),
                     Err(SpoolError::InsecurePermissions)
                 ),
                 "{mode:o}"
@@ -987,7 +1101,7 @@ mod tests {
         use tatarus_crypto::Secret;
         use tatarus_crypto::aead::SealingKey;
 
-        use super::{LENGTH_PREFIX, MAX_SEALED_BYTES, check_plain, scan_segment};
+        use super::{LENGTH_PREFIX, MAX_SEALED_BYTES, check_plain_at, scan_segment_at};
 
         let stream = NodeInstanceId::new(
             SpiffeId::parse("spiffe://trust.example/ns/sys/sa/spool").unwrap(),
@@ -998,6 +1112,7 @@ mod tests {
         let max_bytes = crate::MAX_SEGMENT_BYTES.saturating_add(frame_overhead);
 
         let dir = tempfile::tempdir().unwrap();
+        let dir_fd = std::fs::File::open(dir.path()).unwrap();
         let oversized = dir.path().join("oversized.spool");
         {
             let file = std::fs::File::create(&oversized).unwrap();
@@ -1005,7 +1120,16 @@ mod tests {
         }
         std::fs::set_permissions(&oversized, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(matches!(
-            scan_segment(&oversized, 1, &stream, &key, None, true),
+            scan_segment_at(
+                &dir_fd,
+                std::ffi::OsStr::new("oversized.spool"),
+                &oversized,
+                1,
+                &stream,
+                &key,
+                None,
+                true,
+            ),
             Err(SpoolError::Damaged {
                 first_index: 1,
                 offset,
@@ -1016,11 +1140,20 @@ mod tests {
         let link = dir.path().join("link.spool");
         symlink(&target, &link).unwrap();
         assert!(matches!(
-            check_plain(&link, false),
+            check_plain_at(&dir_fd, std::ffi::OsStr::new("link.spool"), false),
             Err(SpoolError::NotPlain)
         ));
         assert!(matches!(
-            scan_segment(&link, 1, &stream, &key, None, true),
+            scan_segment_at(
+                &dir_fd,
+                std::ffi::OsStr::new("link.spool"),
+                &link,
+                1,
+                &stream,
+                &key,
+                None,
+                true,
+            ),
             Err(SpoolError::Io { .. })
         ));
 
@@ -1034,17 +1167,26 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            check_plain(&fifo, false),
+            check_plain_at(&dir_fd, std::ffi::OsStr::new("fifo.spool"), false),
             Err(SpoolError::NotPlain)
         ));
         assert!(matches!(
-            scan_segment(&fifo, 1, &stream, &key, None, true),
+            scan_segment_at(
+                &dir_fd,
+                std::ffi::OsStr::new("fifo.spool"),
+                &fifo,
+                1,
+                &stream,
+                &key,
+                None,
+                true,
+            ),
             Err(SpoolError::NotPlain)
         ));
     }
 
     #[test]
-    fn directory_refuses_traversal_writable_ancestors_and_fences_replacement() {
+    fn directory_refuses_traversal_writable_and_symlinked_ancestors_and_fences_replacement() {
         let outer = tempfile::tempdir().unwrap();
         let traversal = outer.path().join("sub").join("..").join("spool");
         assert!(matches!(
@@ -1058,6 +1200,13 @@ mod tests {
         assert!(matches!(
             super::Directory::open(&writable_parent.join("spool"), true),
             Err(SpoolError::InsecurePermissions)
+        ));
+
+        let symlink_parent = outer.path().join("sym");
+        std::os::unix::fs::symlink(&writable_parent, &symlink_parent).unwrap();
+        assert!(matches!(
+            super::Directory::open(&symlink_parent.join("spool"), true),
+            Err(SpoolError::NotPlain)
         ));
 
         std::fs::set_permissions(&writable_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1074,16 +1223,16 @@ mod tests {
     }
 
     #[test]
-    fn ancestor_allows_root_fs_group_and_refuses_shared_or_world_writable() {
-        let (euid, egid, other) = (10001, 10001, 10002);
-        assert!(super::is_trusted_ancestor(0, 0, 0o755, euid, egid));
-        assert!(super::is_trusted_ancestor(0, 0, 0o1777, euid, egid));
-        assert!(super::is_trusted_ancestor(0, egid, 0o2775, euid, egid));
-        assert!(super::is_trusted_ancestor(0, egid, 0o2770, euid, egid));
-        assert!(super::is_trusted_ancestor(0, egid, 0o775, euid, egid));
-        assert!(!super::is_trusted_ancestor(euid, egid, 0o770, euid, egid));
-        assert!(!super::is_trusted_ancestor(0, other, 0o2775, euid, egid));
-        assert!(!super::is_trusted_ancestor(0, egid, 0o777, euid, egid));
-        assert!(!super::is_trusted_ancestor(other, egid, 0o755, euid, egid));
+    fn ancestor_strictly_refuses_group_or_world_writable_non_sticky() {
+        let (euid, other) = (10001, 10002);
+        assert!(super::is_trusted_ancestor(0, 0o755, euid));
+        assert!(super::is_trusted_ancestor(0, 0o1777, euid));
+        assert!(super::is_trusted_ancestor(euid, 0o700, euid));
+        assert!(!super::is_trusted_ancestor(0, 0o2775, euid));
+        assert!(!super::is_trusted_ancestor(0, 0o2770, euid));
+        assert!(!super::is_trusted_ancestor(0, 0o775, euid));
+        assert!(!super::is_trusted_ancestor(euid, 0o770, euid));
+        assert!(!super::is_trusted_ancestor(0, 0o777, euid));
+        assert!(!super::is_trusted_ancestor(other, 0o755, euid));
     }
 }

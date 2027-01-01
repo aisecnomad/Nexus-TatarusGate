@@ -1179,6 +1179,17 @@ impl DecisionEngine {
         self.finalized_seq = state.finalized_seq;
         Ok(())
     }
+
+    pub(crate) fn copy_pending_debits_to(&self, replacement: &mut Self) {
+        for (key, prev) in &self.open_operations {
+            if prev.pending_debit
+                && let Some(open) = replacement.open_operations.get_mut(key)
+                && open.reservation == prev.reservation
+            {
+                open.pending_debit = true;
+            }
+        }
+    }
 }
 
 impl DecisionEngine {
@@ -1703,6 +1714,20 @@ impl DecisionEngine {
             );
         }
         if debited {
+            if call.input.context.task_grant.digest.is_some()
+                && !req.task_grant.as_ref().is_some_and(|grant| {
+                    grant.applies_to(req.txn, &req.sub, &req.principal.id, now)
+                })
+            {
+                if let Some(closed) = self.open_operations.remove(&op_key)
+                    && let Some(hold) = closed.task_grant
+                {
+                    self.task_grants.release(hold);
+                }
+                self.release_budget_tracked(reservation);
+                self.end_call(req.tenant_id, req.txn);
+                return facts.finish(req, req.deny(Reason::PolicyDenied, Stage::Authorize));
+            }
             if let Some(open) = self.open_operations.get_mut(&op_key) {
                 open.pending_debit = false;
             }

@@ -119,6 +119,7 @@ impl SharedEngine {
         self.with(|current| {
             if current.accounting_id.is_some() {
                 replacement.restore_accounting(current.accounting_snapshot()?)?;
+                current.copy_pending_debits_to(&mut replacement);
                 replacement.accounting_id.clone_from(&current.accounting_id);
             }
             *current = replacement;

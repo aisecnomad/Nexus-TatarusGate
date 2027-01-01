@@ -3469,6 +3469,12 @@ class CompositeChartTests(unittest.TestCase):
             {"spiffeCsi": {"enabled": True, "mountPath": "/run/tatarus/spire"}},
             {"spiffeCsi": {"enabled": True, "mountPath": "/var/lib/tatarus"}},
             {"spiffeCsi": {"enabled": True, "mountPath": "/etc/tatarus"}},
+            {"spiffeCsi": {"enabled": True, "mountPath": "/run/./tatarus"}},
+            {"spiffeCsi": {"enabled": True, "mountPath": "/run/tatarus/.."}},
+            {"spiffeCsi": {"enabled": True, "mountPath": "/run/../var/lib/tatarus"}},
+            {"spiffeCsi": {"enabled": True, "mountPath": "/./custom"}},
+            {"spiffeCsi": {"enabled": True, "mountPath": "/custom/."}},
+            {"spiffeCsi": {"enabled": True, "mountPath": "/custom/.."}},
         ):
             with self.subTest(bad=bad):
                 render(bad, success=False)

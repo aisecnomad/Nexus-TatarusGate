@@ -325,6 +325,13 @@ async fn framed_log_refuses_parent_traversal_and_writable_parent_directories() {
         Err(LogError::InsecurePermissions)
     ));
 
+    let symlink_parent = outer.path().join("sym");
+    std::os::unix::fs::symlink(&writable_parent, &symlink_parent).unwrap();
+    assert!(matches!(
+        FramedLog::open(&symlink_parent.join("log"), options, &mut |_, _| {}),
+        Err(LogError::NotPlain)
+    ));
+
     std::fs::set_permissions(&writable_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
     let (log, _) = FramedLog::open(&writable_parent.join("log"), options, &mut |_, _| {}).unwrap();
     drop(log);
@@ -334,7 +341,8 @@ async fn framed_log_refuses_parent_traversal_and_writable_parent_directories() {
 async fn wal_store_max_records_fails_closed_before_oom_while_allowing_duplicate_retries() {
     let w = world();
     let dir = TempDir::new().unwrap();
-    let (store, _) = WalStore::open(&dir.path().join("wal"), default_log_options()).unwrap();
+    let wal_dir = dir.path().join("wal");
+    let (store, _) = WalStore::open(&wal_dir, default_log_options()).unwrap();
     let store = store.with_max_records(2);
     assert_eq!(store.max_records(), Some(2));
     assert_eq!(store.indexed_records(), 0);
@@ -358,4 +366,25 @@ async fn wal_store_max_records_fails_closed_before_oom_while_allowing_duplicate_
     let dup = store.append(&r1).await.unwrap();
     assert!(dup.duplicate);
     assert_eq!(dup.position, 1);
+    drop(store);
+
+    // Reopening an existing 2-record log with cap 1 must fail closed during recovery.
+    assert!(matches!(
+        WalStore::open_for_with_max_records(
+            &wal_dir,
+            default_log_options(),
+            tatarus_wal::WalProfile::PRODUCTION,
+            Some(1),
+        ),
+        Err(tatarus_wal::StoreError::Log(LogError::Exhausted))
+    ));
+    // Reopening with cap 2 succeeds with both records indexed.
+    let (reopened, _) = WalStore::open_for_with_max_records(
+        &wal_dir,
+        default_log_options(),
+        tatarus_wal::WalProfile::PRODUCTION,
+        Some(2),
+    )
+    .unwrap();
+    assert_eq!(reopened.indexed_records(), 2);
 }

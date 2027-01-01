@@ -88,9 +88,9 @@
 //! crash after it leaves the new one, and [`FramedLog::open`] removes
 //! whatever the other side left behind.
 
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -265,6 +265,34 @@ pub trait SegmentOpener: Send + Sync + 'static {
     /// # Errors
     /// Returns the operating system's error.
     fn append(&self, path: &Path) -> io::Result<Box<dyn SegmentWriter>>;
+
+    /// Creates a new segment file named `name` relative to the pinned `dir_fd`,
+    /// falling back to [`Self::create`] for custom test openers.
+    ///
+    /// # Errors
+    /// Returns the operating system's error.
+    fn create_at(
+        &self,
+        _dir_fd: &File,
+        path: &Path,
+        _name: &std::ffi::OsStr,
+    ) -> io::Result<Box<dyn SegmentWriter>> {
+        self.create(path)
+    }
+
+    /// Opens an existing segment file named `name` relative to the pinned
+    /// `dir_fd`, falling back to [`Self::append`] for custom test openers.
+    ///
+    /// # Errors
+    /// Returns the operating system's error.
+    fn append_at(
+        &self,
+        _dir_fd: &File,
+        path: &Path,
+        _name: &std::ffi::OsStr,
+    ) -> io::Result<Box<dyn SegmentWriter>> {
+        self.append(path)
+    }
 }
 
 /// Segment files on the local disk.
@@ -281,6 +309,23 @@ impl SegmentWriter for OsSegment {
     fn sync_data(&mut self) -> io::Result<()> {
         self.0.sync_data()
     }
+}
+
+fn verify_opened_segment(file: &File) -> io::Result<()> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WAL segment is not a plain singly-linked file",
+        ));
+    }
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & OTHERS_MASK != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "WAL segment has insecure ownership or permissions",
+        ));
+    }
+    Ok(())
 }
 
 impl SegmentOpener for OsSegments {
@@ -309,19 +354,48 @@ impl SegmentOpener for OsSegments {
                 | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
         )?);
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.nlink() != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "WAL segment is not a plain singly-linked file",
-            ));
-        }
-        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & OTHERS_MASK != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "WAL segment has insecure ownership or permissions",
-            ));
-        }
+        verify_opened_segment(&file)?;
+        Ok(Box::new(OsSegment(file)))
+    }
+
+    fn create_at(
+        &self,
+        dir_fd: &File,
+        _path: &Path,
+        name: &std::ffi::OsStr,
+    ) -> io::Result<Box<dyn SegmentWriter>> {
+        let file = File::from(rustix::fs::openat(
+            dir_fd,
+            name,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::APPEND
+                | rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::EXCL
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::from_raw_mode(FILE_MODE),
+        )?);
+        Ok(Box::new(OsSegment(file)))
+    }
+
+    fn append_at(
+        &self,
+        dir_fd: &File,
+        _path: &Path,
+        name: &std::ffi::OsStr,
+    ) -> io::Result<Box<dyn SegmentWriter>> {
+        let file = File::from(rustix::fs::openat(
+            dir_fd,
+            name,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::APPEND
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?);
+        verify_opened_segment(&file)?;
         Ok(Box::new(OsSegment(file)))
     }
 }
@@ -409,6 +483,7 @@ impl Meta {
 
 struct Shared {
     dir: PathBuf,
+    dir_fd: File,
     options: FramedLogOptions,
     meta: Mutex<Meta>,
     poisoned: AtomicBool,
@@ -536,11 +611,14 @@ impl FramedLog {
         F: FnMut(u64, &[u8]) -> Result<(), E>,
     {
         options.check().map_err(E::from)?;
-        prepare_directory(dir).map_err(E::from)?;
-        // The lock comes before anything is read: recovery may truncate the
-        // last segment, which is only safe when nobody else is appending.
-        let directory_lock = lock_directory(dir).map_err(E::from)?;
-        let recovered = recover(dir, &options, opener.as_ref(), &mut visit)?;
+        // Validate every ancestor without following symlinks, create the leaf
+        // via mkdirat when missing, and lock the pinned directory descriptor
+        // before reading or repairing any segment.
+        let directory_lock = open_and_lock_directory(dir).map_err(E::from)?;
+        let dir_fd = directory_lock
+            .try_clone()
+            .map_err(io_error("cloning the log directory descriptor"))?;
+        let recovered = recover(dir, &dir_fd, &options, opener.as_ref(), &mut visit)?;
         let report = OpenReport {
             records: recovered.records,
             segments: recovered.segments.len(),
@@ -553,12 +631,14 @@ impl FramedLog {
             .cloned()
             .ok_or(LogError::Gap)
             .map_err(E::from)?;
+        let active_name = segment_name(recovered.generation, active.first_seq);
         let file = opener
-            .append(&active.path)
+            .append_at(&dir_fd, &active.path, std::ffi::OsStr::new(&active_name))
             .map_err(io_error("opening the last segment"))?;
         let next_seq = active.next_seq().ok_or(LogError::Exhausted)?;
         let shared = Arc::new(Shared {
             dir: dir.to_path_buf(),
+            dir_fd,
             options,
             meta: Mutex::new(Meta {
                 generation: recovered.generation,
@@ -710,18 +790,6 @@ fn parse_segment_name(name: &str) -> Option<(u64, u64)> {
     Some((digits(generation, 10)?, digits(first_seq, 20)?))
 }
 
-fn sync_directory(dir: &Path) -> io::Result<()> {
-    let file = File::from(rustix::fs::open(
-        dir,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )?);
-    file.sync_all()
-}
-
 // ---- Recovery ------------------------------------------------------------
 
 struct Recovered {
@@ -731,38 +799,51 @@ struct Recovered {
     dropped_bytes: u64,
 }
 
-/// Checks that `path` is a plain file or directory of the expected kind that
-/// only its owner can use.
-fn check_plain(path: &Path, directory: bool) -> Result<fs::Metadata, LogError> {
-    let metadata = fs::symlink_metadata(path).map_err(io_error("inspecting the log directory"))?;
+/// Checks that `name` inside `dir_fd` is a plain file or directory of the
+/// expected kind that only its owner can use.
+fn check_plain_at(dir_fd: &File, name: &std::ffi::OsStr, directory: bool) -> Result<(), LogError> {
+    let metadata = rustix::fs::statat(dir_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|source| io_error("inspecting the log directory")(source.into()))?;
+    let file_type = rustix::fs::FileType::from_raw_mode(metadata.st_mode);
     let kind_ok = if directory {
-        metadata.file_type().is_dir()
+        file_type == rustix::fs::FileType::Directory
     } else {
-        metadata.file_type().is_file()
+        file_type == rustix::fs::FileType::RegularFile
     };
     if !kind_ok {
         return Err(LogError::NotPlain);
     }
-    if metadata.uid() != rustix::process::geteuid().as_raw() {
+    if metadata.st_uid != rustix::process::geteuid().as_raw() {
         return Err(LogError::InsecurePermissions);
     }
-    if metadata.mode() & OTHERS_MASK != 0 {
+    if metadata.st_mode & OTHERS_MASK != 0 {
         return Err(LogError::InsecurePermissions);
     }
-    Ok(metadata)
+    Ok(())
 }
 
-fn is_trusted_ancestor(uid: u32, gid: u32, mode: u32, euid: u32, egid: u32) -> bool {
+fn is_trusted_ancestor(uid: u32, mode: u32, euid: u32) -> bool {
     let trusted_owner = uid == 0 || uid == euid;
-    let sticky_trusted = trusted_owner && (mode & 0o1000 != 0);
-    // Kubernetes fsGroup-managed volume roots (e.g. /var/lib/tatarus) are
-    // owned by root:<pod-gid> and group-writable to this pod's own gid
-    // without the sticky bit; private subdirectories underneath remain 0700.
-    let trusted_fs_group = uid == 0 && gid == egid && (mode & 0o002 == 0);
-    trusted_owner && (mode & 0o022 == 0 || sticky_trusted || trusted_fs_group)
+    trusted_owner && (mode & 0o022 == 0 || mode & 0o1000 != 0)
 }
 
-fn check_directory_ancestors(dir: &Path) -> Result<(), LogError> {
+fn open_dir_nofollow(parent: &File, name: &std::ffi::OsStr) -> Result<File, rustix::io::Errno> {
+    rustix::fs::openat(
+        parent,
+        name,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(File::from)
+}
+
+/// Validates every ancestor from `/` without following symlinks, creates `dir`
+/// via `mkdirat` when missing, checks leaf ownership/permissions, and takes the
+/// exclusive advisory lock on the pinned directory descriptor.
+fn open_and_lock_directory(dir: &Path) -> Result<File, LogError> {
     if dir.as_os_str().is_empty()
         || dir
             .components()
@@ -777,71 +858,99 @@ fn check_directory_ancestors(dir: &Path) -> Result<(), LogError> {
             .map_err(io_error("resolving the current directory"))?
             .join(dir)
     };
-    let euid = rustix::process::geteuid().as_raw();
-    let egid = rustix::process::getegid().as_raw();
-    for ancestor in absolute.ancestors().skip(1) {
-        if ancestor.as_os_str().is_empty() {
-            continue;
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => parts.push(seg.to_os_string()),
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
+                return Err(LogError::NotPlain);
+            }
         }
-        let anc_meta =
-            fs::metadata(ancestor).map_err(io_error("inspecting a log ancestor directory"))?;
-        if !anc_meta.is_dir() {
+    }
+    let Some((leaf, ancestors)) = parts.split_last() else {
+        return Err(LogError::NotPlain);
+    };
+    let euid = rustix::process::geteuid().as_raw();
+    let dir_flags = rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC;
+    let mut cur = File::from(
+        rustix::fs::open("/", dir_flags, rustix::fs::Mode::empty())
+            .map_err(|source| io_error("opening root directory")(source.into()))?,
+    );
+    let root_meta = cur
+        .metadata()
+        .map_err(io_error("inspecting root directory"))?;
+    if !root_meta.is_dir() {
+        return Err(LogError::NotPlain);
+    }
+    if !is_trusted_ancestor(root_meta.uid(), root_meta.mode(), euid) {
+        return Err(LogError::InsecurePermissions);
+    }
+    for seg in ancestors {
+        let next = match open_dir_nofollow(&cur, seg.as_os_str()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Err(LogError::NotPlain);
+            }
+            Err(source) => {
+                return Err(io_error("inspecting a log ancestor directory")(
+                    source.into(),
+                ));
+            }
+        };
+        let meta = next
+            .metadata()
+            .map_err(io_error("inspecting a log ancestor directory"))?;
+        if !meta.is_dir() {
             return Err(LogError::NotPlain);
         }
-        if !is_trusted_ancestor(anc_meta.uid(), anc_meta.gid(), anc_meta.mode(), euid, egid) {
+        if !is_trusted_ancestor(meta.uid(), meta.mode(), euid) {
             return Err(LogError::InsecurePermissions);
         }
+        cur = next;
     }
-    Ok(())
-}
-
-fn prepare_directory(dir: &Path) -> Result<(), LogError> {
-    check_directory_ancestors(dir)?;
-    match fs::symlink_metadata(dir) {
-        Ok(_) => check_plain(dir, true).map(drop),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            DirBuilder::new()
-                .mode(DIRECTORY_MODE)
-                .create(dir)
-                .map_err(io_error("creating the log directory"))?;
-            if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-                sync_directory(parent).map_err(io_error("syncing the parent directory"))?;
+    let file = match open_dir_nofollow(&cur, leaf.as_os_str()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => {
+            rustix::fs::mkdirat(
+                &cur,
+                leaf.as_os_str(),
+                rustix::fs::Mode::from_raw_mode(DIRECTORY_MODE),
+            )
+            .map_err(|source| io_error("creating the log directory")(source.into()))?;
+            cur.sync_all()
+                .map_err(io_error("syncing the parent directory"))?;
+            match open_dir_nofollow(&cur, leaf.as_os_str()) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                    return Err(LogError::NotPlain);
+                }
+                Err(source) => {
+                    return Err(io_error("opening the log directory to lock it")(
+                        source.into(),
+                    ));
+                }
             }
-            Ok(())
         }
-        Err(source) => Err(LogError::Io {
-            during: "inspecting the log directory",
-            source,
-        }),
-    }
-}
-
-/// Takes the exclusive lock that keeps a second opener out of `dir`.
-///
-/// The lock is on the directory itself, so the log has no file of its own for
-/// it. It belongs to the open file description, so the operating system
-/// releases it when the process ends, however it ends: a crashed process
-/// leaves nothing behind that blocks its successor.
-fn lock_directory(dir: &Path) -> Result<File, LogError> {
-    check_directory_ancestors(dir)?;
-    let file = File::from(
-        rustix::fs::open(
-            dir,
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|source| io_error("opening the log directory to lock it")(source.into()))?,
-    );
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+            return Err(LogError::NotPlain);
+        }
+        Err(source) => {
+            return Err(io_error("opening the log directory to lock it")(
+                source.into(),
+            ));
+        }
+    };
     let meta = file
         .metadata()
         .map_err(io_error("inspecting the opened log directory"))?;
     if !meta.is_dir() {
         return Err(LogError::NotPlain);
     }
-    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & OTHERS_MASK != 0 {
+    if meta.uid() != euid || meta.mode() & OTHERS_MASK != 0 {
         return Err(LogError::InsecurePermissions);
     }
     match file.try_lock() {
@@ -856,6 +965,7 @@ fn lock_directory(dir: &Path) -> Result<File, LogError> {
 
 fn recover<E, F>(
     dir: &Path,
+    dir_fd: &File,
     options: &FramedLogOptions,
     opener: &dyn SegmentOpener,
     visit: &mut F,
@@ -864,63 +974,87 @@ where
     E: From<LogError>,
     F: FnMut(u64, &[u8]) -> Result<(), E>,
 {
-    let mut found: Vec<(u64, u64, PathBuf)> = Vec::new();
-    let mut temp_paths: Vec<PathBuf> = Vec::new();
-    for entry in fs::read_dir(dir).map_err(io_error("listing the log directory"))? {
-        let entry = entry.map_err(io_error("listing the log directory"))?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let path = entry.path();
+    let mut found: Vec<(u64, u64, std::ffi::OsString, PathBuf)> = Vec::new();
+    let mut temp_names: Vec<std::ffi::OsString> = Vec::new();
+    let scan_fd = rustix::fs::openat(
+        dir_fd,
+        ".",
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|source| io_error("listing the log directory")(source.into()))?;
+    let iter = rustix::fs::Dir::read_from(&scan_fd)
+        .map_err(|source| io_error("listing the log directory")(source.into()))?;
+    for entry in iter {
+        let entry = entry.map_err(|source| io_error("listing the log directory")(source.into()))?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        let os_name = std::ffi::OsString::from(name);
         if let Some(stem) = name.strip_suffix(TEMPORARY_SUFFIX) {
             // A temporary file is an unfinished replacement. Its rename never
             // happened, so the log it was meant to replace is the log.
             if parse_segment_name(stem).is_some() {
-                temp_paths.push(path);
+                temp_names.push(os_name);
             }
             continue;
         }
         if let Some((generation, first_seq)) = parse_segment_name(name) {
-            check_plain(&path, false)?;
-            found.push((generation, first_seq, path));
+            check_plain_at(dir_fd, os_name.as_os_str(), false)?;
+            let path = dir.join(&os_name);
+            found.push((generation, first_seq, os_name, path));
         }
     }
 
     if found.is_empty() {
-        for path in temp_paths.drain(..) {
-            fs::remove_file(&path).map_err(io_error("removing an unfinished replacement"))?;
+        for name in temp_names.drain(..) {
+            rustix::fs::unlinkat(dir_fd, name.as_os_str(), rustix::fs::AtFlags::empty())
+                .map_err(|source| io_error("removing an unfinished replacement")(source.into()))?;
         }
-        let path = dir.join(segment_name(0, 1));
+        let first_name = segment_name(0, 1);
+        let first_os = std::ffi::OsString::from(&first_name);
+        let path = dir.join(&first_os);
         drop(
             opener
-                .create(&path)
+                .create_at(dir_fd, &path, first_os.as_os_str())
                 .map_err(io_error("creating the first segment"))?,
         );
-        sync_directory(dir).map_err(io_error("syncing the log directory"))?;
-        found.push((0, 1, path));
+        dir_fd
+            .sync_all()
+            .map_err(io_error("syncing the log directory"))?;
+        found.push((0, 1, first_os, path));
     }
 
-    let generation = found.iter().map(|(g, _, _)| *g).max().unwrap_or(0);
-    let mut stale_paths: Vec<PathBuf> = Vec::new();
-    found.retain(|(g, _, path)| {
+    let generation = found.iter().map(|(g, _, _, _)| *g).max().unwrap_or(0);
+    let mut stale_names: Vec<std::ffi::OsString> = Vec::new();
+    found.retain(|(g, _, name, _)| {
         if *g == generation {
             return true;
         }
-        stale_paths.push(path.clone());
+        stale_names.push(name.clone());
         false
     });
-    found.sort_by_key(|(_, first_seq, _)| *first_seq);
+    found.sort_by_key(|(_, first_seq, _, _)| *first_seq);
 
     let mut segments: Vec<SegmentInfo> = Vec::with_capacity(found.len());
     let mut expected = 1u64;
     let mut dropped_bytes = 0u64;
-    let mut truncate_tail: Option<(PathBuf, u64)> = None;
+    let mut truncate_tail: Option<(std::ffi::OsString, u64)> = None;
     let last_index = found.len().saturating_sub(1);
-    for (index, (_, first_seq, path)) in found.into_iter().enumerate() {
+    for (index, (_, first_seq, name, path)) in found.into_iter().enumerate() {
         if first_seq != expected {
             return Err(LogError::Gap.into());
         }
         let is_last = index == last_index;
-        let scan = scan_segment(&path, first_seq, options.max_record_bytes, visit)?;
+        let scan = scan_segment_at(
+            dir_fd,
+            name.as_os_str(),
+            &path,
+            first_seq,
+            options.max_record_bytes,
+            visit,
+        )?;
         if scan.valid_len != scan.file_len {
             if !is_last {
                 return Err(LogError::Corrupt {
@@ -929,7 +1063,7 @@ where
                 }
                 .into());
             }
-            truncate_tail = Some((path.clone(), scan.valid_len));
+            truncate_tail = Some((name, scan.valid_len));
             dropped_bytes = scan.file_len.saturating_sub(scan.valid_len);
         }
         expected = first_seq
@@ -947,21 +1081,28 @@ where
     // Mutate disk state only after every segment and visitor check succeeded so
     // an invalid or wrong-writer open leaves forensic files untouched.
     let mut dir_changed = false;
-    for path in temp_paths {
-        fs::remove_file(&path).map_err(io_error("removing an unfinished replacement"))?;
+    for name in temp_names {
+        rustix::fs::unlinkat(dir_fd, name.as_os_str(), rustix::fs::AtFlags::empty())
+            .map_err(|source| io_error("removing an unfinished replacement")(source.into()))?;
         dir_changed = true;
     }
-    for path in stale_paths {
+    for name in stale_names {
         // The replacement that wrote the higher generation was committed
         // before the crash; what it was meant to remove is removed now.
-        drop(fs::remove_file(path));
+        if let Err(error) =
+            rustix::fs::unlinkat(dir_fd, name.as_os_str(), rustix::fs::AtFlags::empty())
+        {
+            tracing::warn!(%error, "a stale log segment could not be removed during recovery");
+        }
         dir_changed = true;
     }
     if dir_changed {
-        sync_directory(dir).map_err(io_error("syncing the log directory"))?;
+        dir_fd
+            .sync_all()
+            .map_err(io_error("syncing the log directory"))?;
     }
-    if let Some((path, valid_len)) = truncate_tail {
-        truncate(&path, valid_len)?;
+    if let Some((name, valid_len)) = truncate_tail {
+        truncate_at(dir_fd, name.as_os_str(), valid_len)?;
     }
 
     Ok(Recovered {
@@ -997,10 +1138,11 @@ fn require_private_file(
     Ok(meta)
 }
 
-fn truncate(path: &Path, len: u64) -> Result<(), LogError> {
+fn truncate_at(dir_fd: &File, name: &std::ffi::OsStr, len: u64) -> Result<(), LogError> {
     let file = File::from(
-        rustix::fs::open(
-            path,
+        rustix::fs::openat(
+            dir_fd,
+            name,
             rustix::fs::OFlags::WRONLY
                 | rustix::fs::OFlags::NOFOLLOW
                 | rustix::fs::OFlags::NONBLOCK
@@ -1125,7 +1267,9 @@ fn read_frame(
     Ok(Frame::Good(total))
 }
 
-fn scan_segment<E, F>(
+fn scan_segment_at<E, F>(
+    dir_fd: &File,
+    name: &std::ffi::OsStr,
     path: &Path,
     first_seq: u64,
     max_record: usize,
@@ -1135,8 +1279,9 @@ where
     E: From<LogError>,
     F: FnMut(u64, &[u8]) -> Result<(), E>,
 {
-    let file = rustix::fs::open(
-        path,
+    let file = rustix::fs::openat(
+        dir_fd,
+        name,
         rustix::fs::OFlags::RDONLY
             | rustix::fs::OFlags::NOFOLLOW
             | rustix::fs::OFlags::NONBLOCK
@@ -1194,15 +1339,17 @@ fn read_entries(
     let from_seq = from_seq.max(1);
     // The segment list is copied so that the lock is not held while the disk
     // is read. Only the durable part of each segment is read.
-    let segments: Vec<SegmentInfo> = {
+    let (generation, segments): (u64, Vec<SegmentInfo>) = {
         let meta = shared.meta();
-        meta.segments
+        let segs = meta
+            .segments
             .iter()
             .filter(|segment| {
                 segment.count > 0 && segment.first_seq.saturating_add(segment.count) > from_seq
             })
             .cloned()
-            .collect()
+            .collect();
+        (meta.generation, segs)
     };
     let mut out: Vec<LogEntry> = Vec::new();
     let mut bytes_so_far = 0usize;
@@ -1217,8 +1364,10 @@ fn read_entries(
             None => (0, 0),
         };
         let mut seq = segment.first_seq.saturating_add(skipped_records);
-        let mut file = match rustix::fs::open(
-            &segment.path,
+        let name = segment_name(generation, segment.first_seq);
+        let mut file = match rustix::fs::openat(
+            &shared.dir_fd,
+            &name,
             rustix::fs::OFlags::RDONLY
                 | rustix::fs::OFlags::NOFOLLOW
                 | rustix::fs::OFlags::NONBLOCK
@@ -1445,15 +1594,16 @@ impl Writer {
         if self.poisoned {
             return Err(LogError::Poisoned);
         }
-        let path = self
-            .shared
-            .dir
-            .join(segment_name(self.generation, self.next_seq));
+        let name = segment_name(self.generation, self.next_seq);
+        let path = self.shared.dir.join(&name);
         let file = self
             .opener
-            .create(&path)
+            .create_at(&self.shared.dir_fd, &path, std::ffi::OsStr::new(&name))
             .map_err(io_error("creating a segment"))?;
-        sync_directory(&self.shared.dir).map_err(io_error("syncing the log directory"))?;
+        self.shared
+            .dir_fd
+            .sync_all()
+            .map_err(io_error("syncing the log directory"))?;
         self.file = file;
         self.active = SegmentInfo::empty(path, self.next_seq);
         self.publish_active();
@@ -1463,45 +1613,72 @@ impl Writer {
     /// The compaction described on [`FramedLog::replace_with`].
     fn replace(&mut self, records: &[Vec<u8>]) -> Result<(), LogError> {
         let new_generation = self.generation.checked_add(1).ok_or(LogError::Exhausted)?;
-        let final_path = self.shared.dir.join(segment_name(new_generation, 1));
+        let final_name = segment_name(new_generation, 1);
+        let final_path = self.shared.dir.join(&final_name);
         let mut temporary_name = segment_name(new_generation, 1);
         temporary_name.push_str(TEMPORARY_SUFFIX);
-        let temporary_path = self.shared.dir.join(temporary_name);
+        let temporary_path = self.shared.dir.join(&temporary_name);
 
         // A leftover from an earlier attempt would make the create fail. It
         // holds nothing the log depends on.
-        if let Err(error) = fs::remove_file(&temporary_path)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            return Err(LogError::Io {
-                during: "clearing an old temporary file",
-                source: error,
-            });
+        match rustix::fs::unlinkat(
+            &self.shared.dir_fd,
+            &temporary_name,
+            rustix::fs::AtFlags::empty(),
+        ) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => {
+                return Err(LogError::Io {
+                    during: "clearing an old temporary file",
+                    source: error.into(),
+                });
+            }
         }
         let mut file = self
             .opener
-            .create(&temporary_path)
+            .create_at(
+                &self.shared.dir_fd,
+                &temporary_path,
+                std::ffi::OsStr::new(&temporary_name),
+            )
             .map_err(io_error("creating the replacement"))?;
-        let mut info = SegmentInfo::empty(final_path.clone(), 1);
+        let mut info = SegmentInfo::empty(final_path, 1);
         if let Err(error) = write_replacement(file.as_mut(), records, &mut info) {
             // The old log is untouched. A failed write or sync still poisons
             // the log: the process cannot tell what the kernel kept.
             self.poison();
-            drop(fs::remove_file(&temporary_path));
+            if let Err(cleanup_err) = rustix::fs::unlinkat(
+                &self.shared.dir_fd,
+                &temporary_name,
+                rustix::fs::AtFlags::empty(),
+            ) {
+                tracing::warn!(error = %cleanup_err, "temporary replacement file could not be removed");
+            }
             return Err(error);
         }
-        if let Err(source) = fs::rename(&temporary_path, &final_path) {
-            drop(fs::remove_file(&temporary_path));
+        if let Err(source) = rustix::fs::renameat(
+            &self.shared.dir_fd,
+            &temporary_name,
+            &self.shared.dir_fd,
+            &final_name,
+        ) {
+            if let Err(cleanup_err) = rustix::fs::unlinkat(
+                &self.shared.dir_fd,
+                &temporary_name,
+                rustix::fs::AtFlags::empty(),
+            ) {
+                tracing::warn!(error = %cleanup_err, "temporary replacement file could not be removed");
+            }
             return Err(LogError::Io {
                 during: "committing the replacement",
-                source,
+                source: source.into(),
             });
         }
         // The rename is the commit. If syncing the directory fails, whether
         // the new log survives a crash is unknown, so nothing more is
         // acknowledged until the log has been opened and its state is read
         // from the disk.
-        if let Err(source) = sync_directory(&self.shared.dir) {
+        if let Err(source) = self.shared.dir_fd.sync_all() {
             self.poison();
             return Err(LogError::Io {
                 during: "syncing the log directory after the replacement",
@@ -1509,9 +1686,13 @@ impl Writer {
             });
         }
 
-        let old_paths: Vec<PathBuf> = {
+        let old_names: Vec<String> = {
             let mut meta = self.shared.meta();
-            let old = meta.segments.iter().map(|s| s.path.clone()).collect();
+            let old = meta
+                .segments
+                .iter()
+                .map(|s| segment_name(meta.generation, s.first_seq))
+                .collect();
             meta.generation = new_generation;
             meta.segments = vec![info.clone()];
             old
@@ -1520,14 +1701,16 @@ impl Writer {
         self.next_seq = info.next_seq().ok_or(LogError::Exhausted)?;
         self.active = info;
         self.file = file;
-        for path in old_paths {
+        for name in old_names {
             // Failing to remove an old file is not an error: the next open
             // finds the higher generation and removes it.
-            if let Err(error) = fs::remove_file(&path) {
+            if let Err(error) =
+                rustix::fs::unlinkat(&self.shared.dir_fd, &name, rustix::fs::AtFlags::empty())
+            {
                 tracing::warn!(%error, "an old log segment could not be removed after compaction");
             }
         }
-        if let Err(error) = sync_directory(&self.shared.dir) {
+        if let Err(error) = self.shared.dir_fd.sync_all() {
             tracing::warn!(%error, "the log directory could not be synced after compaction");
         }
         Ok(())
@@ -1561,7 +1744,7 @@ fn write_replacement(
 mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    use super::{SegmentAccess, check_plain, require_private_file, scan_segment};
+    use super::{SegmentAccess, check_plain_at, require_private_file, scan_segment_at};
     use crate::LogError;
 
     #[test]
@@ -1597,15 +1780,26 @@ mod tests {
     #[test]
     fn check_plain_and_scan_segment_refuse_symlink_hardlink_and_fifo() {
         let dir = tempfile::tempdir().unwrap();
+        let dir_fd = std::fs::File::open(dir.path()).unwrap();
         let target = dir.path().join("target.wal");
         std::fs::write(&target, b"").unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
 
         let link = dir.path().join("link.wal");
         symlink(&target, &link).unwrap();
-        assert!(matches!(check_plain(&link, false), Err(LogError::NotPlain)));
         assert!(matches!(
-            scan_segment::<LogError, _>(&link, 1, 1024, &mut |_, _| Ok(())),
+            check_plain_at(&dir_fd, std::ffi::OsStr::new("link.wal"), false),
+            Err(LogError::NotPlain)
+        ));
+        assert!(matches!(
+            scan_segment_at::<LogError, _>(
+                &dir_fd,
+                std::ffi::OsStr::new("link.wal"),
+                &link,
+                1,
+                1024,
+                &mut |_, _| Ok(()),
+            ),
             Err(LogError::Io { .. })
         ));
 
@@ -1618,31 +1812,48 @@ mod tests {
             0,
         )
         .unwrap();
-        assert!(matches!(check_plain(&fifo, false), Err(LogError::NotPlain)));
         assert!(matches!(
-            scan_segment::<LogError, _>(&fifo, 1, 1024, &mut |_, _| Ok(())),
+            check_plain_at(&dir_fd, std::ffi::OsStr::new("fifo.wal"), false),
+            Err(LogError::NotPlain)
+        ));
+        assert!(matches!(
+            scan_segment_at::<LogError, _>(
+                &dir_fd,
+                std::ffi::OsStr::new("fifo.wal"),
+                &fifo,
+                1,
+                1024,
+                &mut |_, _| Ok(()),
+            ),
             Err(LogError::NotPlain)
         ));
 
         let alias = dir.path().join("alias.wal");
         std::fs::hard_link(&target, &alias).unwrap();
         assert!(matches!(
-            scan_segment::<LogError, _>(&target, 1, 1024, &mut |_, _| Ok(())),
+            scan_segment_at::<LogError, _>(
+                &dir_fd,
+                std::ffi::OsStr::new("target.wal"),
+                &target,
+                1,
+                1024,
+                &mut |_, _| Ok(()),
+            ),
             Err(LogError::NotPlain)
         ));
     }
 
     #[test]
-    fn ancestor_allows_root_fs_group_and_refuses_shared_or_world_writable() {
-        let (euid, egid, other) = (10001, 10001, 10002);
-        assert!(super::is_trusted_ancestor(0, 0, 0o755, euid, egid));
-        assert!(super::is_trusted_ancestor(0, 0, 0o1777, euid, egid));
-        assert!(super::is_trusted_ancestor(0, egid, 0o2775, euid, egid));
-        assert!(super::is_trusted_ancestor(0, egid, 0o2770, euid, egid));
-        assert!(super::is_trusted_ancestor(0, egid, 0o775, euid, egid));
-        assert!(!super::is_trusted_ancestor(euid, egid, 0o770, euid, egid));
-        assert!(!super::is_trusted_ancestor(0, other, 0o2775, euid, egid));
-        assert!(!super::is_trusted_ancestor(0, egid, 0o777, euid, egid));
-        assert!(!super::is_trusted_ancestor(other, egid, 0o755, euid, egid));
+    fn ancestor_strictly_refuses_group_or_world_writable_non_sticky() {
+        let (euid, other) = (10001, 10002);
+        assert!(super::is_trusted_ancestor(0, 0o755, euid));
+        assert!(super::is_trusted_ancestor(0, 0o1777, euid));
+        assert!(super::is_trusted_ancestor(euid, 0o700, euid));
+        assert!(!super::is_trusted_ancestor(0, 0o2775, euid));
+        assert!(!super::is_trusted_ancestor(0, 0o2770, euid));
+        assert!(!super::is_trusted_ancestor(0, 0o775, euid));
+        assert!(!super::is_trusted_ancestor(euid, 0o770, euid));
+        assert!(!super::is_trusted_ancestor(0, 0o777, euid));
+        assert!(!super::is_trusted_ancestor(other, 0o755, euid));
     }
 }

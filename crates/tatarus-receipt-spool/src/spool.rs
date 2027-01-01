@@ -356,7 +356,7 @@ impl Spool {
         // A new key writes in a segment of its own.
         let last = segments.last().cloned().ok_or(SpoolError::Gap)?;
         let (file, active) = if last.signer == signer_id {
-            (reopen_for_append(&last)?, last)
+            (reopen_for_append(&dir, &last)?, last)
         } else {
             let first_index = last.last_index.checked_add(1).ok_or(SpoolError::Gap)?;
             let (file, segment) =
@@ -528,7 +528,13 @@ impl Spool {
             .read(|published| published.segments.iter().cloned().collect());
         let mut spooled = Vec::new();
         for segment in &segments {
-            match read_segment(segment, &self.shared.stream, &self.key, &mut spooled) {
+            match read_segment(
+                &self.dir,
+                segment,
+                &self.shared.stream,
+                &self.key,
+                &mut spooled,
+            ) {
                 Ok(()) => {}
                 // Delivered and deleted while it was being read.
                 Err(SpoolError::Io { source, .. })
@@ -788,12 +794,13 @@ fn monitor(shared: &Shared, observer: &dyn SpoolObserver) {
 
 /// Reads the durable entries of one segment into `into`, skipping its header.
 fn read_segment(
+    dir: &Directory,
     segment: &Segment,
     stream: &NodeInstanceId,
     key: &SealingKey,
     into: &mut Vec<Spooled>,
 ) -> Result<(), SpoolError> {
-    let mut reader = SegmentReader::open(segment)?;
+    let mut reader = SegmentReader::open(dir, segment)?;
     while let Some((_, entry)) = reader.next(segment.len, stream, key)? {
         match entry {
             Entry::Segment(_) => {}
@@ -820,7 +827,7 @@ pub fn read_spool(
     let recovered = recover(&dir, stream, key, Mode::ReadOnly)?;
     let mut spooled = Vec::new();
     for segment in &recovered.segments {
-        read_segment(segment, stream, key, &mut spooled)?;
+        read_segment(&dir, segment, stream, key, &mut spooled)?;
     }
     Ok(spooled)
 }

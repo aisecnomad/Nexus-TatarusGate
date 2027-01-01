@@ -382,15 +382,29 @@ impl WalStore {
         options: FramedLogOptions,
         profile: WalProfile,
     ) -> Result<(Self, StoreOpenReport), StoreError> {
+        Self::open_for_with_max_records(dir, options, profile, None)
+    }
+
+    /// Opens a replica under its configured custody policy and enforces an
+    /// optional fail-closed distinct-record cap during recovery as well as on
+    /// subsequent appends.
+    ///
+    /// # Errors
+    /// In addition to [`Self::open_for`] errors, returns
+    /// [`StoreError::Log`] with [`LogError::Exhausted`] as soon as recovery
+    /// encounters more distinct records than `max_records`.
+    pub fn open_for_with_max_records(
+        dir: &Path,
+        options: FramedLogOptions,
+        profile: WalProfile,
+        max_records: Option<u64>,
+    ) -> Result<(Self, StoreOpenReport), StoreError> {
         let mut index = Index::default();
         let mut repeated = 0_u64;
         let mut conflicting = 0_u64;
-        let mut failure: Option<StoreError> = None;
-        let (log, report) = FramedLog::open(dir, options, &mut |position, bytes| {
-            if failure.is_some() {
-                return;
-            }
-            let entry = decode_entry(position, bytes).and_then(|(record, statement)| {
+        let (log, report) =
+            FramedLog::open_checked::<StoreError, _>(dir, options, |position, bytes| {
+                let (record, statement) = decode_entry(position, bytes)?;
                 if !record.matches_profile(&statement, profile) {
                     return Err(StoreError::ProfileMismatch);
                 }
@@ -400,45 +414,43 @@ impl WalStore {
                 let writer = record
                     .stored_writer()
                     .ok_or(StoreError::Damaged { position })?;
-                Ok((record, statement, writer))
-            });
-            match entry {
-                Ok((record, statement, writer)) => {
-                    let digest = record.digest();
-                    let cell = index.slots.entry(digest).or_default().clone();
-                    if cell.set(position).is_ok() {
-                        index.note(position, &statement);
-                        let key = statement.key();
-                        // A store never writes either of these. A log that
-                        // something else wrote to may hold them, and both
-                        // statements are kept for reconciliation to report.
-                        let contradicts = index
-                            .claims
-                            .get(&key)
-                            .is_some_and(|held| held.digest != digest)
-                            || index.another_instance_dispatched(&statement, &writer);
-                        if contradicts {
-                            conflicting = conflicting.saturating_add(1);
-                        }
-                        let writer = index.shared(&writer);
-                        index.claims.entry(key).or_insert(Claim { digest, writer });
-                    } else {
-                        repeated = repeated.saturating_add(1);
-                    }
+                let digest = record.digest();
+                if !index.slots.contains_key(&digest)
+                    && max_records.is_some_and(|cap| {
+                        u64::try_from(index.slots.len()).unwrap_or(u64::MAX) >= cap
+                    })
+                {
+                    return Err(StoreError::Log(LogError::Exhausted));
                 }
-                Err(error) => failure = Some(error),
-            }
-        })?;
-        if let Some(error) = failure {
-            return Err(error);
-        }
+                let cell = index.slots.entry(digest).or_default().clone();
+                if cell.set(position).is_ok() {
+                    index.note(position, &statement);
+                    let key = statement.key();
+                    // A store never writes either of these. A log that
+                    // something else wrote to may hold them, and both
+                    // statements are kept for reconciliation to report.
+                    let contradicts = index
+                        .claims
+                        .get(&key)
+                        .is_some_and(|held| held.digest != digest)
+                        || index.another_instance_dispatched(&statement, &writer);
+                    if contradicts {
+                        conflicting = conflicting.saturating_add(1);
+                    }
+                    let writer = index.shared(&writer);
+                    index.claims.entry(key).or_insert(Claim { digest, writer });
+                } else {
+                    repeated = repeated.saturating_add(1);
+                }
+                Ok(())
+            })?;
         Ok((
             Self {
                 log,
                 profile,
                 index: Arc::new(Mutex::new(index)),
                 conflicts_refused: Arc::new(AtomicU64::new(0)),
-                max_records: None,
+                max_records,
             },
             StoreOpenReport {
                 log: report,
@@ -452,6 +464,9 @@ impl WalStore {
     /// records so a replica refuses new records with [`LogError::Exhausted`]
     /// (`503`) before exhausting process memory. Idempotent retries of records
     /// already present in the store continue to succeed.
+    ///
+    /// To enforce the limit during startup recovery as well, prefer
+    /// [`Self::open_for_with_max_records`].
     #[must_use]
     pub const fn with_max_records(mut self, max_records: u64) -> Self {
         self.max_records = Some(max_records);
