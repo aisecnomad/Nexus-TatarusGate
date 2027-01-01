@@ -461,16 +461,10 @@ mod tests {
 
     #[tokio::test]
     async fn probe_coordinator_coalesces_concurrent_flights_and_respects_ttl() {
-        use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::sync::Barrier;
-
-        let Ok(spiffe_id) = SpiffeId::parse("spiffe://eval.example/ns/finance/sa/records") else {
-            return;
-        };
-        let Ok(resource) = ResourceUri::parse("https://records.internal/mcp") else {
-            return;
-        };
+        let spiffe_id =
+            SpiffeId::parse("spiffe://eval.example/ns/finance/sa/records").expect("test SPIFFE ID");
+        let resource = ResourceUri::parse("https://records.internal/mcp").expect("test resource");
         let key = BackendKey {
             address: "records.internal:8443".to_owned(),
             spiffe_id,
@@ -479,49 +473,45 @@ mod tests {
 
         // 1. Default zero-TTL mode coalesces 8 concurrent flights into 1 probe,
         //    then re-probes immediately on the next sequential call (0ms staleness).
-        let zero_ttl = Arc::new(ProbeCoordinator::new(Duration::ZERO));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let release = Arc::new(Barrier::new(2));
-        let entered = Arc::new(tokio::sync::Notify::new());
-
-        let mut handles = Vec::with_capacity(8);
-        for _ in 0..8 {
-            let coord = Arc::clone(&zero_ttl);
-            let k = key.clone();
-            let calls_ref = Arc::clone(&calls);
-            let release_ref = Arc::clone(&release);
-            let entered_ref = Arc::clone(&entered);
-            handles.push(tokio::spawn(async move {
-                coord
-                    .resolve(k, Duration::from_secs(5), || async move {
-                        calls_ref.fetch_add(1, Ordering::SeqCst);
-                        entered_ref.notify_one();
-                        release_ref.wait().await;
+        let zero_ttl = ProbeCoordinator::new(Duration::ZERO);
+        let calls = AtomicUsize::new(0);
+        let release = tokio::sync::Notify::new();
+        let mut probes: Vec<_> = (0..8)
+            .map(|_| {
+                Box::pin(
+                    zero_ttl.resolve(key.clone(), Duration::from_secs(5), || async {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        release.notified().await;
                         Some(vec![Value::from("v1")])
-                    })
-                    .await
-            }));
-        }
+                    }),
+                )
+            })
+            .collect();
 
-        entered.notified().await;
-        // Let followers join the in-flight leader before releasing it.
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        release.wait().await;
-
-        for handle in handles {
-            let out = handle.await.expect("probe task joins");
+        // Poll each future through registration before allowing the leader
+        // to finish. This makes the overlap independent of scheduler timing.
+        std::future::poll_fn(|cx| {
+            for probe in &mut probes {
+                assert!(probe.as_mut().poll(cx).is_pending());
+            }
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        release.notify_waiters();
+        for probe in probes {
+            let out = tokio::time::timeout(Duration::from_secs(2), probe)
+                .await
+                .expect("probe finishes");
             assert_eq!(out, Some(vec![Value::from("v1")]));
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Sequential follow-up with zero TTL must re-probe immediately (detecting rug-pulls).
         let second = zero_ttl
-            .resolve(key.clone(), Duration::from_secs(5), || {
-                let calls_ref = Arc::clone(&calls);
-                async move {
-                    calls_ref.fetch_add(1, Ordering::SeqCst);
-                    Some(vec![Value::from("v2")])
-                }
+            .resolve(key.clone(), Duration::from_secs(5), || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(vec![Value::from("v2")])
             })
             .await;
         assert_eq!(second, Some(vec![Value::from("v2")]));
