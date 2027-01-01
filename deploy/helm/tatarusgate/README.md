@@ -40,8 +40,8 @@ with the same authority. Fence the old writer before recovering the Pod on
 another node. The three WAL members replicate receipts, not session keys,
 budgets or behaviour counts.
 
-Only the staging init container mounts the processor, WAL, revocation, and receipt-ledger
-whole state claims. It creates or repairs the owned `private` directory as mode
+Only the staging init container mounts the processor, tokend, WAL, revocation, and
+receipt-ledger whole state claims. It creates or repairs the owned `private` directory as mode
 `0700`; the serving runtime containers mount only that `subPath` directly at
 `/var/lib/tatarus/private` (or `/var/lib/tatarus/receipt-ledger/private` for the
 standard receipt ledger). The filesystem ancestors of this bind mount come from

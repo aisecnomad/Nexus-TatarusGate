@@ -3520,7 +3520,7 @@ class CompositeChartTests(unittest.TestCase):
             doc["metadata"]["name"]: doc
             for doc in by_kind(armed_docs, "StatefulSet")
         }
-        for workload in ("r1a-processor", "r1a-revocation", "r1a-wal-0", "r1a-wal-1", "r1a-wal-2"):
+        for workload in ("r1a-processor", "r1a-tokend", "r1a-revocation", "r1a-wal-0", "r1a-wal-1", "r1a-wal-2"):
             pod = by_name[workload]["spec"]["template"]["spec"]
             init = next(c for c in pod["initContainers"] if c["name"] == "stage-inputs")
             self.assertIn({"name": "state", "mountPath": "/var/lib/tatarus"}, init["volumeMounts"])

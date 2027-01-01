@@ -155,7 +155,7 @@ class Failover(unittest.TestCase):
         self.uids[name] = uid
         claim = {"claimName": "state-r1a-tokend-0"}
         state = {"name": "state", "persistentVolumeClaim": claim}
-        mount = {"name": "state", "mountPath": "/var/lib/tatarus"}
+        mount = {"name": "state", "mountPath": "/var/lib/tatarus/private", "subPath": "private"}
         spec = {"name": "tokend", "command": ["/usr/local/bin/tatarus-tokend"], "volumeMounts": [mount]}
         status = {"containerID": "containerd://" + task, "name": "tokend", "ready": True,
                   "state": {"running": {}}, "restartCount": 1}
@@ -180,6 +180,8 @@ class Failover(unittest.TestCase):
         for obj, changed in ((meta, {"uid": "other"}), (status, {"restartCount": True}),
                              (status, {"restartCount": 2}), (spec, {"command": ["/other"]}),
                              (state, {"persistentVolumeClaim": {}}), (mount, {"readOnly": True}),
+                             (mount, {"subPath": "other"}), (mount, {"subPathExpr": "private"}),
+                             (mount, {"mountPath": "/var/lib/tatarus"}),
                              (claim, {"readOnly": True}), (labels, {"io.kubernetes.pod.uid": "other"}),
                              (cri["status"], {"id": "b" * 64})):
             with self.subTest(changed=changed), patch.dict(obj, changed), self.assertRaises((ValueError, KeyError)):

@@ -100,6 +100,16 @@ pub struct Address {
     port: u16,
 }
 
+fn is_numeric_label(label: &str) -> bool {
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit())
+}
+
 impl Address {
     /// Builds an address from an IP address or a DNS name, and a port.
     ///
@@ -127,15 +137,13 @@ impl Address {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             })
-            // Require the final label to start with an ASCII letter (all IANA
-            // TLDs including `xn--` punycode and single-label service names do).
-            // Rejects non-canonical `inet_aton`/`getaddrinfo` IPv4 disguises
-            // such as `0177.0.0.1`, `0x7f.0x1`, `127.1` and `2130706433`.
+            // Reject non-canonical `inet_aton`/`getaddrinfo` IPv4 disguises such as
+            // `0177.0.0.1`, `0x7f.0x1`, `127.1` and `2130706433`, while permitting
+            // legitimate digit-leading DNS labels (e.g. `3backend`).
             && host
                 .rsplit('.')
                 .next()
-                .and_then(|tld| tld.as_bytes().first())
-                .is_some_and(u8::is_ascii_alphabetic);
+                .is_some_and(|tld| !is_numeric_label(tld));
         if !well_formed {
             return Err(AddressError::InvalidHost);
         }
@@ -1467,5 +1475,36 @@ mod tests {
                 ip: "127.0.0.1".parse().unwrap(),
             })
         );
+    }
+
+    #[test]
+    fn address_accepts_digit_leading_dns_names_while_refusing_numeric_ip_disguises() {
+        for valid in [
+            "3backend",
+            "3backend.internal",
+            "0-edge.internal",
+            "1st-proxy",
+            "0xfoo",
+        ] {
+            let addr = Address::new(valid, 8443)
+                .unwrap_or_else(|err| panic!("expected valid DNS address for {valid}: {err:?}"));
+            assert_eq!(addr.host(), valid);
+        }
+        for invalid in [
+            "0177.0.0.1",
+            "0x7f.0x1",
+            "127.1",
+            "2130706433",
+            "0x7f000001",
+            "0X7F",
+            "017700000001",
+            "0x",
+        ] {
+            assert_eq!(
+                Address::new(invalid, 8443),
+                Err(AddressError::InvalidHost),
+                "expected InvalidHost for numeric disguise {invalid}"
+            );
+        }
     }
 }

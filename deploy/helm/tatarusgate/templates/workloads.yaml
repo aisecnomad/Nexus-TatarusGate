@@ -411,10 +411,8 @@ spec:
             {{- end }}
             {{- if $connector }}
             - {name: socket, mountPath: /run/backend, readOnly: true}
-            {{- else if or $processor $wal (eq $roleName "revocation") }}
-            - {name: state, mountPath: /var/lib/tatarus/private, subPath: private}
             {{- else }}
-            - {name: state, mountPath: /var/lib/tatarus}
+            - {name: state, mountPath: /var/lib/tatarus/private, subPath: private}
             {{- end }}
             {{- if $spiffeEnabled }}
             - {name: spiffe-workload-api, mountPath: {{ $spiffeCsi.mountPath | quote }}, readOnly: true}
