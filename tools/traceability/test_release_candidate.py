@@ -44,7 +44,7 @@ class Review(unittest.TestCase):
         self.manifest = self.root / "deployment"
         self.args = argparse.Namespace(
             action="inventory", binaries=self.binaries, commit=commit, tag="v1.2.3",
-            profile="production",
+            profile="production", custody="rehearsal",
             environment="lab", deployment=self.manifest, image_inventory=self.root / "images",
             trust=self.root / "trust", proofs=self.root,
         )
@@ -111,6 +111,7 @@ class Review(unittest.TestCase):
         self.assertEqual(result["profile"], "production")
         self.assertEqual(result["record_sha256"], hashlib.sha256(record).hexdigest())
         self.assertEqual(result["gate"], "binary-rebuild-and-review-only")
+        self.assertEqual(result["custody"], "rehearsal")
         self.assertEqual(set(result["build"]["sha256"]), {
             "tatarus-connector", "tatarus-extproc-server", "tatarus-tokend",
             "tatarus-wald", "tatarusctl",
@@ -118,6 +119,13 @@ class Review(unittest.TestCase):
         self.observations["gates"][0]["result"]["conditions"] = "different workload"
         with self.assertRaisesRegex(ValueError, "RC-1"):
             candidate.check(self.args)
+
+    def test_production_review_hardware_policy_rejects_rehearsal_reviewers(self):
+        record = self.prepare()
+        self.sign("maintainer-2", record, candidate.REVIEW)
+        self.args.custody = "hardware"
+        with self.assertRaisesRegex(ValueError, "maintainer-1 signature check failed"):
+            candidate.verify_production(self.args)
 
     def test_review_and_verify_cli_require_an_explicit_profile(self):
         for action in ("review", "verify"):
