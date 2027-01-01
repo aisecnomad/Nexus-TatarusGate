@@ -852,7 +852,7 @@ fn blocked_grant_debit_does_not_block_other_shared_engine_calls_and_panics_fail_
         let (engine_ref, clock_ref) = (&engine, &clock);
         let debit_handle = scope.spawn(move || {
             engine_ref
-                .evaluate_call(&debit_req, &mut NoOpAdvisor, clock_ref)
+                .evaluate_gateway_call(&debit_req, &mut NoOpAdvisor, clock_ref)
                 .unwrap()
         });
 
