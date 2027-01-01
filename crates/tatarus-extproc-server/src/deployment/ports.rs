@@ -68,6 +68,15 @@ fn release_view(view: RevocationView) -> Port<RevocationView> {
     }
 }
 
+/// A staged approval cannot widen the write profile served by the gateway.
+/// Refuse before the dispatch intent even if the token exchange would refuse too.
+fn check_write_scope(target: &Target) -> Result<(), Reason> {
+    if target.effect.is_write() && target.classes.is_high_impact() {
+        return Err(Reason::PolicyDenied);
+    }
+    Ok(())
+}
+
 /// Only the authenticated root session start can satisfy a session cutoff.
 /// The current JWT profile does not carry that timestamp. Keep it unknown
 /// in that case so a renewed token's issue time cannot lift a cutoff.
@@ -1092,6 +1101,7 @@ impl RoutePorts {
         let tool = &prepared.tool;
         let verified = &prepared.verified;
         let resolved = &prepared.resolved;
+        check_write_scope(&request.target)?;
         let idempotency_key_digest = Self::idempotency_digest(tool, &prepared.verified_call);
         let has_write_proof = approval.is_some() && idempotency_key_digest.is_some();
         if allowed.operation != request.operation_id
@@ -1699,6 +1709,32 @@ fn spiffe_namespace(id: &tatarus_core::SpiffeId) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_impact_writes_are_out_of_scope_before_intent() {
+        use tatarus_core::{ActionClass, ActionClasses, Effect};
+
+        let check = |effect, classes| {
+            check_write_scope(&Target {
+                audience: None,
+                kind: TargetKind::Tool,
+                classes,
+                effect,
+            })
+        };
+        let denied = Err(Reason::PolicyDenied);
+        for class in ActionClass::HIGH_IMPACT {
+            let mixed = [ActionClass::InternalRecord, class];
+            let classes = ActionClasses::from_recorded(Some(&mixed));
+            assert_eq!(check(Effect::Additive, classes.clone()), denied);
+            assert_eq!(check(Effect::Destructive, classes.clone()), denied);
+            assert_eq!(check(Effect::ReadOnly, classes), Ok(()));
+        }
+        let unknown = ActionClasses::most_dangerous();
+        assert_eq!(check(Effect::Additive, unknown), denied);
+        let internal = ActionClasses::from_recorded(Some(&[ActionClass::InternalRecord]));
+        assert_eq!(check(Effect::Additive, internal), Ok(()));
+    }
 
     #[test]
     fn release_reads_require_a_current_heartbeat_even_on_a_live_tree() {

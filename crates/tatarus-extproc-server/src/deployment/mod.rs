@@ -520,7 +520,11 @@ impl<X: ExchangeSource> Deployment<X> {
         start_seq: u64,
     ) -> Result<Self, DeploymentError> {
         let gate = Arc::new(ReceiptSpoolGate::new(recorder, stream, start_seq)?);
-        *self.shared.receipt_spool.write().map_err(|_| LockPoisoned)? = Some(gate);
+        *self
+            .shared
+            .receipt_spool
+            .write()
+            .map_err(|_| LockPoisoned)? = Some(gate);
         Ok(self)
     }
 

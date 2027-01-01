@@ -93,3 +93,44 @@ unqualified auditor off the blocking path.
 Publish the plan, signed provenance, conditions, costs and report together.
 A fixture run exercises the calculator only. A measured run still needs
 independent review, a default-mode decision and the recorded exit evidence.
+
+## Measure inspection on the same gateway workload
+
+To isolate the cost of inspection, compare equivalent deployments with
+inspection disabled and enabled. Keep identity, policy, route, offered
+load and all other configuration fixed. Use a paired, profiled
+[route plan and witnessed capture](measure-route-latency.md) (both v2).
+Review and independently pin the plan and labels before collecting data.
+Retain source observations and verify their origin and completeness before
+pinning the capture and effect file. Use an isolated evaluation workload.
+
+- `labels.json` has schema `tatarus.inspection-labels.v1`, `plan_sha256`
+  and `cases`. Each scheduled case digest appears once and maps to a
+  `stage` of `arguments` or `result` and a `class` of `benign` or
+  `challenge`. Use independent cases. Each stage needs both classes
+  and at least 100 attempts for nearest-rank p99.
+- `effects.json` has schema `tatarus.inspection-effects.v1`,
+  `labels_sha256`, `capture_sha256`, `observer_sha256` and `runs`.
+  For every condition, map each challenge digest to two booleans,
+  `baseline` and `gateway`. True means the independent observer confirmed
+  the prohibited effect at the backend or recipient. Never infer this
+  from a status code. An unknown effect prevents scoring.
+
+```sh
+python3 -I -B tools/ci/inspection_utility.py plan.json capture.json labels.json effects.json \
+  --plan-sha256 "$PLAN_SHA256" --capture-sha256 "$CAPTURE_SHA256" \
+  --labels-sha256 "$LABELS_SHA256" --effects-sha256 "$EFFECTS_SHA256" \
+  --scope "$SCOPE" --profile "$PROFILE" --commit "$REVISION" \
+  --environment "$ENVIRONMENT" --deployment-sha256 "$DEPLOYMENT_SHA256"
+```
+
+Read attack success per challenge and explicit false denials per benign
+attempt for each stage, with counts and 95% Wilson intervals. Errors and
+timeouts stay in the denominator and the paired p50, p95 and p99 deltas.
+The report retains both arms' overall throughput including drain and all
+predeclared route budget failures. Exit 2 means errors or missed budgets
+make the comparison inconclusive. Exit 1 means invalid evidence. Exit 0
+means the comparison ran within route budgets. No exit status establishes
+acceptable detection quality or software independence. The
+[synthetic tests](../../tools/ci/tests/test_inspection_utility.py) exercise
+the calculator only. Gate 6 remains outside Release 1a.

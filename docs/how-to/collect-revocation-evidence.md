@@ -156,6 +156,86 @@ Inventory changes cannot rewrite a previously recorded minute.
 rc6 roster "$REVIEWED_ROSTER"
 ```
 
+### Derive a connected minute from UTC timestamps
+
+Use [drill_timestamps.py](../../tools/traceability/drill_timestamps.py) for a
+minute in which every gateway stayed connected and every dispatch has an
+independent backend arrival. The adapter runs offline. It takes no credentials
+and issues no requests. It rejects fixtures, missing telemetry, ambiguous
+ordering and unmatched requests. Keep disconnected observations, confirmed
+timeouts and failed drills in the operator's original evidence process.
+Never omit a failed minute or rerun a drill to replace it.
+
+Before the drill, register the roster and retain an authenticated schedule of
+request IDs and gateways. Schedule a successful control before the kill on
+each gateway and continue the same workload across the kill until revocation
+denials are observed. Review the offered rate and sampling gaps separately.
+HTTP response counts do not locate the final dispatch. Record the durable
+commit at the authority, issuance at the issuer, routing decisions at the
+gateway and arrivals at the resource. Use distinct observer identities and
+preserve their clock calibration, logs and signatures. Group only events for
+the same drill and revocation target. Use opaque identifiers, never token
+bytes or request bodies.
+
+Store six UTF-8 JSON objects in a private directory outside the checkout.
+Authenticate the manifest digest independently of the directory. Each file
+has the standard `candidate`, `profile`, `scope` set to `measured`, and
+`roster` label. Keep the original registered `roster.json` in
+`tatarus.drill-roster.v1` format. The other five files also share the exact
+`drill_id`, `slot_ms` (UTC minute start) and approved `deadline_ns`.
+
+- `manifest.json` has schema `tatarus.drill-timestamps.v1`. Its `requests`
+  maps each scheduled request ID to its gateway. Its `sha256` maps `roster`,
+  `authority`, `issuer`, `gateways` and `backend` to the lowercase SHA-256
+  digests of those five files including their original line endings.
+- Each remaining file has schema `tatarus.drill-events.v1`, its filename
+  stem as `role`, a distinct `source` label, `complete` set to true, positive
+  integer `clock_error_ns`, `from_ns`, `through_ns` and an `events` array.
+  The error is the maximum absolute clock uncertainty across that stream,
+  including timestamp resolution. Coverage must include the whole slot
+  after accounting for clock error. The backend must continue through one
+  additional route deadline. Wait for all intervals to close.
+
+Every event has `at_ns` in absolute UTC epoch nanoseconds and the indicated
+`kind`. Use JSON integers without passing timestamps through floating point.
+Each stream covers the same drill, even if its events arrive out of order.
+
+| File | Event kind | Other required event fields |
+| --- | --- | --- |
+| `authority.json` | Exactly one `durable_kill` | None |
+| `issuer.json` | `mint` | Unique `mint_id` |
+| `gateways.json` | `dispatch` or `revoked_deny` | `gateway`, `request_id`, `mint_id` |
+| `backend.json` | `arrival` | `gateway`, `request_id` |
+
+A dispatch means the gateway actually sent the request. A denial must
+specifically be due to revocation. Every scheduled request must have one
+gateway event linked to an observed mint. Every observed mint must be used
+by the scheduled workload. Every dispatch must match one
+arrival for that request and gateway, even if another request arrived first.
+Both the earliest possible arrival and latest possible arrival must fit that
+dispatch's route window. Each reported offset uses the latest plausible event
+time minus the earliest plausible durable commit. Only `commit_ms` is rounded
+down to milliseconds. The original nanosecond observations remain necessary
+for independent review.
+
+Set `TIMESTAMPS` to the directory, `MANIFEST_SHA256` to its separately
+authenticated manifest digest and `REVIEWED_MINUTE` to a fresh file path
+in the private directory. With the shell settings above, run the adapter
+before the usual `rc6 record` step.
+
+```sh
+python3 -I -B "$POLICY/tools/traceability/drill_timestamps.py" "$TIMESTAMPS" \
+  --manifest-sha256 "$MANIFEST_SHA256" --output "$REVIEWED_MINUTE"
+```
+
+Archive the printed manifest and minute digests alongside the original
+records. The adapter checks byte identity, roster coverage, event joins
+and timing bounds. It cannot authenticate observers, prove log completeness
+or validate the claimed clock errors. The reviewer must verify those inputs
+and the predeclared schedule. A derived receipt alone cannot qualify RC-6.
+
+### Record one authenticated minute
+
 Have the deployment's evidence collector invoke the following command once
 per completed UTC minute, after all observation intervals have closed and
 the input has been authenticated. The scheduled drill itself needs exactly

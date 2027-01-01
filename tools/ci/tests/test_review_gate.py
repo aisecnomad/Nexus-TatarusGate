@@ -459,7 +459,8 @@ echo "$*" >> calls
 case "$2" in
   */collaborators*)
     test "$3" = --paginate && test "$4" = --slurp || exit 4
-    cat users ;;
+    cat users
+    if [ -f incomplete ]; then exit 7; fi ;;
   */rulesets/28669761)
     if [ "$#" = 6 ] && [ "$4" = PUT ]; then
       cp "$6" payload
@@ -508,16 +509,39 @@ esac
         self.assertNotEqual(self.invoke("--plan", "--apply").returncode, 0)
         self.assertFalse((self.directory / "payload").exists())
 
+    def test_check_reads_direct_users_and_current_ruleset_without_writing(self):
+        self.put("first", live_export())
+        result = self.invoke("--check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        repo = self.live["source"]
+        self.assertEqual((self.directory / "calls").read_text().splitlines(), [
+            f"api repos/{repo}/collaborators?affiliation=direct&per_page=100 --paginate --slurp",
+            f"api repos/{repo}/rulesets/{self.live['id']}",
+        ])
+        self.assertFalse((self.directory / "payload").exists())
+
+    def test_check_rejects_a_failed_roster_read_even_if_two_users_were_returned(self):
+        self.put("first", live_export())
+        (self.directory / "incomplete").touch()
+        self.assertNotEqual(self.invoke("--check").returncode, 0)
+        self.assertFalse((self.directory / "seen").exists())
+        self.assertFalse((self.directory / "payload").exists())
+
     def test_no_bot_duplicate_reader_or_unverified_second_account(self):
+        self.put("first", live_export())
         for second in (
             self.owner, dict(self.owner, id=2, type="Bot"), dict(self.owner, id=True),
             dict(self.owner, id=2, permissions={"push": "true"}),
             dict(self.owner, id=2, permissions={"push": False}), {},
         ):
-            with self.subTest(second=second):
-                self.put("users", [[self.owner], [second]])
-                self.assertNotEqual(self.invoke("--apply").returncode, 0)
-                self.assertFalse((self.directory / "payload").exists())
+            self.put("users", [[self.owner], [second]])
+            for mode in ("--check", "--apply"):
+                with self.subTest(mode=mode, second=second):
+                    result = self.invoke(mode)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("second direct maintainer", result.stderr)
+                    self.assertFalse((self.directory / "seen").exists())
+                    self.assertFalse((self.directory / "payload").exists())
 
     def test_wrong_target_and_drift_fail_before_put(self):
         self.put("first", dict(self.live, id=1))
