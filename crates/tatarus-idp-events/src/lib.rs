@@ -35,9 +35,10 @@
 //!   the issuer is pinned to speak for. One tenant's identity provider
 //!   therefore cannot revoke another tenant's users.
 //!
-//! Client authentication at the transport (mutual TLS, or a gateway in front
-//! that checks a credential) is a deployment's choice and not required here:
-//! no event is believed without the signature above.
+//! Client authentication at the transport is required. [`push::handle`]
+//! refuses a request whose authenticated peer is not the configured relay
+//! before it reads the body as a token. No event is believed without the
+//! signature below either.
 //!
 //! # The checks, in order
 //!
@@ -141,6 +142,7 @@ pub use ports::{
     EventResolver, MappingError, RevocationSink, ScimLookup, SubjectResolver, Unavailable,
     UserRevocation,
 };
+pub use push::{MEDIA_TYPE, PATH, TransportPrincipal};
 pub use receiver::{Accepted, Delivery, Dependency, Receiver};
 pub use rejection::{DeferReason, Deferral, ErrorCode, Rejection};
 pub use replay::{

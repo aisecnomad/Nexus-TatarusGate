@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use tatarus_crypto::{PublicKey, SigningKey};
-use tatarus_idp_events::push::{MEDIA_TYPE, PATH, handle};
+use tatarus_idp_events::push::{MEDIA_TYPE, PATH};
 use tatarus_idp_events::{
     MemoryReplayStore, Receiver, RevocationSink, Unavailable, UserRevocation,
 };

@@ -188,15 +188,36 @@ fn rev_138_the_check_after_a_revocation_ends_the_trees() {
 }
 
 /// IDN-143 and REV-134, as far as these two signals go: with push only, the
-/// session is never polled and these rules set no bound; with introspection,
-/// a live session renews past its edge token on the strength of its checks.
+/// session is never polled, and a lost push cannot renew past the last edge
+/// token. With introspection, a live session renews past its edge token on
+/// the strength of its checks.
 #[test]
 fn each_provider_kind_gets_its_rule() {
     let push_only = SessionPolicy::with_defaults(Signals::PushOnly);
     let mut s = session(Duration::from_secs(60));
     s.start_tree(txn(1), T0, &push_only).unwrap();
     assert_eq!(s.next_check(&push_only), None);
-    assert_eq!(s.ceiling(at(3600), &push_only), Ok(Ceiling::Unbounded));
+    assert_eq!(
+        s.ceiling(at(30), &push_only),
+        Ok(Ceiling::Until {
+            at: at(60),
+            basis: Basis::EdgeToken
+        })
+    );
+    assert_eq!(
+        s.ceiling(at(60), &push_only),
+        Err(Refusal::EdgeTokenExpired {
+            expired_at: at(60),
+            failed_check: None
+        })
+    );
+    assert_eq!(
+        s.ceiling(at(3600), &push_only),
+        Err(Refusal::EdgeTokenExpired {
+            expired_at: at(60),
+            failed_check: None
+        })
+    );
 
     let polled = SessionPolicy::with_defaults(Signals::IntrospectionOnly);
     let provider = Provider::always_active();

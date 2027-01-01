@@ -262,6 +262,10 @@ struct State {
     /// The values it handed out, in order, each with the path it was read
     /// from.
     issued: Mutex<Vec<(String, String)>>,
+    /// Lease IDs currently active on the stand-in.
+    live_leases: Mutex<BTreeSet<String>>,
+    /// Lease IDs synchronously revoked via `PUT /v1/sys/leases/revoke`.
+    revoked_leases: Mutex<Vec<String>>,
     counter: AtomicU64,
 }
 
@@ -305,6 +309,8 @@ impl FakeVault {
             held: Mutex::new(None),
             seen: Mutex::new(Vec::new()),
             issued: Mutex::new(Vec::new()),
+            live_leases: Mutex::new(BTreeSet::new()),
+            revoked_leases: Mutex::new(Vec::new()),
             counter: AtomicU64::new(0),
         });
         let (stop, stopped) = oneshot::channel::<()>();
@@ -488,6 +494,16 @@ impl FakeVault {
             .map(|(_, value)| value.clone())
     }
 
+    /// Currently unrevoked lease IDs issued by this stand-in.
+    pub(crate) fn live_leases(&self) -> BTreeSet<String> {
+        self.state.live_leases.lock().unwrap().clone()
+    }
+
+    /// Lease IDs synchronously revoked via `PUT /v1/sys/leases/revoke`.
+    pub(crate) fn revoked_leases(&self) -> Vec<String> {
+        self.state.revoked_leases.lock().unwrap().clone()
+    }
+
     /// Stops listening. Connections that are open are closed.
     pub(crate) fn stop(&mut self) {
         if let Some(stop) = self.stop.take() {
@@ -517,6 +533,11 @@ async fn answer(
 ) -> Response<Full<Bytes>> {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
+    let content_type = request
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let tokens: Vec<String> = request
         .headers()
         .get_all("x-vault-token")
@@ -568,13 +589,42 @@ async fn answer(
             ),
         );
     }
-    if method != Method::GET {
-        return json(405, r#"{"errors":[]}"#);
-    }
     let known = tokens.len() == 1
         && tokens
             .first()
             .is_some_and(|token| state.tokens.lock().unwrap().contains(token));
+    if method == Method::PUT && path == "/v1/sys/leases/revoke" {
+        if !known || state.denied.lock().unwrap().contains("sys/leases/revoke") {
+            return json(403, r#"{"errors":["permission denied"]}"#);
+        }
+        if content_type.as_deref() != Some("application/json") {
+            return json(
+                400,
+                r#"{"errors":["missing application/json content-type"]}"#,
+            );
+        }
+        let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return json(400, r#"{"errors":["invalid json body"]}"#);
+        };
+        let Some(lease_id) = payload.get("lease_id").and_then(serde_json::Value::as_str) else {
+            return json(400, r#"{"errors":["missing lease_id"]}"#);
+        };
+        if payload.get("sync").and_then(serde_json::Value::as_bool) != Some(true) {
+            return json(400, r#"{"errors":["sync must be true"]}"#);
+        }
+        if !state.live_leases.lock().unwrap().remove(lease_id) {
+            return json(400, r#"{"errors":["unknown lease_id"]}"#);
+        }
+        state
+            .revoked_leases
+            .lock()
+            .unwrap()
+            .push(lease_id.to_owned());
+        return json(204, "");
+    }
+    if method != Method::GET {
+        return json(405, r#"{"errors":[]}"#);
+    }
     if let Some(asked) = path.strip_prefix(MOUNTS) {
         if let Some(mount) = state.login_waits_for_mount.lock().unwrap().take() {
             mount.notify_one();
@@ -587,7 +637,20 @@ async fn answer(
     };
     let mut late = None;
     match script {
-        Some(Script::Answer { status, body }) => return json(status, body),
+        Some(Script::Answer { status, body }) => {
+            if (200..300).contains(&status)
+                && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body)
+                && parsed
+                    .get("lease_duration")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|secs| secs > 0)
+                && let Some(id) = parsed.get("lease_id").and_then(serde_json::Value::as_str)
+                && !id.is_empty()
+            {
+                state.live_leases.lock().unwrap().insert(id.to_owned());
+            }
+            return json(status, body);
+        }
         Some(Script::Silence(wait)) => tokio::time::sleep(wait).await,
         Some(Script::Late(wait)) => late = Some(wait),
         Some(Script::Advance(clock, wait)) => clock.advance(wait),
@@ -610,6 +673,8 @@ async fn answer(
         Some(Stored::Leased { lease_seconds }) => {
             let n = state.counter.fetch_add(1, Ordering::SeqCst);
             let value = format!("A1a-stand-in-password-{n:04}");
+            let lease_id = format!("{vault_path}/lease-{n}");
+            state.live_leases.lock().unwrap().insert(lease_id.clone());
             state
                 .issued
                 .lock()
@@ -618,7 +683,7 @@ async fn answer(
             json(
                 200,
                 format!(
-                    r#"{{"request_id":"r-{n}","lease_id":"{vault_path}/lease-{n}","renewable":true,"lease_duration":{lease_seconds},"data":{{"password":"{value}","username":"v-cert-{n}"}},"wrap_info":null,"warnings":null,"auth":null{mount_type}}}"#
+                    r#"{{"request_id":"r-{n}","lease_id":"{lease_id}","renewable":true,"lease_duration":{lease_seconds},"data":{{"password":"{value}","username":"v-cert-{n}"}},"wrap_info":null,"warnings":null,"auth":null{mount_type}}}"#
                 ),
             )
         }
@@ -627,6 +692,8 @@ async fn answer(
             value,
         }) => {
             let n = state.counter.fetch_add(1, Ordering::SeqCst);
+            let lease_id = format!("{vault_path}/passthrough-{n}");
+            state.live_leases.lock().unwrap().insert(lease_id.clone());
             state
                 .issued
                 .lock()
@@ -635,7 +702,7 @@ async fn answer(
             json(
                 200,
                 format!(
-                    r#"{{"request_id":"r-{n}","lease_id":"{vault_path}/passthrough-{n}","renewable":true,"lease_duration":{lease_seconds},"data":{{"password":"{value}","ttl":"{lease_seconds}s"}},"wrap_info":null,"warnings":null,"auth":null{mount_type}}}"#
+                    r#"{{"request_id":"r-{n}","lease_id":"{lease_id}","renewable":true,"lease_duration":{lease_seconds},"data":{{"password":"{value}","ttl":"{lease_seconds}s"}},"wrap_info":null,"warnings":null,"auth":null{mount_type}}}"#
                 ),
             )
         }

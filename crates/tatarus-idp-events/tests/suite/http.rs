@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use http::header::{ALLOW, CONTENT_TYPE, RETRY_AFTER};
 use http::{Method, Request, StatusCode};
-use tatarus_idp_events::push::{MEDIA_TYPE, PATH, handle};
-use tatarus_idp_events::{Delivery, MAX_TOKEN_LEN, Rejection};
+use tatarus_idp_events::push::{MEDIA_TYPE, PATH};
+use tatarus_idp_events::{Delivery, MAX_TOKEN_LEN, Rejection, TransportPrincipal};
 
 use crate::common::*;
 
@@ -35,6 +35,31 @@ fn an_accepted_event_is_202_with_no_body() {
         h.sink.writes().len(),
         1,
         "the entry is written before the answer"
+    );
+}
+
+#[test]
+fn a_request_without_the_configured_peer_is_refused_before_the_token_is_read() {
+    let h = Harness::new();
+    let token = okta_session_revoked("00u-anon", "jti-anon");
+    for principal in [
+        TransportPrincipal::authenticated(""),
+        TransportPrincipal::authenticated("spiffe://dev.example/ns/system/sa/other"),
+    ] {
+        let (response, delivery) = tatarus_idp_events::push::handle(
+            &h.receiver,
+            &post(token.clone()),
+            now(),
+            principal,
+            RELAY_PEER,
+        );
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(response.body().is_empty());
+        assert!(delivery.is_none());
+    }
+    assert!(
+        h.sink.writes().is_empty(),
+        "a transport refusal writes no revocation"
     );
 }
 

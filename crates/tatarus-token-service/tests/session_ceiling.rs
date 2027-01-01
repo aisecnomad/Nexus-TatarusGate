@@ -378,8 +378,47 @@ fn a_provider_that_only_pushes_is_not_polled() {
     assert_eq!(edge.svc.store_size().sessions, 1);
     let sweep = edge.sweep(&Provider::default(), T0.plus(HOUR));
     assert_eq!(sweep.checked, 0);
-    // The tree's own end still holds.
+    // The tree's own end still holds for the first token.
     assert_eq!(exp_of(&root), T0.plus(TOKEN_MAX_TTL));
+}
+
+#[test]
+fn a_push_only_session_cannot_renew_past_the_last_edge_token() {
+    let mut edge = Edge::new(Signals::PushOnly);
+    let session = edge_session("sid-1", "alice");
+    let first = edge
+        .mint(
+            edge.user_root("alice", 1, T0.plus(HOUR), Some(session.clone())),
+            T0,
+        )
+        .unwrap();
+    // A later access token is shorter. It is the last one presented, so it
+    // bounds every tree of the session, including the one opened under the
+    // longer token. A lost push must not leave that tree renewable until
+    // the longer end.
+    let short_end = T0.plus(Duration::from_secs(40));
+    let second = edge
+        .mint(
+            edge.user_root("alice", 3, short_end, Some(session)),
+            T0.plus(Duration::from_secs(10)),
+        )
+        .unwrap();
+    assert_eq!(exp_of(&second), short_end);
+    let near = T0.plus(Duration::from_secs(20));
+    let renewed = edge.renew(&first, near).unwrap();
+    assert_eq!(exp_of(&renewed), short_end);
+    // Past the last edge token, with no poll to extend it, the earlier tree stops.
+    let refused = edge.exchange(&first, short_end.plus(Duration::from_secs(1)));
+    assert!(
+        matches!(
+            refused,
+            Err(MintError::SessionRefused(SessionRefusal::EdgeTokenExpired {
+                expired_at,
+                failed_check: None,
+            })) if expired_at == short_end
+        ),
+        "{refused:?}"
+    );
 }
 
 #[test]
