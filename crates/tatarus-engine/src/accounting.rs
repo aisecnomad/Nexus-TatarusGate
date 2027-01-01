@@ -151,9 +151,9 @@ impl LocalAccounting {
         Ok(())
     }
 
-    pub(crate) fn persist(&mut self, engine: &DecisionEngine) -> Result<(), AccountingError> {
-        // A raw engine swap inside SharedEngine::with must never overwrite the
-        // committed counters with those of a newly constructed engine.
+    pub(crate) fn check_fenced(&self, engine: &DecisionEngine) -> Result<(), AccountingError> {
+        // A raw engine swap inside SharedEngine::with must never overwrite or
+        // serve under committed counters belonging to another engine instance.
         if !engine
             .accounting_id
             .as_ref()
@@ -164,7 +164,11 @@ impl LocalAccounting {
         // A removed or replaced marker fences even the process that still
         // holds the old inode's lock. Recheck the full directory chain too.
         self.check_current()?;
-        engine.check_accounting_supported()?;
+        engine.check_accounting_supported()
+    }
+
+    pub(crate) fn persist(&mut self, engine: &DecisionEngine) -> Result<(), AccountingError> {
+        self.check_fenced(engine)?;
         let stamp = engine.accounting_stamp();
         if stamp != 0 && self.stamp == Some(stamp) {
             return Ok(());

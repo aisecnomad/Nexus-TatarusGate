@@ -1921,6 +1921,7 @@ mod tests {
         )
         .unwrap()
         .0;
+        let second_link = sha256(&second.envelope.payload);
         live_writer.append_receipt(first, T0).unwrap();
         live_writer.append_receipt(second, T0).unwrap();
 
@@ -1990,6 +1991,26 @@ mod tests {
             serde_json::from_slice(&fs::read(&online_out).unwrap()).unwrap();
         // 1 node enrolment + 2 receipts = 3 exported stream events.
         assert_eq!(events.len(), 3);
+
+        // Even if live_writer commits a third receipt AFTER open_read_only
+        // captures its verified snapshot head, write_receipt_stream_bounded
+        // authenticates the advancing head and exports the exact 3-event snapshot.
+        let snapshot_reader = DurableAuditLedger::open_read_only(f.config(), minimum).unwrap();
+        let third = SignedReceipt::sign(
+            sample_receipt_body(&spiffe("processor"), 3, T0, None, None),
+            Some(second_link),
+            &signer,
+        )
+        .unwrap()
+        .0;
+        live_writer.append_receipt(third, T0).unwrap();
+        let mut snapshot_bytes = Vec::new();
+        snapshot_reader
+            .write_receipt_stream_bounded(&mut snapshot_bytes, 10, 1024 * 1024)
+            .unwrap();
+        let snapshot_events: Vec<serde_json::Value> =
+            serde_json::from_slice(&snapshot_bytes).unwrap();
+        assert_eq!(snapshot_events.len(), 3);
         drop(live_writer);
     }
 }

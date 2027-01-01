@@ -556,13 +556,12 @@ impl BudgetLedger {
         if self.reservations.contains_key(&0) {
             return Err(crate::AccountingError::Invalid);
         }
-        for window in self.node_consume_windows.values() {
-            if window.seen.len() > MAX_SEEN_CONSUME_EVENTS_PER_NODE
-                || window
-                    .evicted_before
-                    .is_some_and(|wm| window.seen.first().is_some_and(|(ts, _)| *ts < wm))
-            {
+        for window in self.node_consume_windows.values_mut() {
+            if window.seen.len() > MAX_SEEN_CONSUME_EVENTS_PER_NODE {
                 return Err(crate::AccountingError::Invalid);
+            }
+            if let Some(wm) = window.evicted_before {
+                window.seen.retain(|(ts, _)| *ts > wm);
             }
         }
         // Keep unresolved reservations charged. Recovery must never infer a
@@ -1205,7 +1204,8 @@ impl BudgetLedger {
         if window.seen.contains(&replay_key) {
             return Err(BudgetStateError::StaleOrReplayedEvent);
         }
-        while window.seen.len() >= MAX_SEEN_CONSUME_EVENTS_PER_NODE {
+        window.seen.insert(replay_key);
+        while window.seen.len() > MAX_SEEN_CONSUME_EVENTS_PER_NODE {
             if let Some((evicted_ts, _)) = window.seen.pop_first() {
                 window.evicted_before = Some(
                     window
@@ -1214,7 +1214,11 @@ impl BudgetLedger {
                 );
             }
         }
-        window.seen.insert(replay_key);
+        if let Some(wm) = window.evicted_before {
+            while window.seen.first().is_some_and(|(ts, _)| *ts <= wm) {
+                window.seen.pop_first();
+            }
+        }
 
         let ledger = self
             .identities
@@ -1788,6 +1792,67 @@ mod tests {
             peak.1 <= bound,
             "tree counts peaked at {}, expected at most {bound}",
             peak.1
+        );
+    }
+
+    #[test]
+    fn reordered_signed_consume_window_recovers_after_snapshot_and_normalizes_legacy_entries() {
+        let node_signer =
+            tatarus_crypto::SigningKey::generate(tatarus_crypto::SignatureAlgorithm::Ed25519)
+                .unwrap();
+        let policy = BudgetPolicy {
+            unit_cap: u64::MAX / 4,
+            txn_call_cap: 100,
+            window_secs: 3600,
+        };
+        let mut ledger = BudgetLedger::new(policy);
+        ledger.enroll_node(node_signer.public_key().clone());
+        let k = key("tenant-a", "usr_0000000000000001", None);
+
+        // Fill the 8,192-entry window with timestamps T0 + 200ms .. T0 + 8391ms.
+        for offset in 0..i64::try_from(MAX_SEEN_CONSUME_EVENTS_PER_NODE).unwrap() {
+            let mut id = [0_u8; 16];
+            id.get_mut(..8)
+                .unwrap()
+                .copy_from_slice(&offset.to_be_bytes());
+            let ts = UnixMillis(T0.0.saturating_add(200).saturating_add(offset));
+            let ev = sign_consume_event_with_id(&node_signer, k.clone(), 1, ts, id).unwrap();
+            ledger.apply_signed_consume(&ev).unwrap();
+        }
+        // Apply a delayed out-of-order consume event older than every entry currently in `seen`.
+        let delayed_ts = UnixMillis(T0.0.saturating_add(150));
+        let delayed =
+            sign_consume_event_with_id(&node_signer, k.clone(), 1, delayed_ts, [0xAA; 16]).unwrap();
+        ledger.apply_signed_consume(&delayed).unwrap();
+
+        let mut snap = ledger.snapshot();
+        let mut restored = BudgetLedger::new(policy);
+        restored.enroll_node(node_signer.public_key().clone());
+        restored.restore(snap).unwrap();
+        // Both the delayed event and any earlier timestamp remain rejected as replays.
+        assert!(matches!(
+            restored.apply_signed_consume(&delayed),
+            Err(BudgetStateError::StaleOrReplayedEvent)
+        ));
+
+        // Legacy snapshots that recorded an older entry below `evicted_before` must also
+        // normalize and recover cleanly rather than failing restoration.
+        snap = restored.snapshot();
+        let (_, win) = snap.consume_windows.first_mut().unwrap();
+        win.seen.pop_first();
+        win.evicted_before = Some(UnixMillis(T0.0.saturating_add(250)));
+        win.seen.insert((delayed_ts, sha256(b"legacy")));
+        let mut normalized = BudgetLedger::new(policy);
+        normalized.restore(snap).unwrap();
+        let norm_win = normalized
+            .node_consume_windows
+            .get(&node_signer.public_key().key_id())
+            .unwrap();
+        assert!(
+            norm_win
+                .seen
+                .first()
+                .is_none_or(|(ts, _)| *ts > UnixMillis(T0.0.saturating_add(250)))
         );
     }
 }

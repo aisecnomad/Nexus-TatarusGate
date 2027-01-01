@@ -144,19 +144,26 @@ impl SharedEngine {
         Ok(output)
     }
 
-    /// Runs `f` read-only on the engine without persisting accounting state.
+    /// Runs `f` read-only on the engine without persisting accounting state,
+    /// while still verifying durable accounting directory and inode fencing.
     ///
     /// Use this for policy-store queries, permit sealing, and metrics that do
     /// not mutate budgets, behaviour counters, or open operations.
     ///
     /// # Errors
-    /// [`EnginePoisoned`] after a panic or durable accounting failure.
+    /// [`EnginePoisoned`] after a panic or durable accounting/fencing failure.
     pub fn inspect<T>(&self, f: impl FnOnce(&DecisionEngine) -> T) -> Result<T, EnginePoisoned> {
         let mut state = self.engine.lock().map_err(|_| EnginePoisoned)?;
         if state.failed {
             return Err(EnginePoisoned);
         }
         state.used = true;
+        if let Some(journal) = &state.journal
+            && journal.check_fenced(&state.engine).is_err()
+        {
+            state.failed = true;
+            return Err(EnginePoisoned);
+        }
         Ok(f(&state.engine))
     }
 

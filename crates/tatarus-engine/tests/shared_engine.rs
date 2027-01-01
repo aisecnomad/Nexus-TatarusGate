@@ -1030,6 +1030,8 @@ fn a_panic_inside_the_engine_refuses_every_later_call() {
 #[cfg(unix)]
 #[test]
 fn inspect_reads_live_policy_without_persisting_and_refuses_enable_after_use() {
+    use std::os::unix::fs::PermissionsExt;
+
     let directory = private_accounting_dir();
     let fresh = SharedEngine::new(engine(BudgetPolicy::default()));
     assert_eq!(
@@ -1055,6 +1057,17 @@ fn inspect_reads_live_policy_without_persisting_and_refuses_enable_after_use() {
     );
     let after = std::fs::metadata(&state_path).unwrap().modified().unwrap();
     assert_eq!(before, after);
+
+    // Replacing or exposing the accounting directory fences inspect() (used at
+    // authority-release boundaries like seal_dispatch) and latches failure.
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(shared.inspect(|_| ()).is_err());
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        shared.inspect(|_| ()).is_err(),
+        "fencing failure must stay latched across subsequent inspect calls"
+    );
+    assert!(shared.with(|_| ()).is_err());
 }
 
 #[cfg(unix)]

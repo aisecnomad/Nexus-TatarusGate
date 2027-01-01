@@ -95,52 +95,91 @@ impl<'a> Storage<'a> {
     ) -> Result<(), Error> {
         use std::os::unix::fs::FileExt as _;
         let expected = self.head;
+        let is_exclusive = matches!(self.guard, GuardMode::Exclusive(_));
         let pin = self.guard.highest()?.ok_or(Error::Mismatch)?;
-        if pin != (expected.bytes, expected.digest) || self.file.metadata()?.len() < expected.bytes
+        let initial_len = self.file.metadata()?.len();
+        if is_exclusive {
+            if pin != (expected.bytes, expected.digest) || initial_len != expected.bytes {
+                return Err(Error::Mismatch);
+            }
+        } else if pin.0 < expected.bytes
+            || (pin.0 == expected.bytes && pin.1 != expected.digest)
+            || initial_len < pin.0
         {
             return Err(Error::Mismatch);
         }
-        let mut held = JournalHead {
-            bytes: 0,
-            digest: self.binding,
-        };
-        while held.bytes < expected.bytes {
+
+        let decode_frame = |at: JournalHead, ceiling: u64| -> Result<(JournalHead, Event), Error> {
             let mut prefix = [0_u8; 4];
-            self.file.read_exact_at(&mut prefix, held.bytes)?;
+            self.file.read_exact_at(&mut prefix, at.bytes)?;
             let length = u32::from_be_bytes(prefix);
             let size = usize::try_from(length).map_err(|_| Error::Limit)?;
-            let start = held.bytes.checked_add(4).ok_or(Error::Limit)?;
+            let start = at.bytes.checked_add(4).ok_or(Error::Limit)?;
             let end = start.checked_add(u64::from(length)).ok_or(Error::Limit)?;
-            if size > MAX_SEALED || end > expected.bytes {
+            if size > MAX_SEALED || end > ceiling {
                 return Err(Error::Limit);
             }
             let mut sealed = vec![0_u8; size];
             self.file.read_exact_at(&mut sealed, start)?;
             let aad = frame_fields(&[
                 self.binding.as_bytes(),
-                &held.bytes.to_be_bytes(),
-                held.digest.as_bytes(),
+                &at.bytes.to_be_bytes(),
+                at.digest.as_bytes(),
             ]);
             let plain = self
                 .frame_key(&aad)?
                 .open(&aad, &sealed)
                 .map_err(|_| Error::Authentication)?;
             let event: Event = serde_json::from_slice(&plain).map_err(|_| Error::Encoding)?;
-            if matches!(event, Event::Start) != (held.bytes == 0) {
+            if matches!(event, Event::Start) != (at.bytes == 0) {
                 return Err(Error::Mismatch);
             }
-            held = JournalHead {
-                bytes: end,
-                digest: sha256(&sealed),
-            };
+            Ok((
+                JournalHead {
+                    bytes: end,
+                    digest: sha256(&sealed),
+                },
+                event,
+            ))
+        };
+
+        let mut held = JournalHead {
+            bytes: 0,
+            digest: self.binding,
+        };
+        while held.bytes < expected.bytes {
+            let (next, event) = decode_frame(held, expected.bytes)?;
+            held = next;
             apply(event)?;
         }
-        if held != expected || self.file.metadata()?.len() < expected.bytes {
+        if held != expected {
             return Err(Error::Mismatch);
         }
-        if matches!(self.guard, GuardMode::Exclusive(_))
-            && (self.file.metadata()?.len() != expected.bytes || self.guard.highest()? != Some(pin))
-        {
+        // In ReadOnly mode, a live writer may have committed additional frames
+        // after open_read_only captured `expected`. Authenticate the continuation
+        // up to `pin` so a forked/replaced file that merely exceeds `expected.bytes`
+        // still fails closed without emitting post-snapshot events to `apply`.
+        if !is_exclusive && pin.0 > expected.bytes {
+            while held.bytes < pin.0 {
+                let (next, _) = decode_frame(held, pin.0)?;
+                held = next;
+            }
+            if held
+                != (JournalHead {
+                    bytes: pin.0,
+                    digest: pin.1,
+                })
+            {
+                return Err(Error::Mismatch);
+            }
+        }
+        let final_len = self.file.metadata()?.len();
+        let after = self.guard.highest()?.ok_or(Error::Mismatch)?;
+        if is_exclusive {
+            if final_len != expected.bytes || after != pin {
+                return Err(Error::Mismatch);
+            }
+        } else if after.0 < pin.0 || (after.0 == pin.0 && after.1 != pin.1) || final_len < after.0 {
             return Err(Error::Mismatch);
         }
         Ok(())
