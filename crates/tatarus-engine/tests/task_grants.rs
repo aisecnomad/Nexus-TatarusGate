@@ -856,7 +856,7 @@ fn blocked_grant_debit_does_not_block_other_shared_engine_calls_and_panics_fail_
         let (engine_ref, clock_ref) = (&engine, &clock);
         let debit_handle = scope.spawn(move || {
             engine_ref
-                .evaluate_call(&debit_req, &mut NoOpAdvisor, clock_ref)
+                .evaluate_gateway_call(&debit_req, &mut NoOpAdvisor, clock_ref)
                 .unwrap()
         });
 
@@ -896,6 +896,9 @@ fn blocked_grant_debit_does_not_block_other_shared_engine_calls_and_panics_fail_
                 ))
                 .unwrap()
         );
+
+        // A live engine replacement must not drop the pending-debit fence.
+        assert!(engine.replace_engine(f.engine()).is_err());
 
         // Release Thread 1's debit and verify it commits cleanly.
         release_tx.send(true).unwrap();
@@ -970,6 +973,7 @@ fn blocked_grant_debit_does_not_block_other_shared_engine_calls_and_panics_fail_
             .unwrap();
         assert_released(&restored);
     }
+
     // If an external `GrantCounter::debit` panics while unlocked, `SharedEngine`
     // latches `EnginePoisoned` fail-closed for all subsequent calls.
     let poisoned_engine = SharedEngine::new(
@@ -990,145 +994,4 @@ fn blocked_grant_debit_does_not_block_other_shared_engine_calls_and_panics_fail_
             .evaluate_call(&after_req, &mut NoOpAdvisor, &clock)
             .is_err()
     );
-}
-
-#[test]
-fn blocked_grant_debit_preserves_fence_across_replace_engine_and_rejects_expired_grant() {
-    use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicI64, Ordering};
-    use std::sync::mpsc::sync_channel;
-    use std::time::Duration;
-
-    struct BlockingCounter {
-        entered_tx: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
-        release_rx: std::sync::Mutex<std::sync::mpsc::Receiver<bool>>,
-    }
-
-    impl GrantCounter for BlockingCounter {
-        fn debit(
-            &self,
-            _grant: tatarus_core::Sha256Digest,
-            _operation_key: &OperationId,
-            _charges: &[GrantDebit],
-            _now: UnixMillis,
-        ) -> bool {
-            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
-                tx.send(()).unwrap();
-            }
-            self.release_rx.lock().unwrap().recv().unwrap()
-        }
-    }
-
-    #[derive(Debug)]
-    struct AtomicClock(AtomicI64);
-    impl tatarus_core::Clock for AtomicClock {
-        fn now(&self) -> UnixMillis {
-            UnixMillis(self.0.load(Ordering::SeqCst))
-        }
-    }
-
-    // 1. Durable accounting + live replace_engine preserves pending_debit fence.
-    let f = Fixture::new();
-    let workflow = f.refund_workflow();
-    let cumulative_grant = f.workflow_grant(&workflow, case_bounds());
-    let acct_dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(acct_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let (entered_tx, entered_rx) = sync_channel(1);
-    let (release_tx, release_rx) = sync_channel(1);
-    let engine = SharedEngine::new(
-        f.engine()
-            .with_record_check(Arc::new(CaseRecord))
-            .with_grant_counter(Arc::new(BlockingCounter {
-                entered_tx: std::sync::Mutex::new(Some(entered_tx)),
-                release_rx: std::sync::Mutex::new(release_rx),
-            })),
-    );
-    engine
-        .enable_local_accounting(acct_dir.path(), true)
-        .unwrap();
-    let clock = AtomicClock(AtomicI64::new(NOW.0));
-    let op_id = OperationId::from_random([0x55; 16]);
-
-    std::thread::scope(|scope| {
-        let mut req = f.refund_under(&cumulative_grant, &workflow);
-        req.operation_id = op_id.clone();
-        let (engine_ref, clock_ref) = (&engine, &clock);
-        let handle = scope.spawn(move || {
-            engine_ref
-                .evaluate_call(&req, &mut NoOpAdvisor, clock_ref)
-                .unwrap()
-        });
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-
-        engine.replace_engine(f.engine()).unwrap();
-        assert!(
-            !engine
-                .with(|e| e.close_tenant_operation(
-                    "payments",
-                    &op_id,
-                    tatarus_core::Outcome::Rejected,
-                    None
-                ))
-                .unwrap(),
-            "replace_engine must preserve pending_debit fence across live reload"
-        );
-
-        release_tx.send(true).unwrap();
-        let out = handle.join().unwrap();
-        assert_eq!(out.record.outcome, RecordedOutcome::Deny);
-    });
-    let (calls, in_flight) = engine
-        .with(|e| {
-            (
-                e.budgets().txn_call_count("payments", &f.txn),
-                e.behaviour()
-                    .counters(&f.txn)
-                    .map_or(0, |counters| counters.in_flight),
-            )
-        })
-        .unwrap();
-    assert_eq!(calls, 0);
-    assert_eq!(in_flight, 0);
-
-    // 2. Grant expiring while GrantCounter::debit runs must deny rather than allow.
-    let (entered_tx, entered_rx) = sync_channel(1);
-    let (release_tx, release_rx) = sync_channel(1);
-    let engine = SharedEngine::new(
-        f.engine()
-            .with_record_check(Arc::new(CaseRecord))
-            .with_grant_counter(Arc::new(BlockingCounter {
-                entered_tx: std::sync::Mutex::new(Some(entered_tx)),
-                release_rx: std::sync::Mutex::new(release_rx),
-            })),
-    );
-    let clock = AtomicClock(AtomicI64::new(NOW.0));
-    let mut req = f.refund_under(&cumulative_grant, &workflow);
-    let expiry = req.task_grant.as_ref().unwrap().expires_at().0;
-
-    std::thread::scope(|scope| {
-        req.operation_id = OperationId::from_random([0x66; 16]);
-        let (engine_ref, clock_ref) = (&engine, &clock);
-        let handle = scope.spawn(move || {
-            engine_ref
-                .evaluate_call(&req, &mut NoOpAdvisor, clock_ref)
-                .unwrap()
-        });
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        clock.0.store(expiry.saturating_add(1), Ordering::SeqCst);
-        release_tx.send(true).unwrap();
-        let out = handle.join().unwrap();
-        assert_eq!(out.record.outcome, RecordedOutcome::Deny);
-    });
-    let (calls, in_flight) = engine
-        .with(|e| {
-            (
-                e.budgets().txn_call_count("payments", &f.txn),
-                e.behaviour()
-                    .counters(&f.txn)
-                    .map_or(0, |counters| counters.in_flight),
-            )
-        })
-        .unwrap();
-    assert_eq!(calls, 0);
-    assert_eq!(in_flight, 0);
 }

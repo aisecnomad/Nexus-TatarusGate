@@ -18,8 +18,7 @@
 //!
 //! Step 3 is one critical section, so concurrent calls cannot together pass a
 //! budget, a tree limit or a detector threshold that each of them alone would
-//! respect. A cumulative grant debit or a durable accounting sync can still
-//! wait under this lock.
+//! respect. A durable accounting sync can still wait under this lock.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -119,9 +118,11 @@ impl SharedEngine {
         mut replacement: DecisionEngine,
     ) -> Result<(), crate::AccountingError> {
         self.with(|current| {
+            if current.has_pending_debit() {
+                return Err(crate::AccountingError::Configuration);
+            }
             if current.accounting_id.is_some() {
                 replacement.restore_accounting(current.accounting_snapshot()?)?;
-                current.copy_pending_debits_to(&mut replacement);
                 replacement.accounting_id.clone_from(&current.accounting_id);
             }
             *current = replacement;

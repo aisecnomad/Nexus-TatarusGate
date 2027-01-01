@@ -701,17 +701,6 @@ impl DecisionEngine {
         self.finalized_seq = state.finalized_seq;
         Ok(())
     }
-
-    pub(crate) fn copy_pending_debits_to(&self, replacement: &mut Self) {
-        for (key, prev) in &self.open_operations {
-            if prev.pending_debit
-                && let Some(open) = replacement.open_operations.get_mut(key)
-                && open.reservation == prev.reservation
-            {
-                open.pending_debit = true;
-            }
-        }
-    }
 }
 
 impl DecisionEngine {
@@ -1078,7 +1067,7 @@ impl DecisionEngine {
         req: &EngineCallRequest<'_>,
         judgement: Judgement,
         now: UnixMillis,
-    ) -> ControlFlow<EvaluationOutput, Box<PendingGrantDebit>> {
+    ) -> CommitStep {
         if judgement.ruling.is_continue()
             && req.tool.effect.is_write()
             && self
@@ -1276,13 +1265,7 @@ impl DecisionEngine {
             );
         }
         if !Arc::ptr_eq(&self.rules, &rules) {
-            if let Some(closed) = self.open_operations.remove(&op_key)
-                && let Some(hold) = closed.task_grant
-            {
-                self.task_grants.release(hold);
-            }
-            self.release_budget_tracked(reservation);
-            self.end_call(req.tenant_id, req.txn);
+            self.release_pending_debit(req, &op_key, reservation);
             return facts.finish(
                 req,
                 EngineDecision::Deny {
@@ -1293,22 +1276,15 @@ impl DecisionEngine {
                 },
             );
         }
-        // Recheck grant validity before taking either the paid path or the
-        // pre-computed `if_spent` fallback so an expired grant never survives an
-        // unlocked debit RPC.
+        // The pending open already reserved this operation, so reuse checks
+        // would refuse the same call. Recheck only the grant window and rules.
         if call.input.context.task_grant.digest.is_some()
             && !req
                 .task_grant
                 .as_ref()
                 .is_some_and(|grant| grant.applies_to(req.txn, &req.sub, &req.principal.id, now))
         {
-            if let Some(closed) = self.open_operations.remove(&op_key)
-                && let Some(hold) = closed.task_grant
-            {
-                self.task_grants.release(hold);
-            }
-            self.release_budget_tracked(reservation);
-            self.end_call(req.tenant_id, req.txn);
+            self.release_pending_debit(req, &op_key, reservation);
             return facts.finish(req, req.deny(Reason::PolicyDenied, Stage::Authorize));
         }
         if debited {
@@ -1346,6 +1322,25 @@ impl DecisionEngine {
             self.bump_accounting_stamp();
         }
         retry
+    }
+
+    fn release_pending_debit(
+        &mut self,
+        req: &EngineCallRequest<'_>,
+        op_key: &(String, OperationId),
+        reservation: Reservation,
+    ) {
+        if let Some(closed) = self.open_operations.remove(op_key)
+            && let Some(hold) = closed.task_grant
+        {
+            self.task_grants.release(hold);
+        }
+        self.release_budget_tracked(reservation);
+        self.end_call(req.tenant_id, req.txn);
+    }
+
+    pub(crate) fn has_pending_debit(&self) -> bool {
+        self.open_operations.values().any(|open| open.pending_debit)
     }
 
     fn build_allowed(
