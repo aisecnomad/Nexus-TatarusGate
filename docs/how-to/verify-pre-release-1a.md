@@ -14,6 +14,34 @@ The signature proves origin: this repository, `main`, one commit, this workflow.
 the ten [release claims](../release-contract.md), and the
 [release verification](verify-release-distribution.md) refuses these files.
 
+## Install without compiling
+
+Use a trusted checkout on Linux amd64, Python 3.11+, Bash, curl, GNU coreutils,
+and an authenticated GitHub CLI. Allow space for both artifacts and a private
+executable temporary directory. Independently confirm the full `COMMIT` and
+numeric `RUN` of a successful [main signing run](../../.github/workflows/pre-release-1a-signatures.yml).
+With those two variables set, run from the checkout root.
+
+```sh
+set -eu
+dest=$(mktemp -d "$HOME/tatarus-eval.XXXXXXXX")
+python3 -I -B tools/ci/install_verified.py --run "${RUN:?}" --commit "${COMMIT:?}" --directory "$dest"
+"$dest/tatarusctl" --help
+```
+
+The [installer](../../tools/ci/install_verified.py) checks the signed file set,
+pinned builder and workflow, exact commit and run, commissioned rehearsal,
+and all five CycloneDX inventories against their executable digests and source
+revision. A changed file, missing companion or older unbound receipt stops
+installation. It checks a private copy again before linking the executable
+into the destination and never overwrites an existing file.
+
+The installer defaults to `tatarusctl`. Select `--program tatarus-extproc-server`
+or `--program tatarus-tokend` to install a single service instead. It starts
+nothing and supplies no credentials. The connector and replicated log remain
+separate deployment dependencies. This verifies an engineering build on main.
+It grants no production authority and refuses the disposable single-host assets.
+
 ## Download
 
 You need Linux amd64, Python 3.11 or later, a signed-in GitHub CLI and about

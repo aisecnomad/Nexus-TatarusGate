@@ -191,14 +191,26 @@ def delegation(data):
     cases(data["checks"], refused=("extra_audience", "wider_scope", "later_expiry", "wrong_key"))
 
 
+# Keep commissioning and offline review on the same evidence contract.
+DISPATCH_DENIALS = ("changed_body", "changed_destination", "changed_operation",
+                    "without_approval", "wrong_approval_origin")
+RECOVERY_DENIALS = ("without_intent_quorum", "dependent_while_unknown",
+                    "dependent_after_restart", "duplicate_effect")
+
+
 def dispatch(data):
     fields(data, {"operations", "checks"})
-    cases(data["checks"], refused=("changed_body", "changed_destination", "changed_operation"))
+    cases(data["checks"], refused=DISPATCH_DENIALS)
     operations = data["operations"]
     fields(operations, {"read", "annotation"})
     ids = set()
-    for observation in operations.values():
-        fields(observation, {"decision", "intent", "mint", "dispatch", "backend"})
+    for kind, observation in operations.items():
+        expected = {"decision", "intent", "mint", "dispatch", "backend"}
+        if kind == "annotation":
+            # The independent reviewer reconstructs the binding after checking
+            # the WebAuthn ceremony. The ordinary read has no approval event.
+            expected.add("verified_approval")
+        fields(observation, expected)
         reference = observation["decision"]
         fields(reference, {"operation", "body_sha256", "audience"})
         require(identifier(reference["operation"]) and hex_value(reference["body_sha256"], 64)
@@ -212,7 +224,7 @@ def dispatch(data):
 def recovery(data):
     fields(data, {"checks", "operation", "pending", "recovered", "backend_effects",
                   "missing_before", "missing_after"})
-    cases(data["checks"], refused=("without_intent_quorum",),
+    cases(data["checks"], refused=RECOVERY_DENIALS,
           allowed=("caller_notified", "restart_reconciled"))
     require(identifier(data["operation"]) and hex_value(data["pending"], 64)
             and data["pending"] == data["recovered"], "signed outcome changed on recovery")
@@ -252,6 +264,23 @@ def outages(runs, adapters):
     for name in ROUTE_SPARES:
         require(runs[name]["paired_successes"] >= route_latency.P99_MIN,
                 f"RC-10 shows too few calls served without {name}")
+
+
+def verify_route_sources(plan, pin, data, proofs):
+    """Rebuild the comparison from the monitored arms before using measured results."""
+    require(data["schema"] == route_latency.WITNESSED_CAPTURE, "qualification needs the observed route sources")
+    sources_pin = data["sources_sha256"]
+    sources_path = proofs / "RC-10.sources"
+    sources, _ = document(sources_path, sources_pin)
+    require(isinstance(sources, dict), "missing route inventory")
+    if sources.get("schema") == "tatarus.route-arms.v2":
+        import collect_route_latency
+        rebuilt = collect_route_latency.assemble(plan, pin, sources_path, sources_pin)
+    else:
+        # The caller recorder uses the caller's monotonic clock domain.
+        from route_capture import assemble
+        rebuilt, _ = assemble(plan, pin, sources, proofs, windows_sha256=sources_pin)
+    require(rebuilt == data, "route capture differs from the monitored arm records")
 
 
 def observations(claim, data, candidate, proofs, series, qualification,
@@ -317,19 +346,7 @@ def observations(claim, data, candidate, proofs, series, qualification,
         report = route_latency.compare(plan, data, pin)
         require(all(not run["budget_failures"] for run in report["runs"].values()),
                 "route observations exceed the reviewed budgets")
-        require(data["schema"] == route_latency.WITNESSED_CAPTURE, "qualification needs the observed route sources")
-        sources_pin = data["sources_sha256"]
-        sources_path = proofs / "RC-10.sources"
-        sources, _ = document(sources_path, sources_pin)
-        require(isinstance(sources, dict), "missing route inventory")
-        if sources.get("schema") == "tatarus.route-arms.v2":
-            import collect_route_latency
-            rebuilt = collect_route_latency.assemble(plan, pin, sources_path, sources_pin)
-        else:
-            # The caller recorder uses the caller's monotonic clock domain.
-            from route_capture import assemble
-            rebuilt, _ = assemble(plan, pin, sources, proofs, windows_sha256=sources_pin)
-        require(rebuilt == data, "route capture differs from the monitored arm records")
+        verify_route_sources(plan, pin, data, proofs)
         return report["runs"]
     else:
         raise ValueError("unknown claim")

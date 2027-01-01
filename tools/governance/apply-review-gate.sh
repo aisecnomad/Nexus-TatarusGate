@@ -5,8 +5,8 @@
 # The gate turns on the two review settings SECURITY.md defers until a second
 # maintainer holds write access: one approving review per pull request, and
 # approval of the most recent push. Applying it to a single-maintainer
-# repository would make every merge impossible, so this script refuses to apply
-# until at least two direct collaborators can push.
+# repository would make every merge impossible. Both --apply and --check
+# require at least two distinct direct User accounts with push access.
 #
 # Everything is fail-closed and recoverable: the current ruleset is exported
 # to a snapshot file before applying the gate. Apply verifies the committed
@@ -61,10 +61,12 @@ if [[ "$mode" == "restore" ]]; then
   exit 0
 fi
 
-if [[ "$mode" == "apply" ]]; then
-  gh api "repos/$REPO/collaborators?affiliation=direct&per_page=100" --paginate --slurp \
-    | preflight --maintainers
+# A compliant ruleset can outlive a maintainer's access. Check the current
+# roster for both --check and --apply. Keep preview and rollback independent.
+gh api "repos/$REPO/collaborators?affiliation=direct&per_page=100" --paginate --slurp \
+  | preflight --maintainers
 
+if [[ "$mode" == "apply" ]]; then
   snapshot="$(mktemp "${TMPDIR:-/tmp}/tatarusgate-ruleset-backup.XXXXXXXX")"
   patched="$(mktemp "${TMPDIR:-/tmp}/tatarusgate-ruleset-patched.XXXXXXXX")"
   trap 'rm -f "$patched"' EXIT

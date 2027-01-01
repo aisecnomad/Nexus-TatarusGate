@@ -864,12 +864,24 @@ pub(super) async fn check_reversal_evidence(version: u64) {
     assert!(pilot.store.stop().await.reopen().await.journal().is_empty());
 }
 
+fn open_calls(gateway: &Deployment<TokenServiceExchange>, root: &MintedToken) -> u32 {
+    gateway
+        .try_with_engine(|engine| {
+            engine
+                .behaviour()
+                .counters_for_tenant(DOMAIN, &root.claims.txn)
+                .expect("tracked tree")
+                .in_flight
+        })
+        .expect("available engine")
+}
+
 pub(super) async fn run(unreadable: bool) {
     let pilot = Pilot::new().await;
     let world = &pilot.world;
     let peer = gateway_peer(&pilot.ca, world, pilot.source.clone()).await;
     let harness = Harness::start_gateway_as(
-        pilot.deployment,
+        Arc::clone(&pilot.deployment),
         pilot.ca,
         world.clock.clone(),
         pilot.source,
@@ -918,6 +930,10 @@ pub(super) async fn run(unreadable: bool) {
         Outcome::Committed
     };
 
+    assert_eq!(
+        open_calls(&pilot.deployment, &pilot.root),
+        u32::from(unreadable)
+    );
     // The signed grant is still live, but the individual approval has
     // already been spent. No second intent or exchange may be opened.
     let (stream, reply) =
@@ -991,7 +1007,7 @@ async fn an_unrecorded_write_is_recovered_without_a_second_effect() {
     let world = &pilot.world;
     let peer = gateway_peer(&pilot.ca, world, pilot.source.clone()).await;
     let harness = Harness::start_gateway_as(
-        pilot.deployment,
+        Arc::clone(&pilot.deployment),
         pilot.ca,
         world.clock.clone(),
         pilot.source,
@@ -1009,6 +1025,8 @@ async fn an_unrecorded_write_is_recovered_without_a_second_effect() {
     assert_eq!(commits.len(), 1);
     let before = world.replicas.begin_disk_outage().await;
     answer_with(stream, &result).await;
+    assert_eq!(open_calls(&pilot.deployment, &pilot.root), 1);
+    drop(pilot.deployment);
     drop(envoy);
     harness.stop().await;
     drop(pilot.connector);

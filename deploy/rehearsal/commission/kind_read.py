@@ -28,6 +28,7 @@ WALS = tuple(f"wal-{i}" for i in range(3))
 STATEFUL_ROLES = ("processor", "connector", "tokend", "revocation", *WALS)
 ROLES = ("gateway", *STATEFUL_ROLES)
 CHECKER = f"{RELEASE}-smoke-client"
+CHECKER_LABELS = {"tatarusgate.io/commission-caller": "true"}
 GATEWAY_PROBE = f"{RELEASE}-gateway-network-probe"
 PROCESSOR_PROBE = f"{RELEASE}-processor-network-probe"
 CONNECTOR_PROBE = f"{RELEASE}-connector-network-probe"
@@ -418,7 +419,7 @@ def checker(image):
     return {
         "apiVersion": "v1",
         "kind": "Pod",
-        "metadata": {"name": CHECKER, "labels": {"tatarusgate.io/commission-caller": "true"}},
+        "metadata": {"name": CHECKER, "labels": dict(CHECKER_LABELS)},
         "spec": {
             "automountServiceAccountToken": False,
             "restartPolicy": "Never",
@@ -464,14 +465,14 @@ def checker(image):
     }
 
 
-def auditor_policy():
-    """The one-shot audit Pod may contact cluster DNS and this release's WAL only."""
+def observer_policy(name, labels, targets):
+    """Isolate a disposable observer before any credentials are provisioned."""
     return {
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
-        "metadata": {"name": AUDITOR},
+        "metadata": {"name": name},
         "spec": {
-            "podSelector": {"matchLabels": dict(AUDITOR_LABELS)},
+            "podSelector": {"matchLabels": dict(labels)},
             "policyTypes": ["Ingress", "Egress"],
             "ingress": [],
             "egress": [
@@ -482,20 +483,40 @@ def auditor_policy():
                     }],
                     "ports": [{"protocol": protocol, "port": 53} for protocol in ("UDP", "TCP")],
                 },
-                {
+                *[{
                     "to": [{
                         "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": NAMESPACE}},
                         "podSelector": {"matchLabels": {
                             "app.kubernetes.io/name": "tatarusgate",
                             "app.kubernetes.io/instance": RELEASE,
-                            "app.kubernetes.io/component": "wal",
+                            "app.kubernetes.io/component": component,
                         }},
                     }],
-                    "ports": [{"protocol": "TCP", "port": 8443}],
-                },
+                    "ports": [{"protocol": "TCP", "port": port}],
+                } for component, port in targets],
             ],
         },
     }
+
+
+def auditor_policy():
+    """The one-shot audit Pod may contact cluster DNS and this release's WAL only."""
+    return observer_policy(AUDITOR, AUDITOR_LABELS, [("wal", 8443)])
+
+
+def checker_policy(*, authority):
+    """Permit DNS, token issuance and Envoy, plus the optional approval endpoint."""
+    targets = [("gateway", 8443), ("tokend", 8443)]
+    if authority:
+        targets.append(("processor", 9444))
+    return observer_policy(CHECKER, CHECKER_LABELS, targets)
+
+
+def create_checker(kube, pod, *, authority):
+    if pod["metadata"] != {"name": CHECKER, "labels": CHECKER_LABELS}:
+        raise ValueError("the observer policy requires the commissioned client labels")
+    for resource in (checker_policy(authority=authority), pod):
+        checked(*kube, "create", "-f", "-", input=json.dumps(resource).encode())
 
 
 def create_auditor(kube, service, client):
@@ -990,6 +1011,8 @@ def verify_services(services, pods, gateway_name, release, *, authority=False):
         }
         if role in WALS:
             expected_selector["tatarusgate.io/replica"] = role.split("-")[1]
+        if role == "processor":
+            expected_selector["statefulset.kubernetes.io/pod-name"] = f"{name}-0"
         if spec.get("selector") != expected_selector:
             raise RuntimeError(f"wrong Service selector for {name}")
         matched = [
@@ -1987,7 +2010,7 @@ def run_installation(private, chart, archive, images, revision, manifest_sha, *,
         checked(*kube, "create", "namespace", NAMESPACE)
         checked(*kube, "create", "namespace", OBSERVERS_NAMESPACE)
         observers = observer_kube(kube)
-        checked(*observers, "create", "-f", "-", input=json.dumps(checker(images["client"])).encode())
+        create_checker(observers, checker(images["client"]), authority=check_client)
         create_auditor(observers, service, images["client"])
         checked(
             os.environ.get("HELM", "helm"),

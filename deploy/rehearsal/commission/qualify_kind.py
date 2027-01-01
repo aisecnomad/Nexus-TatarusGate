@@ -370,7 +370,7 @@ def run(distribution, output, minutes=0, *, extra_checks=None, drill_timing=Fals
             ]
             commission.checked(*kube, "create", "namespace", commission.OBSERVERS_NAMESPACE)
             observers = commission.observer_kube(ns)
-            commission.checked(*observers, "create", "-f", "-", input=json.dumps(checker).encode())
+            commission.create_checker(observers, checker, authority=authority)
             # The audit reader exists before identities are issued too. It lists the
             # commissioned read's records once, and no diagnostic read after that.
             commission.create_auditor(observers, service, images["client"])
