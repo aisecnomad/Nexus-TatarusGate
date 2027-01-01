@@ -795,6 +795,9 @@ impl Link {
         lease_id: &str,
         deadline: Instant,
     ) -> Result<(), Refusal> {
+        if !lease_id_is_revocable(lease_id) {
+            return Err(Refusal::Error(unusable()));
+        }
         let mut header =
             HeaderValue::from_str(token.as_str()).map_err(|_| Refusal::Error(unusable()))?;
         header.set_sensitive(true);
