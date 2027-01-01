@@ -17,8 +17,7 @@
 //!
 //! Step 3 is one critical section, so concurrent calls cannot together pass a
 //! budget, a tree limit or a detector threshold that each of them alone would
-//! respect. A cumulative grant debit or a durable accounting sync can still
-//! wait under this lock.
+//! respect. A durable accounting sync can still wait under this lock.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -274,7 +273,18 @@ impl SharedEngine {
     ) -> Result<EvaluationOutput, EnginePoisoned> {
         let evaluation = self.inspect(|engine| engine.begin(req))?;
         let judgement = evaluation.judge(req, advisor, clock.now());
-        self.with(|engine| engine.commit_gateway(req, judgement, clock.now()))
+        match self.with(|engine| engine.prepare_commit_gateway(req, judgement, clock.now()))? {
+            std::ops::ControlFlow::Break(output) => Ok(output),
+            std::ops::ControlFlow::Continue(pending) => {
+                let mut guard = DebitPanicGuard {
+                    shared: self,
+                    armed: true,
+                };
+                let debited = pending.execute_debit(&req.operation_id);
+                guard.armed = false;
+                self.with(|engine| engine.finish_grant_debit(req, *pending, debited, clock.now()))
+            }
+        }
     }
 
     /// Assesses a call through Gate 4, Cedar, and any configured advisor

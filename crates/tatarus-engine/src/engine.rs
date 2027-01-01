@@ -1069,12 +1069,12 @@ impl DecisionEngine {
     /// The gateway has no narrower authenticated dependency graph. Treat a
     /// write as dependent on every preceding open call in this tenant's tree.
     /// An unknown outcome leaves the operation open, including across restore.
-    pub(crate) fn commit_gateway(
+    pub(crate) fn prepare_commit_gateway(
         &mut self,
         req: &EngineCallRequest<'_>,
         judgement: Judgement,
         now: UnixMillis,
-    ) -> EvaluationOutput {
+    ) -> CommitStep {
         if judgement.ruling.is_continue()
             && req.tool.effect.is_write()
             && self
@@ -1084,9 +1084,9 @@ impl DecisionEngine {
             // This new operation never left the gateway. Do not imply it
             // dispatched, or suggest retrying the unresolved predecessor.
             let blocked = req.deny(Reason::PolicyDenied, Stage::Authorize);
-            return judgement.facts.finish(req, blocked);
+            return Break(judgement.facts.finish(req, blocked));
         }
-        self.commit(req, judgement, now)
+        self.prepare_commit(req, judgement, now)
     }
 
     /// `counted` is true for the second pass of a call whose debit was lost:
