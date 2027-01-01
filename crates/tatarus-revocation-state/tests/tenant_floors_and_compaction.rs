@@ -164,27 +164,6 @@ fn tenant_floor_rejects_oversubscribed_or_invalid_configurations() -> Result<()>
 }
 
 #[test]
-fn tenant_floors_refuse_installation_when_remaining_pool_cannot_cover_unmet_reservations()
--> Result<()> {
-    let dir = tempdir()?;
-    let path = dir.path().join("revocations.ndjson");
-    Authority::initialize(&path)?;
-
-    let cap = AuthorityCapacity::new(40, 10, 25)?; // automated pool = 30
-    let (mut auth, _, _) = open_authority(&path, cap)?;
-    for n in 0..25 {
-        auth.kill(Kill::automated(
-            user_selector("tenant-a", n),
-            "idp",
-            "account_disabled",
-        ))?;
-    }
-    let policy = TenantFloorPolicy::new(vec!["tenant-a".to_owned(), "tenant-b".to_owned()], 10)?;
-    assert!(auth.with_tenant_floor(policy).is_err());
-    Ok(())
-}
-
-#[test]
 fn compact_generation_reclaims_superseded_and_expired_cutoffs_while_preserving_live_kills_and_signing_lineage()
 -> Result<()> {
     let dir = tempdir()?;
@@ -285,7 +264,62 @@ fn compact_generation_reclaims_superseded_and_expired_cutoffs_while_preserving_l
         live_base + 2_000,
     ))?;
     assert_eq!(covered_live.body.sequence, 3);
-    // Existing target path is refused on subsequent rollover (O_CREAT | O_EXCL).
+    // Existing target path is refused on subsequent rollover without clobbering or leaking staging files.
+    let sentinel = dir.path().join("existing-gen2.ndjson");
+    fs::write(&sentinel, b"do-not-overwrite\n")?;
+    assert!(reopened.compact_generation(&sentinel, now_ms).is_err());
+    assert_eq!(fs::read(&sentinel)?, b"do-not-overwrite\n");
     assert!(reopened.compact_generation(&gen0, now_ms).is_err());
+    let stray_tmps: Vec<_> = fs::read_dir(dir.path())?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".rollover."))
+        .collect();
+    assert!(
+        stray_tmps.is_empty(),
+        "staging rollover temp files must be cleaned up on failure"
+    );
+    Ok(())
+}
+
+#[test]
+fn tenant_floor_rejects_unmet_floors_exceeding_remaining_physical_pool() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("revocations-nonempty.ndjson");
+    Authority::initialize(&path)?;
+
+    // Automated pool = 50 - 20 = 30; per-tenant cap = 25.
+    let cap = AuthorityCapacity::new(50, 20, 25)?;
+    let (mut auth, _, _) = open_authority(&path, cap)?;
+
+    // Fill 25 of the 30 automated slots with tenant-a -> only 5 physical pool slots remain.
+    for u in 1..=25 {
+        auth.kill(Kill::automated(
+            user_selector("tenant-a", u),
+            "idp",
+            "account_disabled",
+        ))?;
+    }
+    assert_eq!(auth.remaining_automated_pool_slots(), 5);
+    drop(auth);
+
+    // Nominally 2 * 10 = 20 <= 30, but tenant-b still needs 10 physical slots while only 5 remain.
+    let (reopened, _, _) = open_authority(&path, cap)?;
+    let impossible =
+        TenantFloorPolicy::new(vec!["tenant-a".to_owned(), "tenant-b".to_owned()], 10)?;
+    assert!(reopened.with_tenant_floor(impossible).is_err());
+
+    // Installing floor = 5 fits the 5 remaining physical slots and guarantees tenant-b all 5.
+    let (reopened, _, _) = open_authority(&path, cap)?;
+    let feasible = TenantFloorPolicy::new(vec!["tenant-a".to_owned(), "tenant-b".to_owned()], 5)?;
+    let mut auth = reopened.with_tenant_floor(feasible)?;
+    assert_eq!(auth.remaining_automated_slots_for_tenant("tenant-b"), 5);
+    for u in 1..=5 {
+        auth.kill(Kill::automated(
+            user_selector("tenant-b", u),
+            "idp",
+            "account_disabled",
+        ))?;
+    }
+    assert_eq!(auth.remaining_automated_pool_slots(), 0);
     Ok(())
 }

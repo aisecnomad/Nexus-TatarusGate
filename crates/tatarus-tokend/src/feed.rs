@@ -14,10 +14,8 @@ use anyhow::{Context, Result, ensure};
 use tatarus_core::{Clock, OperationId, UnixMillis};
 use tatarus_revocation_api::{DistributionClient, ReadError};
 use tatarus_revocation_state::revocation::{StreamEvent, unix_ms};
-use tatarus_token_service::IntentFeed;
-use tatarus_wal::reconcile::VerifiedRecords;
-use tatarus_wal::record::Writer;
-use tatarus_wal::{MtlsTransport, ReplicaSpec, WalAccess, WalRecord};
+use tatarus_token_service::{IntentFeed, VerifiedFeedObservation};
+use tatarus_wal::{MtlsTransport, ReplicaSpec, Writer};
 use tokio::time::sleep;
 
 use crate::cursor::IntentCursorStore;
@@ -114,98 +112,106 @@ impl RevocationFollower {
     }
 }
 
-enum PageObservation {
-    Intent {
-        position: u64,
-        operation: OperationId,
-        deadline: UnixMillis,
-        writer: Writer,
-    },
-    Outcome {
-        position: u64,
-        operation: OperationId,
-        writer: Writer,
-        persons_decision: bool,
-    },
+struct LiveIntentEntry {
+    position: u64,
+    deadline: UnixMillis,
+    writer: Writer,
 }
 
-#[derive(Default)]
 struct LiveIntentWindow {
-    live_intents: BTreeMap<OperationId, (u64, UnixMillis, Writer)>,
-    overflow_floor: Option<u64>,
-    overflow_until: Option<UnixMillis>,
+    live_intents: BTreeMap<OperationId, LiveIntentEntry>,
+    /// `(earliest_overflow_position, conservative_retain_until)`:
+    /// when a burst exceeds `max_tracked`, pin the persisted cursor strictly
+    /// before `earliest_overflow_position` until `now >= conservative_retain_until`,
+    /// after which every overflowed intent has expired and cursor advancement resumes.
+    overflow: Option<(u64, UnixMillis)>,
+    max_tracked: usize,
+}
+
+impl Default for LiveIntentWindow {
+    fn default() -> Self {
+        Self::with_limit(MAX_TRACKED_LIVE_INTENTS)
+    }
 }
 
 impl LiveIntentWindow {
+    const fn with_limit(max_tracked: usize) -> Self {
+        Self {
+            live_intents: BTreeMap::new(),
+            overflow: None,
+            max_tracked,
+        }
+    }
+
     fn len(&self) -> usize {
         self.live_intents.len()
     }
 
     fn observe_and_safe_cursor(
         &mut self,
-        observations: &[PageObservation],
+        observations: &[VerifiedFeedObservation],
         new_cursor: u64,
         now: UnixMillis,
     ) -> u64 {
         for obs in observations {
             match obs {
-                PageObservation::Intent {
+                VerifiedFeedObservation::Intent {
                     position,
                     operation,
                     deadline,
                     writer,
                 } if *position <= new_cursor => {
-                    if deadline.0.saturating_add(INTENT_RETENTION_MS) > now.0 {
+                    let retain_until = UnixMillis(deadline.0.saturating_add(INTENT_RETENTION_MS));
+                    if retain_until.0 > now.0 {
                         if self.live_intents.contains_key(operation)
-                            || self.live_intents.len() < MAX_TRACKED_LIVE_INTENTS
+                            || self.live_intents.len() < self.max_tracked
                         {
-                            self.live_intents.entry(operation.clone()).or_insert((
-                                *position,
-                                *deadline,
-                                writer.clone(),
-                            ));
+                            self.live_intents
+                                .entry(operation.clone())
+                                .or_insert_with(|| LiveIntentEntry {
+                                    position: *position,
+                                    deadline: *deadline,
+                                    writer: writer.clone(),
+                                });
                         } else {
-                            self.overflow_floor = Some(match self.overflow_floor {
-                                Some(current) => current.min(*position),
-                                None => *position,
-                            });
-                            self.overflow_until = Some(match self.overflow_until {
-                                Some(current) if current.0 >= deadline.0 => current,
-                                _ => *deadline,
+                            self.overflow = Some(match self.overflow {
+                                Some((current_pos, current_until)) => (
+                                    current_pos.min(*position),
+                                    UnixMillis(current_until.0.max(retain_until.0)),
+                                ),
+                                None => (*position, retain_until),
                             });
                         }
                     }
                 }
-                PageObservation::Outcome {
+                VerifiedFeedObservation::TerminalOutcome {
                     position,
                     operation,
                     writer,
                     persons_decision,
                 } if *position <= new_cursor => {
-                    if self
+                    let may_retire = self
                         .live_intents
                         .get(operation)
-                        .is_some_and(|(_, _, intent_writer)| {
-                            *persons_decision || intent_writer == writer
-                        })
-                    {
+                        .is_some_and(|entry| *persons_decision || entry.writer == *writer);
+                    if may_retire {
                         self.live_intents.remove(operation);
                     }
                 }
-                PageObservation::Intent { .. } | PageObservation::Outcome { .. } => {}
+                VerifiedFeedObservation::Intent { .. }
+                | VerifiedFeedObservation::TerminalOutcome { .. } => {}
             }
         }
         self.live_intents
-            .retain(|_, (_, deadline, _)| deadline.0.saturating_add(INTENT_RETENTION_MS) > now.0);
-        if self
-            .overflow_until
-            .is_some_and(|deadline| deadline.0.saturating_add(INTENT_RETENTION_MS) <= now.0)
+            .retain(|_, entry| entry.deadline.0.saturating_add(INTENT_RETENTION_MS) > now.0);
+        if let Some((_, retain_until)) = self.overflow
+            && now.0 >= retain_until.0
         {
-            self.overflow_floor = None;
-            self.overflow_until = None;
+            self.overflow = None;
         }
-        let min_live = self.live_intents.values().map(|(pos, _, _)| *pos).min();
-        match (min_live, self.overflow_floor) {
+        let min_live = self.live_intents.values().map(|entry| entry.position).min();
+        let overflow_floor = self.overflow.map(|(pos, _)| pos);
+        match (min_live, overflow_floor) {
             (Some(a), Some(b)) => new_cursor.min(a.min(b).saturating_sub(1)),
             (Some(a), None) | (None, Some(a)) => new_cursor.min(a.saturating_sub(1)),
             (None, None) => new_cursor,
@@ -325,29 +331,9 @@ impl IntentPump {
         );
 
         let now = self.clock.now();
-        let observations: Vec<PageObservation> = if self.cursor_store.is_some() {
-            page.records
-                .iter()
-                .filter_map(|wire| {
-                    let record = WalRecord::from_envelope(wire.envelope.clone()).ok()?;
-                    let verified = record
-                        .verify_with_chain_for(
-                            &wire.node_chain,
-                            self.feed.roots(),
-                            now,
-                            self.feed.profile(),
-                        )
-                        .ok()?;
-                    cursor_observation(&verified, self.feed.grants(), wire.position)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let report = self
+        let (report, observations) = self
             .endpoint
-            .apply_intent_page(&mut self.feed, page, now)
+            .apply_intent_page_observed(&mut self.feed, page, now)
             .context("apply a page of the receipt WAL")?;
         // IntentFeed alone advances the cursor. A full registry may have
         // stopped in the middle of this page, before the first unheld intent.
@@ -374,39 +360,6 @@ impl IntentPump {
         }
         Ok(new_cursor != after)
     }
-}
-
-/// Cursor observations follow the same grant filter as [`IntentFeed::apply_page`].
-/// A cryptographically valid record whose writer is not granted that statement
-/// kind must not pin or release a live intent.
-fn cursor_observation(
-    verified: &tatarus_wal::VerifiedRecord,
-    grants: &WalAccess,
-    position: u64,
-) -> Option<PageObservation> {
-    let (sorted, refused) = VerifiedRecords::from_verified([verified.clone()], grants);
-    if !refused.is_empty() {
-        return None;
-    }
-    if let Some(intent) = sorted.intents.first() {
-        return Some(PageObservation::Intent {
-            position,
-            operation: intent.statement().operation_id.clone(),
-            deadline: intent.statement().call_deadline,
-            writer: intent.writer().clone(),
-        });
-    }
-    if let Some(outcome) = sorted.outcomes.first()
-        && outcome.statement().outcome != tatarus_core::Outcome::Unknown
-    {
-        return Some(PageObservation::Outcome {
-            position,
-            operation: outcome.statement().operation_id.clone(),
-            writer: outcome.writer().clone(),
-            persons_decision: outcome.statement().is_persons_decision(),
-        });
-    }
-    None
 }
 
 fn valid_page(
@@ -439,23 +392,110 @@ fn valid_page(
 mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
 
-    use tatarus_core::{OperationId, SpiffeId, UnixMillis};
+    use tatarus_core::{KeyCustody, OperationId, PodUid, SpiffeId, TrustDomain, UnixMillis};
+    use tatarus_crypto::{
+        AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, SigningKey, SoftwareKeyStore,
+        sha256,
+    };
+    use tatarus_token_service::VerifiedFeedObservation;
+    use tatarus_trust::{
+        CertificateRequest, TrustRoot, TrustRoots, TrustRootsDocument, WorkingKeyClass,
+        issue_key_certificate, verify_key_certificate,
+    };
+    use tatarus_wal::Writer;
     use tempfile::TempDir;
 
-    use super::{
-        INTENT_RETENTION_MS, LiveIntentWindow, MAX_TRACKED_LIVE_INTENTS, PageObservation,
-        cursor_observation, valid_page,
-    };
+    use super::{INTENT_RETENTION_MS, LiveIntentWindow, valid_page};
     use crate::cursor::IntentCursorStore;
-    use tatarus_wal::record::Writer;
 
-    fn test_writer(fixture: &WalFixture, node: &SpiffeId) -> Writer {
-        let intent = fixture.intent(node, 1);
-        fixture
-            .verified(node, &tatarus_wal::Statement::Intent(intent))
-            .writer()
-            .clone()
+    struct TestWriters {
+        _dir: TempDir,
+        store: SoftwareKeyStore,
+        roots: TrustRoots,
+        issuer_caller: SpiffeId,
+        now: UnixMillis,
+    }
+
+    impl TestWriters {
+        fn new(now: UnixMillis) -> Self {
+            let dir = TempDir::new().unwrap();
+            let spiffe = |name: &str| {
+                SpiffeId::parse(&format!(
+                    "spiffe://corp.example/ns/tatarus-system/sa/{name}"
+                ))
+                .unwrap()
+            };
+            let issuer_caller = spiffe("issuer");
+            let policy = AccessPolicy {
+                issuer: issuer_caller.clone(),
+                revocation: spiffe("revocation"),
+                freshness: spiffe("freshness"),
+                enrolment: spiffe("enrolment"),
+                ledger_checkpoint: spiffe("ledger"),
+                agent_card: spiffe("registry"),
+                argument_hash: spiffe("gateway-hash"),
+                session_seal: spiffe("gateway-session"),
+                approval_code: spiffe("approvals"),
+                subject_map: spiffe("subject-map"),
+            };
+            let store = SoftwareKeyStore::create(&dir.path().join("keys"), policy).unwrap();
+            let hour = Duration::from_secs(60 * 60);
+            let roots_list: Vec<TrustRoot> = RootKeyClass::ALL
+                .into_iter()
+                .map(|class| TrustRoot {
+                    class,
+                    key: store.root_public_key(class).unwrap(),
+                    not_before: now.minus(hour),
+                    not_after: now.plus(hour.saturating_mul(24)),
+                })
+                .collect();
+            let doc = TrustRootsDocument::new(
+                TrustDomain::parse("corp.example").unwrap(),
+                1,
+                KeyCustody::Evaluation,
+                roots_list,
+                Vec::new(),
+            );
+            let bytes = doc.to_canonical_bytes().unwrap();
+            let roots = TrustRoots::load(&bytes, &sha256(&bytes)).unwrap();
+            Self {
+                _dir: dir,
+                store,
+                roots,
+                issuer_caller,
+                now,
+            }
+        }
+
+        fn writer(&self, name: &str, pod_byte: u8) -> Writer {
+            let key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+            let hour = Duration::from_secs(60 * 60);
+            let subject =
+                SpiffeId::parse(&format!("spiffe://corp.example/ns/tatarus/sa/{name}")).unwrap();
+            let pod = PodUid::parse(&format!("8f2c9a10-51d7-4c0e-9b1a-6d2e0f4a7c{pod_byte:02x}"))
+                .unwrap();
+            let env = issue_key_certificate(
+                &self.store,
+                RootKeyClass::Issuer,
+                &self.issuer_caller,
+                CertificateRequest {
+                    class: WorkingKeyClass::TokenSigning,
+                    key: key.public_key(),
+                    subject,
+                    pod_uid: Some(pod),
+                    issued_at: self.now,
+                    not_before: self.now,
+                    not_after: self.now.plus(hour.saturating_mul(2)),
+                },
+            )
+            .unwrap();
+            let certified =
+                verify_key_certificate(&env, &self.roots, WorkingKeyClass::TokenSigning, self.now)
+                    .unwrap();
+            Writer::of_certified(&certified)
+        }
     }
 
     #[test]
@@ -496,35 +536,37 @@ mod tests {
         let replica = SpiffeId::parse("spiffe://corp.example/ns/tatarus/sa/wal-0").unwrap();
 
         let now = UnixMillis(1_800_000_000_000);
+        let writers = TestWriters::new(now);
+        let proc_a = writers.writer("processor", 1);
+        let foreign = writers.writer("processor", 2);
+        let resolver = writers.writer("resolver", 3);
         let expired_deadline = UnixMillis(now.0 - INTENT_RETENTION_MS - 1);
         let live_deadline = UnixMillis(now.0 + 60_000);
         let op_old = OperationId::from_random([1; 16]);
         let op_live_a = OperationId::from_random([2; 16]);
         let op_live_b = OperationId::from_random([3; 16]);
-        let fixture = WalFixture::new();
-        let writer = test_writer(&fixture, &fixture.engine);
 
         let mut window = LiveIntentWindow::default();
         // Page 1..=52: pos 10 expired intent, pos 50 live intent A, pos 52 live intent B.
         let safe = window.observe_and_safe_cursor(
             &[
-                PageObservation::Intent {
+                VerifiedFeedObservation::Intent {
                     position: 10,
                     operation: op_old,
                     deadline: expired_deadline,
-                    writer: writer.clone(),
+                    writer: proc_a.clone(),
                 },
-                PageObservation::Intent {
+                VerifiedFeedObservation::Intent {
                     position: 50,
                     operation: op_live_a.clone(),
                     deadline: live_deadline,
-                    writer: writer.clone(),
+                    writer: proc_a.clone(),
                 },
-                PageObservation::Intent {
+                VerifiedFeedObservation::Intent {
                     position: 52,
-                    operation: op_live_b,
+                    operation: op_live_b.clone(),
                     deadline: live_deadline,
-                    writer: writer.clone(),
+                    writer: proc_a.clone(),
                 },
             ],
             52,
@@ -534,12 +576,25 @@ mod tests {
         assert_eq!(safe, 49);
         assert_eq!(store.advance(&replica, safe).unwrap(), 49);
 
-        // Outcome for A arrives at 55: earliest live intent is now B (52 -> 51).
+        // A non-human outcome from a foreign writer must NOT retire A or advance the cursor.
         let safe = window.observe_and_safe_cursor(
-            &[PageObservation::Outcome {
+            &[VerifiedFeedObservation::TerminalOutcome {
+                position: 53,
+                operation: op_live_a.clone(),
+                writer: foreign,
+                persons_decision: false,
+            }],
+            53,
+            now,
+        );
+        assert_eq!(safe, 49);
+
+        // Matching-writer terminal outcome for A arrives at 55: earliest live intent is now B (52 -> 51).
+        let safe = window.observe_and_safe_cursor(
+            &[VerifiedFeedObservation::TerminalOutcome {
                 position: 55,
                 operation: op_live_a,
-                writer: writer.clone(),
+                writer: proc_a,
                 persons_decision: false,
             }],
             55,
@@ -548,349 +603,84 @@ mod tests {
         assert_eq!(safe, 51);
         assert_eq!(store.advance(&replica, safe).unwrap(), 51);
 
-        // Once B's deadline + retention window elapses, safe cursor catches up to head 55!
-        let later = UnixMillis(live_deadline.0 + INTENT_RETENTION_MS);
-        let safe = window.observe_and_safe_cursor(&[], 55, later);
-        assert_eq!(safe, 55);
-        assert_eq!(store.advance(&replica, safe).unwrap(), 55);
+        // A human-resolver decision from a distinct resolver workload MAY retire B.
+        let safe = window.observe_and_safe_cursor(
+            &[VerifiedFeedObservation::TerminalOutcome {
+                position: 56,
+                operation: op_live_b,
+                writer: resolver,
+                persons_decision: true,
+            }],
+            56,
+            now,
+        );
+        assert_eq!(safe, 56);
+        assert_eq!(store.advance(&replica, safe).unwrap(), 56);
         drop(store);
 
-        // Reopen simulates restart: resumes at 55 instead of scanning from 0!
+        // Reopen simulates restart: resumes at 56 instead of scanning from 0!
         let reopened = IntentCursorStore::open(&cursor_path).unwrap();
-        assert_eq!(reopened.cursor_for(&replica), 55);
+        assert_eq!(reopened.cursor_for(&replica), 56);
     }
 
     #[test]
-    fn overflow_floor_releases_after_untracked_intents_expire() {
+    fn live_window_overflow_pin_releases_once_overflow_horizon_expires() {
         let now = UnixMillis(1_800_000_000_000);
-        let live_deadline = UnixMillis(now.0 + 60_000);
-        let fixture = WalFixture::new();
-        let writer = test_writer(&fixture, &fixture.engine);
-        let mut window = LiveIntentWindow::default();
-        let mut observations = Vec::new();
-        for n in 0..MAX_TRACKED_LIVE_INTENTS {
-            let mut bytes = [0u8; 16];
-            bytes[..6].copy_from_slice(&(n as u64).to_be_bytes()[..6]);
-            bytes[9..].copy_from_slice(&(n as u64).to_be_bytes()[1..]);
-            observations.push(PageObservation::Intent {
-                position: (n as u64) + 100,
-                operation: OperationId::from_random(bytes),
-                deadline: live_deadline,
-                writer: writer.clone(),
-            });
-        }
-        let mut overflow_bytes = [0xffu8; 16];
-        overflow_bytes[0] = 0xee;
-        observations.push(PageObservation::Intent {
-            position: 50,
-            operation: OperationId::from_random(overflow_bytes),
-            deadline: live_deadline,
-            writer,
-        });
-        let head = (MAX_TRACKED_LIVE_INTENTS as u64) + 100;
-        let pinned = window.observe_and_safe_cursor(&observations, head, now);
-        assert_eq!(pinned, 49);
+        let writers = TestWriters::new(now);
+        let proc_a = writers.writer("processor", 1);
+        let d1 = UnixMillis(now.0 + 30_000);
+        let d2 = UnixMillis(now.0 + 120_000);
+        let op1 = OperationId::from_random([11; 16]);
+        let op2 = OperationId::from_random([12; 16]);
+        let op3 = OperationId::from_random([13; 16]);
 
-        let later = UnixMillis(live_deadline.0 + INTENT_RETENTION_MS);
-        let released = window.observe_and_safe_cursor(&[], head, later);
-        assert_eq!(released, head);
-    }
-
-    #[test]
-    fn ungranted_outcomes_do_not_unpin_live_intents() {
-        let fixture = WalFixture::new();
-        let engine = fixture.engine.clone();
-        let stranger = fixture.stranger.clone();
-        let grants = tatarus_wal::WalAccess::new().allow_writer(
-            engine.clone(),
-            [
-                tatarus_wal::StatementKind::DispatchIntent,
-                tatarus_wal::StatementKind::DispatchOutcome,
+        let mut window = LiveIntentWindow::with_limit(1);
+        // op1 fills the 1-entry window at pos 10; op2 overflows at pos 12 (d1); op3 overflows at pos 15 (d2).
+        let safe = window.observe_and_safe_cursor(
+            &[
+                VerifiedFeedObservation::Intent {
+                    position: 10,
+                    operation: op1.clone(),
+                    deadline: d1,
+                    writer: proc_a.clone(),
+                },
+                VerifiedFeedObservation::Intent {
+                    position: 12,
+                    operation: op2,
+                    deadline: d1,
+                    writer: proc_a.clone(),
+                },
+                VerifiedFeedObservation::Intent {
+                    position: 15,
+                    operation: op3,
+                    deadline: d2,
+                    writer: proc_a.clone(),
+                },
             ],
-        );
-        let intent = fixture.intent(&engine, 1);
-        let granted = fixture.verified(&engine, &tatarus_wal::Statement::Intent(intent.clone()));
-        let observed = cursor_observation(&granted, &grants, 10).expect("granted intent");
-        match observed {
-            PageObservation::Intent { position, .. } => assert_eq!(position, 10),
-            PageObservation::Outcome { .. } => panic!("intent classified as outcome"),
-        }
-
-        let outcome = tatarus_wal::statement::DispatchOutcome {
-            operation_id: intent.operation_id.clone(),
-            node: stranger.clone(),
-            time: fixture.now,
-            outcome: tatarus_core::Outcome::Committed,
-            backend_reference: None,
-            response_withheld: false,
-            resolved_by: None,
-        };
-        let ungranted =
-            fixture.verified(&stranger, &tatarus_wal::Statement::Outcome(outcome.clone()));
-        assert!(cursor_observation(&ungranted, &grants, 11).is_none());
-
-        let allowed = tatarus_wal::statement::DispatchOutcome {
-            node: engine.clone(),
-            ..outcome
-        };
-        let granted_outcome = fixture.verified(&engine, &tatarus_wal::Statement::Outcome(allowed));
-        match cursor_observation(&granted_outcome, &grants, 12).expect("granted outcome") {
-            PageObservation::Outcome { position, .. } => assert_eq!(position, 12),
-            PageObservation::Intent { .. } => panic!("outcome classified as intent"),
-        }
-    }
-
-    #[test]
-    fn foreign_writer_outcomes_do_not_unpin_live_intents() {
-        let now = UnixMillis(1_800_000_000_000);
-        let live_deadline = UnixMillis(now.0 + 60_000);
-        let fixture = WalFixture::new();
-        let intent_writer = test_writer(&fixture, &fixture.engine);
-        let foreign_writer = test_writer(&fixture, &fixture.stranger);
-        let operation = OperationId::from_random([9; 16]);
-        let mut window = LiveIntentWindow::default();
-        let pinned = window.observe_and_safe_cursor(
-            &[PageObservation::Intent {
-                position: 10,
-                operation: operation.clone(),
-                deadline: live_deadline,
-                writer: intent_writer,
-            }],
-            10,
+            20,
             now,
         );
-        assert_eq!(pinned, 9);
-        let still_pinned = window.observe_and_safe_cursor(
-            &[PageObservation::Outcome {
-                position: 11,
-                operation,
-                writer: foreign_writer,
+        assert_eq!(safe, 9);
+
+        // Completing op1 leaves the cursor pinned strictly before the first overflowed intent (12 -> 11).
+        let safe = window.observe_and_safe_cursor(
+            &[VerifiedFeedObservation::TerminalOutcome {
+                position: 21,
+                operation: op1,
+                writer: proc_a,
                 persons_decision: false,
             }],
-            11,
+            21,
             now,
         );
-        assert_eq!(still_pinned, 9);
-    }
+        assert_eq!(safe, 11);
 
-    struct WalFixture {
-        _dir: TempDir,
-        now: UnixMillis,
-        roots: tatarus_trust::TrustRoots,
-        engine: SpiffeId,
-        stranger: SpiffeId,
-        nodes: std::collections::BTreeMap<
-            SpiffeId,
-            (
-                std::sync::Arc<tatarus_crypto::SigningKey>,
-                tatarus_trust::NodeChain,
-            ),
-        >,
-    }
+        // After d1 + retention elapses, op3 (d2) may still be live -> remains pinned at 11.
+        let mid = UnixMillis(d1.0 + INTENT_RETENTION_MS);
+        assert_eq!(window.observe_and_safe_cursor(&[], 25, mid), 11);
 
-    impl WalFixture {
-        fn new() -> Self {
-            use std::sync::Arc;
-            use tatarus_core::{KeyCustody, TrustDomain};
-            use tatarus_crypto::{
-                AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, SigningKey,
-                SoftwareKeyStore, sha256,
-            };
-            use tatarus_trust::{
-                CertificateRequest, NodeCertificateRequest, TrustRoot, TrustRoots,
-                TrustRootsDocument, WorkingKeyClass, issue_key_certificate, issue_node_certificate,
-            };
-
-            let dir = TempDir::new().unwrap();
-            let now = UnixMillis(1_800_000_000_000);
-            let hour = std::time::Duration::from_secs(60 * 60);
-            let enrolment =
-                SpiffeId::parse("spiffe://corp.example/ns/tatarus/sa/enrolment").unwrap();
-            let policy = AccessPolicy {
-                issuer: SpiffeId::parse("spiffe://corp.example/ns/tatarus/sa/token-service")
-                    .unwrap(),
-                revocation: SpiffeId::parse("spiffe://corp.example/ns/tatarus/sa/revocation")
-                    .unwrap(),
-                freshness: SpiffeId::parse("spiffe://corp.example/ns/tatarus/sa/freshness")
-                    .unwrap(),
-                enrolment: enrolment.clone(),
-                ledger_checkpoint: SpiffeId::parse(
-                    "spiffe://corp.example/ns/tatarus/sa/audit-ledger",
-                )
-                .unwrap(),
-                agent_card: SpiffeId::parse("spiffe://corp.example/ns/tatarus/sa/registry")
-                    .unwrap(),
-                argument_hash: SpiffeId::parse("spiffe://corp.example/ns/tatarus/sa/gateway-hash")
-                    .unwrap(),
-                session_seal: SpiffeId::parse(
-                    "spiffe://corp.example/ns/tatarus/sa/gateway-session",
-                )
-                .unwrap(),
-                approval_code: SpiffeId::parse(
-                    "spiffe://corp.example/ns/tatarus/sa/approval-verifier",
-                )
-                .unwrap(),
-                subject_map: SpiffeId::parse("spiffe://corp.example/ns/tatarus/sa/token-service")
-                    .unwrap(),
-            };
-            let km = SoftwareKeyStore::create(&dir.path().join("km"), policy).unwrap();
-            struct HardwareManager<'a>(&'a SoftwareKeyStore);
-            impl KeyManager for HardwareManager<'_> {
-                fn custody(&self) -> KeyCustody {
-                    KeyCustody::Hardware
-                }
-                fn root_public_key(
-                    &self,
-                    class: RootKeyClass,
-                ) -> Result<tatarus_crypto::PublicKey, tatarus_crypto::KeyManagerError>
-                {
-                    self.0.root_public_key(class)
-                }
-                fn sign_with_root(
-                    &self,
-                    class: RootKeyClass,
-                    caller: &SpiffeId,
-                    message: &[u8],
-                ) -> Result<Vec<u8>, tatarus_crypto::KeyManagerError> {
-                    self.0.sign_with_root(class, caller, message)
-                }
-                fn derive(
-                    &self,
-                    master: tatarus_crypto::DerivationMaster,
-                    caller: &SpiffeId,
-                    info: &[&[u8]],
-                ) -> Result<tatarus_crypto::Secret<32>, tatarus_crypto::KeyManagerError>
-                {
-                    self.0.derive(master, caller, info)
-                }
-            }
-            let manager = HardwareManager(&km);
-            let roots: Vec<TrustRoot> = RootKeyClass::ALL
-                .into_iter()
-                .map(|class| TrustRoot {
-                    class,
-                    key: manager.root_public_key(class).unwrap(),
-                    not_before: now,
-                    not_after: now.plus(hour.saturating_mul(24)),
-                })
-                .collect();
-            let document = TrustRootsDocument::new(
-                TrustDomain::parse("corp.example").unwrap(),
-                1,
-                KeyCustody::Hardware,
-                roots,
-                Vec::new(),
-            );
-            let bytes = document.to_canonical_bytes().unwrap();
-            let roots = TrustRoots::load(&bytes, &sha256(&bytes)).unwrap();
-            let enrolment_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
-            let enrolment_cert = issue_key_certificate(
-                &manager,
-                RootKeyClass::Enrolment,
-                &enrolment,
-                CertificateRequest {
-                    class: WorkingKeyClass::EnrolmentSigning,
-                    key: enrolment_key.public_key(),
-                    subject: enrolment.clone(),
-                    pod_uid: None,
-                    issued_at: now,
-                    not_before: now,
-                    not_after: now.plus(hour.saturating_mul(10)),
-                },
-            )
-            .unwrap();
-            let engine = SpiffeId::parse("spiffe://corp.example/ns/gateway/sa/engine").unwrap();
-            let stranger = SpiffeId::parse("spiffe://corp.example/ns/finance/sa/agent").unwrap();
-            let mut nodes = std::collections::BTreeMap::new();
-            for subject in [&engine, &stranger] {
-                let key = Arc::new(SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
-                let chain = issue_node_certificate(
-                    &enrolment_key,
-                    &enrolment_cert,
-                    NodeCertificateRequest {
-                        key: key.public_key(),
-                        subject: subject.clone(),
-                        pod_uid: None,
-                        issued_at: now,
-                        not_before: now,
-                        not_after: now.plus(hour.saturating_mul(9)),
-                    },
-                )
-                .unwrap();
-                nodes.insert(subject.clone(), (key, chain));
-            }
-            Self {
-                _dir: dir,
-                now,
-                roots,
-                engine,
-                stranger,
-                nodes,
-            }
-        }
-
-        fn verified(
-            &self,
-            node: &SpiffeId,
-            statement: &tatarus_wal::Statement,
-        ) -> tatarus_wal::VerifiedRecord {
-            use std::sync::Arc;
-            use tatarus_core::{Clock, KeyCustody, ManualClock};
-            use tatarus_crypto::Signer;
-            use tatarus_wal::NodeSigner;
-
-            let (key, chain) = self.nodes.get(node).unwrap();
-            let signer: Arc<dyn Signer> = key.clone();
-            let clock: &dyn Clock = &ManualClock::new(self.now);
-            NodeSigner::new(
-                signer,
-                KeyCustody::Hardware,
-                chain.clone(),
-                &self.roots,
-                self.now,
-            )
-            .unwrap()
-            .sign(statement, clock)
-            .unwrap()
-            .verify_with_chain(chain, &self.roots, self.now)
-            .unwrap()
-        }
-
-        fn intent(&self, node: &SpiffeId, n: u8) -> tatarus_wal::statement::DispatchIntent {
-            use tatarus_core::{
-                BackendName, Namespace, OperationId, ResourceUri, Sha256Digest, Subject, ToolName,
-                Txn, UserHandle,
-            };
-            use tatarus_wal::statement::{BundleVersions, DispatchIntent};
-
-            DispatchIntent {
-                operation_id: OperationId::parse(&format!(
-                    "op-3f2a9c10-51d7-4c0e-9b1a-6d2e0f4a{n:04x}"
-                ))
-                .unwrap(),
-                node: node.clone(),
-                time: self.now,
-                txn: Txn::parse("del-6c3e8b30-72f9-4e20-9d3c-8f4a2b6c0001").unwrap(),
-                sub: Subject::User(UserHandle::from_bytes([7; 8])),
-                actor: SpiffeId::parse("spiffe://corp.example/ns/finance/sa/specialist-agent")
-                    .unwrap(),
-                backend: BackendName::parse("payments-mcp").unwrap(),
-                tool: ToolName::parse("refund.create").unwrap(),
-                target: ResourceUri::parse("https://payments.internal/mcp").unwrap(),
-                request_digest: Sha256Digest::from_bytes([n; 32]),
-                idempotency_key_digest: None,
-                tool_pin: Sha256Digest::from_bytes([50; 32]),
-                registry_version: 3,
-                task_grant_digest: None,
-                policy_bundle_versions: BundleVersions::new(
-                    std::iter::once((Namespace::parse("platform").unwrap(), 4)).collect(),
-                )
-                .unwrap(),
-                revocation_seq: 12,
-                call_deadline: self.now.plus(std::time::Duration::from_secs(60)),
-                high_impact: true,
-                approval_h: None,
-            }
-        }
+        // Once the conservative max horizon d2 + retention elapses, overflow pin clears and cursor catches up!
+        let done = UnixMillis(d2.0 + INTENT_RETENTION_MS);
+        assert_eq!(window.observe_and_safe_cursor(&[], 30, done), 30);
     }
 }

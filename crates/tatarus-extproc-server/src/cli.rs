@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use tatarus_core::SpiffeId;
 use tatarus_extproc_server::files::load_node_and_audit_signer;
@@ -79,7 +79,8 @@ pub(super) struct ServeArgs {
     /// write-authority control plane (`POST /v1/task-grants`,
     /// `POST /v1/write-ceremonies`, `POST /v1/write-ceremonies/{id}/commit`).
     /// Must be distinct from `--listen` and mutually exclusive with
-    /// `--engineering-approval-pilot`.
+    /// `--engineering-approval-pilot`. With `--security-adapters`, configure
+    /// either `--grant-counter-dir` or `--grant-counter-postgres`.
     #[arg(
         long,
         conflicts_with = "engineering_approval_pilot",
@@ -381,6 +382,46 @@ pub(super) fn parse_address(text: &str) -> Result<Address> {
         .parse()
         .with_context(|| format!("{text} has no valid port"))?;
     Ok(Address::new(host, port)?)
+}
+
+/// Apply the same durable grant-counter requirement as the armed Helm deployment.
+pub(super) fn check_write_counter(
+    adapters: Option<&Path>,
+    authority: Option<SocketAddr>,
+    directory: Option<&Path>,
+    postgres: Option<&Path>,
+) -> Result<()> {
+    if adapters.is_some() && authority.is_some() {
+        let counter = directory.xor(postgres);
+        ensure!(
+            counter.is_some_and(|path| !path.as_os_str().is_empty()),
+            "--write-authority-listen with --security-adapters requires exactly one of \
+             --grant-counter-dir or --grant-counter-postgres"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod write_counter_tests {
+    use super::{Path, SocketAddr, check_write_counter};
+
+    #[test]
+    fn armed_write_authority_requires_one_durable_grant_counter() {
+        let adapters = Some(Path::new("security.json"));
+        let listen = Some(SocketAddr::from(([127, 0, 0, 1], 9444)));
+        let dir = Some(Path::new("grants"));
+        let pg = Some(Path::new("postgres.json"));
+        let check = |local, remote| check_write_counter(adapters, listen, local, remote);
+
+        assert!(check(None, None).is_err());
+        assert!(check(dir, pg).is_err());
+        assert!(check(Some(Path::new("")), None).is_err());
+        assert!(check(dir, None).is_ok());
+        assert!(check(None, pg).is_ok());
+        assert!(check_write_counter(adapters, None, None, None).is_ok());
+        assert!(check_write_counter(None, listen, None, None).is_ok());
+    }
 }
 
 #[cfg(test)]

@@ -772,22 +772,18 @@ impl WalStore {
         checkpoint_position: u64,
     ) -> Result<CompactionReport, StoreError> {
         let store = self.clone();
-        tokio::spawn(async move { store.compact_through_once(checkpoint_position).await })
+        tokio::spawn(async move { store.compact_once(checkpoint_position).await })
             .await
             .map_err(|_| StoreError::Log(LogError::Closed))?
     }
 
-    async fn compact_through_once(
-        &self,
-        checkpoint_position: u64,
-    ) -> Result<CompactionReport, StoreError> {
-        #[derive(Clone)]
+    async fn compact_once(&self, checkpoint_position: u64) -> Result<CompactionReport, StoreError> {
+        #[derive(Clone, Copy)]
         struct OpLifecycle {
             earliest: u64,
             latest: u64,
             has_open_work: bool,
             has_terminal_outcome: bool,
-            outcomes: Vec<(Option<Resolution>, Outcome)>,
         }
 
         let _compact_guard = self.compaction.write().await;
@@ -813,10 +809,12 @@ impl WalStore {
         let conflicting_positions = lock(&self.index).conflicting_positions.clone();
         let target_prefix = checkpoint_position.min(last_position);
 
+        // Pass 1: stream bounded pages to collect operation spans and conflict
+        // partners without buffering raw WAL bytes or decoded statements in RAM.
         let mut ops: HashMap<OperationId, OpLifecycle> = HashMap::new();
-        let mut earliest_by_key: HashMap<StatementKey, u64> = HashMap::new();
-        let mut conflict_keys: Vec<StatementKey> = Vec::new();
-        let mut conflict_ops: Vec<OperationId> = Vec::new();
+        let mut first_by_key: HashMap<StatementKey, u64> = HashMap::new();
+        let mut conflicting_ops: HashSet<OperationId> = HashSet::new();
+        let mut protected_conflict_positions: Vec<u64> = Vec::new();
         let mut cursor = first_position;
         while cursor <= last_position {
             let batch = self
@@ -831,97 +829,86 @@ impl WalStore {
                     return Err(StoreError::Log(LogError::Gap));
                 }
                 let (record, statement) = decode_entry(entry.seq, &entry.bytes)?;
-                let _writer = record.stored_writer().ok_or(StoreError::Damaged {
-                    position: entry.seq,
-                })?;
-                earliest_by_key
-                    .entry(statement.key())
-                    .and_modify(|pos| *pos = (*pos).min(entry.seq))
-                    .or_insert(entry.seq);
-                if conflicting_positions.contains(&entry.seq) {
-                    conflict_keys.push(statement.key());
-                    if let Some(op_id) = statement.operation_id() {
-                        conflict_ops.push(op_id.clone());
-                    }
+                if record.stored_writer().is_none() {
+                    return Err(StoreError::Damaged {
+                        position: entry.seq,
+                    });
                 }
                 if let Some(op_id) = statement.operation_id() {
                     let is_open =
                         matches!(statement, Statement::Intent(_) | Statement::TaskGrant(_));
-                    let outcome = match &statement {
-                        Statement::Outcome(outcome) => Some((outcome.resolved_by, outcome.outcome)),
-                        Statement::TaskGrant(_)
-                        | Statement::Intent(_)
-                        | Statement::Mint(_)
-                        | Statement::ApprovalUse(_)
-                        | Statement::RevocationAccepted(_) => None,
-                    };
-                    let is_terminal = outcome.is_some_and(|(_, result)| result != Outcome::Unknown);
+                    let is_terminal = matches!(
+                        statement,
+                        Statement::Outcome(ref outcome) if outcome.outcome != Outcome::Unknown
+                    );
                     ops.entry(op_id.clone())
                         .and_modify(|life| {
                             life.earliest = life.earliest.min(entry.seq);
                             life.latest = life.latest.max(entry.seq);
                             life.has_open_work |= is_open;
                             life.has_terminal_outcome |= is_terminal;
-                            if let Some(outcome) = outcome {
-                                life.outcomes.push(outcome);
-                            }
                         })
                         .or_insert(OpLifecycle {
                             earliest: entry.seq,
                             latest: entry.seq,
                             has_open_work: is_open,
                             has_terminal_outcome: is_terminal,
-                            outcomes: outcome.into_iter().collect(),
                         });
+                }
+                if !conflicting_positions.is_empty() {
+                    let key = statement.key();
+                    let first_for_key = *first_by_key.entry(key).or_insert(entry.seq);
+                    if conflicting_positions.contains(&entry.seq) {
+                        protected_conflict_positions.push(entry.seq);
+                        protected_conflict_positions.push(first_for_key);
+                        if let Some(op_id) = statement.operation_id() {
+                            conflicting_ops.insert(op_id.clone());
+                        }
+                    }
                 }
                 cursor = cursor
                     .checked_add(1)
                     .ok_or(StoreError::Log(LogError::Exhausted))?;
             }
         }
+        drop(first_by_key);
 
-        let mut prefix = target_prefix;
-        let safe_prefix = loop {
-            let mut earliest_protected: Option<u64> = None;
-            let mut protect = |pos: u64| {
-                earliest_protected = Some(match earliest_protected {
-                    Some(current) => current.min(pos),
-                    None => pos,
-                });
-            };
-
-            for &pos in &conflicting_positions {
-                if pos >= first_position {
-                    protect(pos);
-                }
+        let mut safe_prefix = target_prefix;
+        for &pos in &conflicting_positions {
+            if pos >= first_position {
+                safe_prefix = safe_prefix.min(pos.saturating_sub(1));
             }
-            for key in &conflict_keys {
-                if let Some(&earliest) = earliest_by_key.get(key) {
-                    protect(earliest);
-                }
+        }
+        for pos in protected_conflict_positions {
+            if pos >= first_position {
+                safe_prefix = safe_prefix.min(pos.saturating_sub(1));
             }
-            for op_id in &conflict_ops {
-                if let Some(life) = ops.get(op_id) {
-                    protect(life.earliest);
-                }
+        }
+        for op_id in &conflicting_ops {
+            if let Some(life) = ops.get(op_id) {
+                safe_prefix = safe_prefix.min(life.earliest.saturating_sub(1));
             }
+        }
+        for life in ops.values() {
+            let unresolved = life.has_open_work && !life.has_terminal_outcome;
+            if unresolved {
+                safe_prefix = safe_prefix.min(life.earliest.saturating_sub(1));
+            }
+        }
+        // Fixed-point boundary narrowing: shrinking `safe_prefix` to protect one
+        // operation or conflict must never cut across another operation's span.
+        loop {
+            let mut tightened = safe_prefix;
             for life in ops.values() {
-                let unresolved = life.has_open_work && !life.has_terminal_outcome;
-                let spans_boundary = life.earliest <= prefix && life.latest > prefix;
-                if unresolved || spans_boundary || terminal_outcomes_conflict(&life.outcomes) {
-                    protect(life.earliest);
+                if life.earliest <= tightened && life.latest > tightened {
+                    tightened = tightened.min(life.earliest.saturating_sub(1));
                 }
             }
-
-            let next = match earliest_protected {
-                Some(pos) => prefix.min(pos.saturating_sub(1)),
-                None => prefix,
-            };
-            if next == prefix {
-                break prefix;
+            if tightened == safe_prefix {
+                break;
             }
-            prefix = next;
-        };
+            safe_prefix = tightened;
+        }
         if safe_prefix < first_position {
             return Ok(CompactionReport {
                 compacted_through: first_position.saturating_sub(1),
@@ -931,23 +918,27 @@ impl WalStore {
                 last_position,
             });
         }
+        drop(ops);
+        drop(conflicting_ops);
 
         let new_first = safe_prefix
             .checked_add(1)
             .ok_or(StoreError::Log(LogError::Exhausted))?;
+
+        // Pass 2: rebuild the metadata index over `new_first..=last_position` in
+        // bounded pages, releasing raw record bytes immediately after indexing.
         let mut next_index = Index::default();
-        let mut records_retained = 0_u64;
-        let mut retained_cursor = new_first;
-        while retained_cursor <= last_position {
+        let mut rebuild_cursor = new_first;
+        while rebuild_cursor <= last_position {
             let batch = self
                 .log
-                .read(retained_cursor, MAX_PAGE_RECORDS, MAX_PAGE_BYTES)
+                .read(rebuild_cursor, MAX_PAGE_RECORDS, MAX_PAGE_BYTES)
                 .await?;
             if batch.is_empty() {
                 return Err(StoreError::Log(LogError::Gap));
             }
             for entry in batch {
-                if entry.seq != retained_cursor {
+                if entry.seq != rebuild_cursor {
                     return Err(StoreError::Log(LogError::Gap));
                 }
                 let (record, statement) = decode_entry(entry.seq, &entry.bytes)?;
@@ -955,60 +946,15 @@ impl WalStore {
                     position: entry.seq,
                 })?;
                 next_index.index_existing(entry.seq, record.digest(), &statement, &writer);
-                records_retained = records_retained
-                    .checked_add(1)
-                    .ok_or(StoreError::Log(LogError::Exhausted))?;
-                retained_cursor = retained_cursor
+                rebuild_cursor = rebuild_cursor
                     .checked_add(1)
                     .ok_or(StoreError::Log(LogError::Exhausted))?;
             }
         }
-        let (sender, receiver) = std::sync::mpsc::sync_channel(MAX_PAGE_RECORDS);
-        let log = self.log.clone();
-        let replace =
-            tokio::spawn(async move { log.replace_starting_at_stream(new_first, receiver).await });
-        let mut stream_cursor = new_first;
-        let stream_result = async {
-            while stream_cursor <= last_position {
-                let batch = self
-                    .log
-                    .read(stream_cursor, MAX_PAGE_RECORDS, MAX_PAGE_BYTES)
-                    .await?;
-                if batch.is_empty() {
-                    return Err(StoreError::Log(LogError::Gap));
-                }
-                for entry in batch {
-                    if entry.seq != stream_cursor {
-                        return Err(StoreError::Log(LogError::Gap));
-                    }
-                    sender
-                        .send(crate::framed::ReplaceChunk::Record(entry.bytes))
-                        .map_err(|_| StoreError::Log(LogError::Closed))?;
-                    stream_cursor = stream_cursor
-                        .checked_add(1)
-                        .ok_or(StoreError::Log(LogError::Exhausted))?;
-                }
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(error) = stream_result {
-            drop(
-                sender.send(crate::framed::ReplaceChunk::Abort(LogError::Io {
-                    during: "streaming the replacement",
-                    source: std::io::Error::other("compaction stream aborted"),
-                })),
-            );
-            drop(replace.await);
-            return Err(error);
-        }
-        sender
-            .send(crate::framed::ReplaceChunk::Done)
-            .map_err(|_| StoreError::Log(LogError::Closed))?;
-        drop(sender);
-        replace
-            .await
-            .map_err(|_| StoreError::Log(LogError::Closed))??;
+
+        // Pass 3: stream retained frames directly on disk inside the log writer
+        // thread, then publish `next_index` while still holding `_compact_guard`.
+        let records_retained = self.log.compact_prefix(new_first).await?;
         *lock(&self.index) = next_index;
 
         Ok(CompactionReport {
@@ -1083,22 +1029,4 @@ impl WalStore {
         }
         Ok(records)
     }
-}
-
-/// Whether the outcomes of one operation contradict each other.
-///
-/// This matches reconciliation: two statements of the same resolution way, or
-/// two settled resolutions that disagree, are conflict evidence that
-/// compaction must keep.
-fn terminal_outcomes_conflict(outcomes: &[(Option<Resolution>, Outcome)]) -> bool {
-    let mut ways = HashSet::new();
-    let repeated_way = outcomes.iter().any(|(way, _)| !ways.insert(*way));
-    let mut settled = outcomes
-        .iter()
-        .filter(|(way, outcome)| way.is_some() && *outcome != Outcome::Unknown)
-        .map(|(_, outcome)| *outcome);
-    let settled_differently = settled
-        .next()
-        .is_some_and(|first| settled.any(|other| other != first));
-    repeated_way || settled_differently
 }

@@ -62,10 +62,14 @@ class RequiredFuzzSmoke(unittest.TestCase):
         self.assertEqual(header, [
             "    name: cargo-fuzz (twelve parser targets)",
             "    runs-on: ubuntu-24.04",
-            "    timeout-minutes: 120",
+            "    timeout-minutes: 90",
             "    env:",
             "      SECONDS_PER_TARGET: ${{ inputs.seconds }}",
         ])
+        timeout_minutes = int(next(line for line in header if "timeout-minutes:" in line).split(":", 1)[1].strip())
+        # Weekly schedule runs each target for 300s sequentially; keep >=15 min
+        # headroom for toolchain installation, fuzz build, and per-target startup.
+        self.assertGreaterEqual(timeout_minutes * 60, len(TARGET_LIMITS) * 300 + 900)
         self.assertIn("  workflow_call:", code)
         self.assertIn("        required: true", code)
         self.assertIn("  group: fuzz-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}", code)

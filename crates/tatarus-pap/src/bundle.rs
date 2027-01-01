@@ -1212,15 +1212,6 @@ impl EngineBundleLoader {
         self.rejected_attempts
     }
 
-    /// Replaces the verification roots used for later candidate bundles.
-    ///
-    /// Version-guard and floor-record state stay in place so a trust-root
-    /// rotation can admit a bundle signed by the new keys without dropping
-    /// rollback protection.
-    pub fn replace_roots(&mut self, roots: TrustRoots) {
-        self.roots = roots;
-    }
-
     /// Parses, verifies, loads, and activates a DSSE policy bundle from raw JSON bytes.
     ///
     /// On ANY error (tampered signature, single signer, unknown `annotationSemantics`,
@@ -1260,9 +1251,29 @@ impl EngineBundleLoader {
         envelope: &Envelope,
         as_of: UnixMillis,
     ) -> Result<BundleVersion, BundleLoadError> {
-        match self.try_load_candidate(envelope, as_of) {
+        let roots = self.roots.clone();
+        self.apply_envelope_with_roots(envelope, &roots, as_of)
+    }
+
+    /// Verifies, loads, and activates a parsed DSSE [`Envelope`] under rotated
+    /// [`TrustRoots`], updating the loader's stored roots only after full
+    /// verification, floor-monotonicity, and version-guard persistence succeed.
+    ///
+    /// On ANY error, `self.roots`, `self.floor_anchor`, and `self.active` remain
+    /// untouched so the Engine keeps deciding under its last good bundle (`MODE-155`).
+    ///
+    /// # Errors
+    /// Returns [`BundleLoadError`] and retains the previous active bundle and roots on any failure.
+    pub fn apply_envelope_with_roots(
+        &mut self,
+        envelope: &Envelope,
+        roots: &TrustRoots,
+        as_of: UnixMillis,
+    ) -> Result<BundleVersion, BundleLoadError> {
+        match self.try_load_candidate_with_roots(envelope, roots, as_of) {
             Ok((candidate, written_anchor)) => {
                 let version = candidate.version;
+                self.roots = roots.clone();
                 if let Some(anchor) = written_anchor {
                     self.floor_anchor = Some(anchor);
                 }
@@ -1346,12 +1357,13 @@ impl EngineBundleLoader {
             .map_err(floor_io("floor record directory"))
     }
 
-    fn try_load_candidate(
+    fn try_load_candidate_with_roots(
         &self,
         envelope: &Envelope,
+        roots: &TrustRoots,
         as_of: UnixMillis,
     ) -> Result<(ActiveBundle, Option<FloorAnchor>), BundleLoadError> {
-        let (doc, verified) = verify_policy_bundle_envelope(envelope, &self.roots, as_of)?;
+        let (doc, verified) = verify_policy_bundle_envelope(envelope, roots, as_of)?;
 
         doc.check_trust_domain(&self.trust_domain)?;
         if doc.annotation_semantics != ANNOTATION_SEMANTICS {

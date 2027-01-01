@@ -33,11 +33,11 @@
 //! The feed holds no network code. A [`RecordSource`] over `GET /v1/wal/records` belongs to
 //! the host that owns the connection to the replica; a test scripts one.
 
-use tatarus_core::{OperationId, UnixMillis};
+use tatarus_core::{OperationId, Outcome, UnixMillis};
 use tatarus_trust::TrustRoots;
 use tatarus_wal::client::QuorumSet;
 use tatarus_wal::reconcile::VerifiedRecords;
-use tatarus_wal::record::WalRecord;
+use tatarus_wal::record::{WalRecord, Writer};
 use tatarus_wal::statement::DispatchIntent;
 use tatarus_wal::wire::ReadResponse;
 use tatarus_wal::{ReplicaSpec, WalAccess, WalProfile};
@@ -52,6 +52,40 @@ use tatarus_wal::reconcile::Attested;
 pub const MAX_PAGE_RECORDS: usize = tatarus_wal::store::MAX_PAGE_RECORDS;
 /// The page a feed reads unless told otherwise.
 pub const DEFAULT_PAGE_RECORDS: usize = 100;
+
+/// One cryptographically verified, grant-authorized WAL observation emitted by
+/// [`IntentFeed::apply_page_observed`] for safe durable cursor checkpointing (`TD3`).
+///
+/// Unverified records, unauthorized writers, `Outcome::Unknown`, contradicted
+/// outcomes, and pre-quorum outcomes are never emitted as terminal removals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifiedFeedObservation {
+    /// An authenticated dispatch intent accepted by (or pending quorum for) the
+    /// service at WAL `position`.
+    Intent {
+        /// Monotonic WAL position on this replica.
+        position: u64,
+        /// Operation identifier named by the intent.
+        operation: OperationId,
+        /// Call deadline from the verified intent statement.
+        deadline: UnixMillis,
+        /// Verified writer identity that dispatched the intent.
+        writer: Writer,
+    },
+    /// An authenticated, non-contradicted **terminal** outcome (`outcome != Outcome::Unknown`)
+    /// that reached quorum (or single-replica durability) at WAL `position`.
+    TerminalOutcome {
+        /// Monotonic WAL position on this replica.
+        position: u64,
+        /// Operation identifier resolved by the outcome.
+        operation: OperationId,
+        /// Verified writer identity that signed the outcome.
+        writer: Writer,
+        /// Whether this outcome is a human-resolver decision (which may legitimately
+        /// be signed by a different workload than the dispatching instance).
+        persons_decision: bool,
+    },
+}
 
 /// Where the feed reads records: a Receipt WAL replica, or in a test a script of pages.
 ///
@@ -177,24 +211,6 @@ impl IntentFeed {
         self.member.as_ref().map(|(peer, _)| peer)
     }
 
-    /// Trust roots this feed uses to verify record chains.
-    #[must_use]
-    pub const fn roots(&self) -> &TrustRoots {
-        &self.roots
-    }
-
-    /// Custody profile this feed requires of verified records.
-    #[must_use]
-    pub const fn profile(&self) -> WalProfile {
-        self.profile
-    }
-
-    /// Writer grants this feed applies after signature verification.
-    #[must_use]
-    pub const fn grants(&self) -> &WalAccess {
-        &self.grants
-    }
-
     /// Require the configured WAL custody profile on this feed alone.
     #[must_use]
     pub fn with_profile(mut self, profile: WalProfile) -> Self {
@@ -267,6 +283,23 @@ impl IntentFeed {
         service: &mut TokenService,
         now: UnixMillis,
     ) -> Result<FeedReport, FeedError> {
+        self.apply_page_observed(page, service, now)
+            .map(|(report, _)| report)
+    }
+
+    /// Like [`Self::apply_page`], also returning the cryptographically verified
+    /// intent and terminal-outcome observations accepted during this page so a
+    /// durable cursor store (`TD3`) advances only on authenticated records.
+    ///
+    /// # Errors
+    /// Returns [`FeedError::PageOutOfOrder`] when `page` is not in position order after the
+    /// cursor. The cursor did not move.
+    pub fn apply_page_observed(
+        &mut self,
+        page: ReadResponse,
+        service: &mut TokenService,
+        now: UnixMillis,
+    ) -> Result<(FeedReport, Vec<VerifiedFeedObservation>), FeedError> {
         if !in_position_order(self.cursor, &page) {
             return Err(FeedError::PageOutOfOrder);
         }
@@ -274,6 +307,7 @@ impl IntentFeed {
             records_read: page.records.len(),
             ..FeedReport::default()
         };
+        let mut observations = Vec::new();
         for wire in page.records {
             let verified = WalRecord::from_envelope(wire.envelope).and_then(|record| {
                 record.verify_with_chain_for(&wire.node_chain, &self.roots, now, self.profile)
@@ -303,12 +337,30 @@ impl IntentFeed {
                 match registration {
                     Ok(None) => {
                         report.pending_quorum = report.pending_quorum.saturating_add(1);
+                        observations.push(VerifiedFeedObservation::Intent {
+                            position: wire.position,
+                            operation: operation_of(intent),
+                            deadline: intent.statement().call_deadline,
+                            writer: intent.writer().clone(),
+                        });
                     }
                     Ok(Some(IntentRegistration::Stored)) => {
                         report.intents_stored = report.intents_stored.saturating_add(1);
+                        observations.push(VerifiedFeedObservation::Intent {
+                            position: wire.position,
+                            operation: operation_of(intent),
+                            deadline: intent.statement().call_deadline,
+                            writer: intent.writer().clone(),
+                        });
                     }
                     Ok(Some(IntentRegistration::AlreadyHeld)) => {
                         report.intents_already_held = report.intents_already_held.saturating_add(1);
+                        observations.push(VerifiedFeedObservation::Intent {
+                            position: wire.position,
+                            operation: operation_of(intent),
+                            deadline: intent.statement().call_deadline,
+                            writer: intent.writer().clone(),
+                        });
                     }
                     Ok(Some(IntentRegistration::Expired)) => {
                         report.intents_expired = report.intents_expired.saturating_add(1);
@@ -318,7 +370,7 @@ impl IntentFeed {
                         // next pull offers it again.
                         report.stopped = Some(operation);
                         report.next_after = self.cursor;
-                        return Ok(report);
+                        return Ok((report, observations));
                     }
                     Err(error) => report.intents_refused.push((operation_of(intent), error)),
                 }
@@ -330,14 +382,35 @@ impl IntentFeed {
                     }
                     None => Some(service.register_durable_outcome(outcome)),
                 };
+                let is_terminal = outcome.statement().outcome != Outcome::Unknown;
                 match registration {
                     None => report.pending_quorum = report.pending_quorum.saturating_add(1),
                     Some(OutcomeRegistration::Applied { .. }) => {
                         report.outcomes_applied = report.outcomes_applied.saturating_add(1);
+                        if is_terminal {
+                            observations.push(VerifiedFeedObservation::TerminalOutcome {
+                                position: wire.position,
+                                operation: outcome.statement().operation_id.clone(),
+                                writer: outcome.writer().clone(),
+                                persons_decision: outcome.statement().is_persons_decision(),
+                            });
+                        }
                     }
-                    Some(
-                        OutcomeRegistration::NoReservation | OutcomeRegistration::Contradicted,
-                    ) => {
+                    Some(OutcomeRegistration::NoReservation) => {
+                        report.outcomes_ignored = report.outcomes_ignored.saturating_add(1);
+                        // Read-only / non-cumulative calls hold no reservation in TokenService
+                        // yet still emit an authenticated terminal DispatchOutcome; emit it so
+                        // the cursor window can retire matching-writer live intents safely.
+                        if is_terminal {
+                            observations.push(VerifiedFeedObservation::TerminalOutcome {
+                                position: wire.position,
+                                operation: outcome.statement().operation_id.clone(),
+                                writer: outcome.writer().clone(),
+                                persons_decision: outcome.statement().is_persons_decision(),
+                            });
+                        }
+                    }
+                    Some(OutcomeRegistration::Contradicted) => {
                         report.outcomes_ignored = report.outcomes_ignored.saturating_add(1);
                     }
                 }
@@ -348,7 +421,7 @@ impl IntentFeed {
         self.cursor = self.cursor.max(page.next_after);
         report.next_after = self.cursor;
         report.caught_up = self.cursor >= page.last_position;
-        Ok(report)
+        Ok((report, observations))
     }
 }
 

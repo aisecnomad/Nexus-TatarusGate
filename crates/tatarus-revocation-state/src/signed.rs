@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use rustix::time::{ClockId, clock_gettime};
@@ -263,12 +263,14 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
     }
 
     /// Re-signs `retained_payloads` into a brand-new, owner-private (`0600`),
-    /// exclusively locked journal at `next_path`, syncs both the file and its
-    /// parent directory, and atomically switches this writer to the new
+    /// exclusively locked staging journal, syncs all retained records before
+    /// publishing `next_path` atomically without overwriting any existing file,
+    /// syncs the parent directory, and switches this writer to the new
     /// generation.
     ///
-    /// On any error before the final swap, the current journal and head remain
-    /// completely untouched and `next_path` is removed best-effort.
+    /// On any error before publication, the current journal and head remain
+    /// untouched, any existing file at `next_path` is untouched, and the
+    /// staging file is removed best-effort.
     pub(crate) fn roll_over_into(
         &mut self,
         next_path: &Path,
@@ -282,30 +284,33 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
             retained_payloads.len() <= self.limit,
             "retained records exceed journal capacity"
         );
-        ensure!(
-            !next_path.exists(),
-            "compacted revocation journal already exists"
-        );
-        let nonce = clock_gettime(ClockId::Realtime);
-        let mut temporary = next_path.as_os_str().to_os_string();
-        temporary.push(format!(".tmp.{}.{}", std::process::id(), nonce.tv_nsec));
-        let temporary = PathBuf::from(temporary);
+        let file_name = next_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("compacted revocation journal path has no valid file name")?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let temp_path = next_path.with_file_name(format!(
+            ".{file_name}.rollover.{}.{nonce}.tmp",
+            std::process::id()
+        ));
 
-        let mut published = false;
+        // Create staging file exclusively (O_CREAT | O_EXCL, 0600) so we never
+        // follow a symlink or expose a half-written journal at `next_path`.
+        let staged = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp_path)
+            .context("create compacted revocation journal staging file")?;
+        drop(staged);
+
         let build = (|| -> Result<(File, Head, Vec<Record<T>>)> {
-            // Write the complete generation to a sibling temporary file, then
-            // publish it with rename so a crash cannot leave a partial journal
-            // at the final path.
-            let mut next_file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)
-                .context("create compacted revocation journal")?;
+            let mut next_file = local_file::open_journal(&temp_path, false)?;
             next_file
                 .try_lock()
-                .context("compacted journal already in use")?;
+                .context("compacted journal staging file already in use")?;
             let mut next_head = Head::default();
             let mut next_records = Vec::with_capacity(retained_payloads.len());
             for payload in retained_payloads {
@@ -345,17 +350,16 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
             next_file
                 .sync_all()
                 .context("sync compacted revocation journal")?;
-            // NOREPLACE refuses to overwrite a journal another rollover published.
-            rustix::fs::renameat_with(
-                rustix::fs::CWD,
-                &temporary,
-                rustix::fs::CWD,
-                next_path,
-                rustix::fs::RenameFlags::NOREPLACE,
-            )
-            .context("publish compacted revocation journal")?;
-            published = true;
-            local_file::sync_parent(next_path)?;
+            // Publish atomically without clobbering any existing file at `next_path`.
+            fs::hard_link(&temp_path, next_path).context("publish compacted revocation journal")?;
+            if let Err(error) = fs::remove_file(&temp_path) {
+                drop(fs::remove_file(next_path));
+                return Err(error).context("remove compacted revocation journal staging link");
+            }
+            if let Err(error) = local_file::sync_parent(next_path) {
+                drop(fs::remove_file(next_path));
+                return Err(error);
+            }
             Ok((next_file, next_head, next_records))
         })();
 
@@ -366,10 +370,7 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
                 Ok((previous_head, next_records))
             }
             Err(error) => {
-                drop(fs::remove_file(&temporary));
-                // After publication the generation is durable. Deleting it
-                // would destroy a complete journal that recovery may select.
-                let _ = published;
+                drop(fs::remove_file(&temp_path));
                 Err(error)
             }
         }

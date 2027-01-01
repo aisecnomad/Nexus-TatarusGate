@@ -716,11 +716,14 @@ impl<X: ExchangeSource> Deployment<X> {
         }
         let count = trust.working_certificates.len();
         let next = Arc::new(trust);
-        if let Some(staged_policy) = &policy {
+        let installed_meta = if let Some(staged_policy) = &policy {
             inputs
-                .commit_policy(staged_policy, &next.roots, now)
+                .commit_policy_guard(staged_policy, now)
                 .map_err(|err| DeploymentError::PolicyCommit(Box::new(err)))?;
-        }
+            Some(staged_policy.installed_meta())
+        } else {
+            None
+        };
         inputs
             .commit_registry(&next.registry)
             .map_err(|err| DeploymentError::RegistryCommit(Box::new(err)))?;
@@ -732,6 +735,9 @@ impl<X: ExchangeSource> Deployment<X> {
             ),
             None => None,
         };
+        if let Some((digest, version, schema)) = installed_meta {
+            inputs.mark_policy_installed(digest, version, schema);
+        }
         if let Some(bindings) = bindings {
             bindings.publish();
         }

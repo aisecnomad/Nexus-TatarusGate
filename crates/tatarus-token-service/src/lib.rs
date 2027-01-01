@@ -45,7 +45,7 @@ pub use entry_file::{
 };
 pub use intent_feed::{
     DEFAULT_PAGE_RECORDS, FeedError, FeedReport, FeedUnavailable, IntentFeed, MAX_PAGE_RECORDS,
-    RecordSource,
+    RecordSource, VerifiedFeedObservation,
 };
 pub use service::{
     ADVISORY_LABEL_MAX, CumulativeCharge, ENDED_SESSION_RETENTION, EdgeSession, ExchangeCaller,
