@@ -130,7 +130,12 @@ ssh-keygen -Y sign -n binary-rebuild-v1@tatarusgate -f "$BUILDER_SIGNER" "$OUT/b
 
 Keep the resulting `builder.sig` in `PROOFS`. Provision `TRUST` independently
 with `builder.pub`, `maintainer-1.pub` and `maintainer-2.pub`, each a dedicated
-OpenSSH Ed25519 key. Never read these pins from the artifact bundle. Check
+OpenSSH Ed25519 key. For production, the two maintainer keys are FIDO2
+hardware keys provisioned with `ssh-keygen -t ed25519-sk -O resident
+-O verify-required`, so their private halves never exist as files; the
+[release-authorization checks](verify-release-distribution.md#establish-trust-independently)
+refuse file-backed maintainer keys under hardware custody. Never read these
+pins from the artifact bundle. Check
 that the two reviewers are different people. For production, confirm that
 the independent builder has separate administrators. A test-environment
 review may use a second clean build under the same administrator, with

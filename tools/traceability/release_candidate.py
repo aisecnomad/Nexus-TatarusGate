@@ -52,11 +52,18 @@ def inventory(directory: Path, tag: str, commit: str) -> dict:
     }
 
 
-def verify_role(role: str, trusted: Path, proofs: Path, record: bytes, namespace: str) -> bytes:
+def verify_role(role: str, trusted: Path, proofs: Path, record: bytes, namespace: str,
+                hardware: bool = False) -> bytes:
+    """Verify one role's detached signature against its dedicated trusted key.
+
+    With ``hardware`` the trusted key must be the FIDO2 form, so the release
+    authorization roles can refuse a key that is not held by an authenticator.
+    """
     with TemporaryDirectory() as tmp:
         try:
             return rebuild.verify_detached(
-                trusted / f"{role}.pub", proofs / f"{role}.sig", Path(tmp), record, namespace
+                trusted / f"{role}.pub", proofs / f"{role}.sig", Path(tmp), record, namespace,
+                hardware=hardware,
             )
         except ValueError as error:
             raise ValueError(f"{role} signature check failed") from error

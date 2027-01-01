@@ -86,6 +86,7 @@ class Distribution(unittest.TestCase):
             binaries=self.root / "binaries", attachments=self.root / "attachments",
             trust=self.root / "trust", proofs=self.root / "proofs", action="review",
             tag="v1.2.3", deployment=self.root / "deployment", environment="test",
+            custody="rehearsal",
         )
         for path in (self.args.binaries, self.args.attachments, self.args.trust,
                      self.args.proofs, self.args.proofs / "distribution"):
@@ -276,6 +277,21 @@ class Distribution(unittest.TestCase):
             self.sign("maintainer-2", record, dist.NAMESPACE, key=role)
             with self.assertRaisesRegex(ValueError, "distinct"):
                 dist.check(self.args)
+
+    def test_hardware_custody_refuses_file_backed_reviewer_keys(self):
+        # The rehearsal signs with file-backed Ed25519 keys. A customer or
+        # maintainer verifying under `--custody hardware` must refuse them.
+        self.approve()
+        self.args.custody = "hardware"
+        with self.assertRaises(ValueError) as refused:
+            dist.check(self.args)
+        self.assertRegex(str(refused.exception), "maintainer-1 signature check failed")
+        self.assertIsNotNone(refused.exception.__cause__)
+        self.assertIn("hardware-held FIDO2", str(refused.exception.__cause__))
+        self.args.custody = "rehearsal"
+        checked = json.loads(dist.check(self.args))
+        self.assertEqual(checked["custody"], "rehearsal")
+        self.assertEqual(checked["gate"], "signed-binary-distribution-only")
 
     def test_external_refusals_and_unpinned_verifier_stop_review(self):
         for self.fail in ("pinned SLSA", "SLSA verification", "Sigstore verification for " + self.name + ".cdx",

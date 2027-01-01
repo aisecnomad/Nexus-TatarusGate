@@ -152,7 +152,8 @@ def authorize_services(args: argparse.Namespace) -> bytes:
         keys = {candidate.verify_role("builder", args.trust, staged, candidate.encode(build),
                                       candidate.BUILD)}
         for role in REVIEWERS:
-            keys.add(candidate.verify_role(role, args.trust, inputs, record, NAMESPACE))
+            keys.add(candidate.verify_role(role, args.trust, inputs, record, NAMESPACE,
+                                           hardware=args.custody == "hardware"))
         if len(keys) != 3:
             raise ValueError("builder and signing reviewers must be distinct")
         matrix = []
@@ -224,6 +225,12 @@ def main() -> int:
             sub.add_argument("--request-sha256", required=True)
         if name == "authorize":
             sub.add_argument("--input-commit", required=True)
+            # Release authorization: `hardware` refuses a reviewer key that is
+            # not held by a FIDO2 authenticator. The default `rehearsal`
+            # accepts the file-backed keys the offline drills use, so the
+            # rehearsal stays reproducible without a token.
+            sub.add_argument("--custody", choices=("rehearsal", "hardware"),
+                             default="rehearsal")
     args = parser.parse_args()
     try:
         sys.stdout.buffer.write(args.fn(args))

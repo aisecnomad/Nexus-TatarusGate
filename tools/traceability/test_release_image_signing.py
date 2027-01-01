@@ -95,7 +95,7 @@ class ContainerApproval(unittest.TestCase):
         self.case_args = argparse.Namespace(
             commit=args.commit, tag=args.tag, input_commit=self.commit_inputs(), binaries=args.binaries,
             images=self.images, output=args.output, trust=args.trust, request_sha256=package.sha(record),
-            service_request_sha256=package.sha(case.request),
+            service_request_sha256=package.sha(case.request), custody="rehearsal",
         )
         self.enterContext(patch.dict(os.environ, {
             "GITHUB_WORKFLOW_REF": f"{case.event['GITHUB_REPOSITORY']}/{img.CONTAINER_WORKFLOW_ENTRY}@refs/tags/{args.tag}",
@@ -193,10 +193,11 @@ class ContainerApproval(unittest.TestCase):
 
         self.enterContext(patch.object(img.rebuild, "run", side_effect=run))
 
-        def verify(proofs=None):
+        def verify(proofs=None, hardware=False):
             return img.verify_signed_archives(
                 reviewed / "images", signatures, args.trust, tag=args.tag, commit=args.commit,
                 approved=reviewed / img.REQUEST, request_sha256=args.request_sha256, proofs=proofs,
+                hardware=hardware,
             )
 
         result = verify()
@@ -208,6 +209,13 @@ class ContainerApproval(unittest.TestCase):
         for role in ("builder", "maintainer-1", "maintainer-2"):
             self.sign(role, proofs, candidate.encode(result["distribution"]), img.IMAGE_REVIEW_NAMESPACE)
         self.assertTrue(verify(proofs)["multi_party_verified"])
+        # The rehearsal's file-backed reviewer keys are refused under
+        # hardware custody, before any signature is accepted.
+        with self.assertRaises(ValueError) as refused:
+            verify(proofs, hardware=True)
+        self.assertRegex(str(refused.exception), "maintainer-1 signature check failed")
+        self.assertIsNotNone(refused.exception.__cause__)
+        self.assertIn("hardware-held FIDO2", str(refused.exception.__cause__))
         (args.trust / "maintainer-2.pub").write_bytes((args.trust / "builder.pub").read_bytes())
         (proofs / "maintainer-2.sig").write_bytes((proofs / "builder.sig").read_bytes())
         with self.assertRaisesRegex(ValueError, "distinct"):
@@ -224,6 +232,16 @@ class ContainerApproval(unittest.TestCase):
         args.input_commit = self.commit_inputs()
         with self.assertRaisesRegex(ValueError, "maintainer-2 signature"):
             img.authorize(args)
+        self.assertFalse((args.output / "reviewed").exists())
+
+    def test_hardware_custody_refuses_a_file_backed_reviewer_key(self):
+        args = self.case_args
+        args.custody = "hardware"
+        with self.assertRaises(ValueError) as refused:
+            img.authorize(args)
+        self.assertRegex(str(refused.exception), "maintainer-1 signature check failed")
+        self.assertIsNotNone(refused.exception.__cause__)
+        self.assertIn("hardware-held FIDO2", str(refused.exception.__cause__))
         self.assertFalse((args.output / "reviewed").exists())
 
     def test_wrong_tag_context_service_digest_or_image_stops_before_signing(self):

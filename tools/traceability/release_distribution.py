@@ -172,13 +172,14 @@ def check(args: argparse.Namespace) -> bytes:
         return record
     keys = {builder}
     for role in ("maintainer-1", "maintainer-2"):
-        key = candidate.verify_role(role, args.trust, args.proofs / "distribution", record, NAMESPACE)
+        key = candidate.verify_role(role, args.trust, args.proofs / "distribution", record,
+                                    NAMESPACE, hardware=args.custody == "hardware")
         if key in keys:
             raise ValueError("builder and distribution reviewer keys must all be distinct")
         keys.add(key)
     return candidate.encode({
         "gate": "signed-binary-distribution-only", "record_sha256": hashlib.sha256(record).hexdigest(),
-        "distribution": json.loads(record),
+        "custody": args.custody, "distribution": json.loads(record),
     })
 
 
@@ -197,6 +198,13 @@ def main() -> int:
             sub.add_argument("--environment", required=True)
         else:
             sub.add_argument("--review-sha256", required=True)
+            # Customer-side verification: `hardware` refuses a reviewer key
+            # that is not held by a FIDO2 authenticator, matching the
+            # maintainer-side `authorize --custody hardware`. The default
+            # `rehearsal` accepts the file-backed keys the offline drills use
+            # and says so in the `custody` field of the returned record.
+            sub.add_argument("--custody", choices=("rehearsal", "hardware"),
+                             default="rehearsal")
     try:
         sys.stdout.buffer.write(check(parser.parse_args()))
     except (OSError, ValueError) as error:

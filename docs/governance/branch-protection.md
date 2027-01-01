@@ -6,7 +6,13 @@ What the repository's rulesets enforce and what they do not. Rulesets are owner 
 
 The GitHub API returned two active rulesets on 13 December 2026. A fresh
 read of [the main ruleset](https://github.com/aisecnomad/Nexus-TatarusGate/rules/28669761)
-on 1 January 2027 confirmed the review requirement was still pending.
+on 1 January 2027 confirmed the review requirement was still pending. A
+same-day run of `tools/governance/apply-review-gate.sh --check` reported
+exactly two remaining gaps: `required_approving_review_count` is 0 (expected 1)
+and `require_last_push_approval` is false (expected true). The write invitation
+to the second maintainer (`Immanueldahunsi`, sent 19 December 2026) has since
+expired unaccepted, so it must be resent before the roster precondition for
+enabling the gate can be reconfirmed.
 
 ### Ruleset `main` (28669761), applied 2026-12-07
 
