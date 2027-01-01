@@ -22,6 +22,23 @@ timeout, build failure or cancelled job fails the required aggregate; crash
 artifacts are retained for seven days. These short runs catch regressions but do
 not establish exhaustive parser coverage or replace sustained fuzzing.
 
+## Provenance Generator Status
+
+The [provenance workflow](../.github/workflows/slsa-provenance.yml) produces its
+source-archive attestation with the reusable `slsa-framework/slsa-github-generator`
+workflow referenced at tag `v2.1.0`. The generator accepts only a `vX.Y.Z` tag
+reference and rejects a commit-SHA pin, so the Scorecard `Pinned-Dependencies`
+alerts on those tag refs are an accepted structural limitation rather than a
+missing pin; the two code-scanning alerts are dismissed as won't-fix on that
+tested basis. The SLSA project deprecated the generator on 9 December 2026
+([announcement](https://openssf.org/blog/2026/12/09/the-next-chapter-what-comes-after-slsa-github-generator-and-slsa-verifier/)).
+Existing attestations stay valid and the reusable workflow keeps running, but
+the migration path is to replace it with the attester's reusable workflow from
+`slsa-framework/actions`, which attests the artifacts the existing build jobs
+already upload. Adopt that successor before cutting the next release tag; the
+`release.lock` builder identity and the independent rebuild procedure must be
+updated in the same reviewed change.
+
 ## Measured Latency Requirements
 
 Release gates once the 8-vCPU reference rig is available:
