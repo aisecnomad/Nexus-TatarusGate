@@ -474,6 +474,7 @@ impl UdsBackend {
                     ClientError::AfterSend(_) if write => BackendError::OutcomeUnknown,
                     ClientError::AfterSend(_)
                     | ClientError::InvalidRequest(_)
+                    | ClientError::AddressDenied { .. }
                     | ClientError::Connect(_)
                     | ClientError::Handshake(_)
                     | ClientError::IdentityMismatch(_)

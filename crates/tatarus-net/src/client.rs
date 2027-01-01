@@ -39,6 +39,7 @@ use tokio::time::Instant;
 use tokio::time::error::Elapsed;
 
 use crate::identity::IdentitySource;
+use crate::ip_policy::IpPolicy;
 use crate::peer::{PeerIdentity, PeerIdentityError};
 use crate::tls::{
     ExpectedServer, HandshakeError, Protocol, TlsConfigError, client_config, client_protocol,
@@ -215,6 +216,13 @@ pub enum ClientError {
     /// Nothing was sent: the request is not one this client sends.
     #[error("the request cannot be sent")]
     InvalidRequest(#[source] InvalidRequest),
+    /// Nothing was sent: DNS resolution returned no addresses or an IP denied by
+    /// the client's connect-time [`IpPolicy`] (SSRF / DNS-rebinding defense, `R1`).
+    #[error("resolved destination address denied by connect-time IP policy ({policy:?})")]
+    AddressDenied {
+        /// The active policy that refused the resolved address.
+        policy: IpPolicy,
+    },
     /// Nothing was sent: no connection to the address could be made.
     #[error("could not connect to the destination")]
     Connect(#[source] io::Error),
@@ -250,6 +258,7 @@ impl ClientError {
     pub fn outcome(&self) -> Outcome {
         match self {
             Self::InvalidRequest(_)
+            | Self::AddressDenied { .. }
             | Self::Connect(_)
             | Self::Handshake(_)
             | Self::IdentityMismatch(_)
@@ -481,6 +490,7 @@ impl Slot {
 
 struct Inner {
     source: Arc<IdentitySource>,
+    ip_policy: IpPolicy,
     pool: Mutex<HashMap<Destination, Slot>>,
     /// The generation the pool was last swept for. Locked before `pool`.
     swept: Mutex<Generation>,
@@ -745,18 +755,35 @@ pub struct Client {
 }
 
 impl Client {
-    /// A client that presents the current identity of `source` and verifies
-    /// servers against its current trust bundle.
+    /// A client that presents the current identity of `source`, verifies
+    /// servers against its current trust bundle, and enforces
+    /// [`IpPolicy::ClusterAndLoopback`] at connect time (blocking cloud
+    /// metadata, link-local, unspecified, multicast, broadcast, and IPv6
+    /// tunnel/translator SSRF targets before dialling).
     #[must_use]
     pub fn new(source: Arc<IdentitySource>) -> Self {
+        Self::with_ip_policy(source, IpPolicy::ClusterAndLoopback)
+    }
+
+    /// Like [`Client::new`], enforcing an explicit connect-time [`IpPolicy`] on
+    /// every resolved destination IP before dialling (`R1`, `DEP-035`).
+    #[must_use]
+    pub fn with_ip_policy(source: Arc<IdentitySource>, ip_policy: IpPolicy) -> Self {
         let swept = Mutex::new(Generation::of(&source));
         Self {
             inner: Arc::new(Inner {
                 source,
+                ip_policy,
                 pool: Mutex::new(HashMap::new()),
                 swept,
             }),
         }
+    }
+
+    /// The connect-time [`IpPolicy`] enforced on every resolved destination address.
+    #[must_use]
+    pub fn ip_policy(&self) -> IpPolicy {
+        self.inner.ip_policy
     }
 
     /// Sends `request` to `destination` and returns the response head with
@@ -871,8 +898,24 @@ impl Client {
             anchor_not_after,
         } = Generation::of(source);
         let address = &destination.address;
+        let ip_policy = self.inner.ip_policy;
         let setup = async {
-            let tcp = TcpStream::connect((address.host(), address.port()))
+            // Resolve ONCE and validate EVERY returned IP before opening a TCP
+            // socket, eliminating DNS-rebinding TOCTOU and multi-record split-horizon
+            // SSRF bypasses (`R1`, `DEP-035`).
+            let resolved: Vec<SocketAddr> =
+                tokio::net::lookup_host((address.host(), address.port()))
+                    .await
+                    .map_err(ClientError::Connect)?
+                    .collect();
+            if resolved.is_empty()
+                || !resolved
+                    .iter()
+                    .all(|socket_addr| ip_policy.allows(socket_addr.ip()))
+            {
+                return Err(ClientError::AddressDenied { policy: ip_policy });
+            }
+            let tcp = TcpStream::connect(resolved.as_slice())
                 .await
                 .map_err(ClientError::Connect)?;
             if let Err(error) = tcp.set_nodelay(true) {
@@ -1153,6 +1196,9 @@ mod tests {
     fn only_a_failure_after_the_request_was_handed_over_is_unknown() {
         let nothing_sent = [
             ClientError::InvalidRequest(InvalidRequest::Scheme),
+            ClientError::AddressDenied {
+                policy: IpPolicy::PublicOnly,
+            },
             ClientError::Connect(io::Error::from(io::ErrorKind::ConnectionRefused)),
             ClientError::Handshake(HandshakeError::NoCertificate),
             ClientError::IdentityMismatch(PeerIdentityError::UnexpectedServer),
@@ -1263,6 +1309,7 @@ mod tests {
         let gen1 = Generation::of(&source);
         let inner = Inner {
             source: source.clone(),
+            ip_policy: IpPolicy::ClusterAndLoopback,
             pool: Mutex::new(HashMap::new()),
             swept: Mutex::new(gen1),
         };

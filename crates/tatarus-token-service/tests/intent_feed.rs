@@ -394,3 +394,67 @@ fn an_empty_page_may_still_move_the_cursor_to_where_the_replica_says() {
     assert!(report.caught_up);
     assert_eq!(t.feed.cursor(), 7);
 }
+
+#[test]
+fn apply_page_observed_emits_only_authenticated_intents_and_terminal_outcomes() {
+    use tatarus_token_service::VerifiedFeedObservation;
+
+    let mut t = Feed::new();
+    let intent_rec = t.intent(1, at(60), 1);
+
+    let outcome_wire = |outcome: Outcome, position: u64| {
+        t.wal.wire(
+            &engine(),
+            &Statement::Outcome(DispatchOutcome {
+                operation_id: op(1),
+                node: engine(),
+                time: at(61),
+                outcome,
+                backend_reference: None,
+                response_withheld: false,
+                resolved_by: None,
+            }),
+            position,
+        )
+    };
+
+    // 1. Forged/unverified outcome (corrupted signature) must emit ZERO observations.
+    let mut forged = outcome_wire(Outcome::Committed, 2);
+    forged.envelope.signatures[0].sig[0] ^= 0xff;
+
+    // 2. Authenticated Outcome::Unknown (non-terminal) must emit ZERO TerminalOutcome observations.
+    let unknown = outcome_wire(Outcome::Unknown, 3);
+
+    // 3. Authenticated terminal Outcome::Committed MUST emit VerifiedFeedObservation::TerminalOutcome.
+    let committed = outcome_wire(Outcome::Committed, 4);
+
+    let page = ReadResponse {
+        records: vec![intent_rec, forged, unknown, committed],
+        next_after: 4,
+        last_position: 4,
+    };
+    let (report, observations) = t
+        .feed
+        .apply_page_observed(page, &mut t.svc, at(61))
+        .unwrap();
+    assert_eq!(report.intents_stored, 1);
+    assert_eq!(report.records_unverified, 1);
+    assert_eq!(observations.len(), 2);
+    assert!(matches!(
+        &observations[0],
+        VerifiedFeedObservation::Intent {
+            position: 1,
+            operation,
+            ..
+        } if *operation == op(1)
+    ));
+    assert!(matches!(
+        &observations[1],
+        VerifiedFeedObservation::TerminalOutcome {
+            position: 4,
+            operation,
+            persons_decision: false,
+            ..
+        } if *operation == op(1)
+    ));
+}

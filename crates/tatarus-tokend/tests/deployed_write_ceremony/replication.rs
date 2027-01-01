@@ -265,6 +265,7 @@ async fn with_failed_member(failed: usize) {
                 intent_digest: Some(digest),
             }),
             canonical_request: None,
+            egress: None,
         };
         send_mtls_json(
             &client,

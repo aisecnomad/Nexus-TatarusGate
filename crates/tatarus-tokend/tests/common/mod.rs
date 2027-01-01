@@ -899,6 +899,7 @@ pub(crate) fn exchange_body(subject_token: String, actor: Option<ActorBody>) -> 
         operation: None,
         canonical_request: None,
         actor,
+        egress: None,
     }
 }
 

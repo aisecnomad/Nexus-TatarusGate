@@ -2236,6 +2236,7 @@ async fn hosted_desk_in_process_handoff_redeems_at_exchange_and_writes_durable_a
             intent_digest: Some(intent_digest),
         }),
         canonical_request: Some(b64url_encode(canonical_request)),
+        egress: None,
     };
     let (status, body) = send_mtls_json(
         &gateway_client,
