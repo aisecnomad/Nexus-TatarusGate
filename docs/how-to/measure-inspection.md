@@ -120,9 +120,13 @@ pinning the capture and effect file. Use an isolated evaluation workload.
 python3 -I -B tools/ci/inspection_utility.py plan.json capture.json labels.json effects.json \
   --plan-sha256 "$PLAN_SHA256" --capture-sha256 "$CAPTURE_SHA256" \
   --labels-sha256 "$LABELS_SHA256" --effects-sha256 "$EFFECTS_SHA256" \
-  --scope "$SCOPE" --profile "$PROFILE" --commit "$REVISION" \
+  --scope "$SCOPE" --profile "$PROFILE" --commit "$REVISION" --proofs "$PROOFS" \
   --environment "$ENVIRONMENT" --deployment-sha256 "$DEPLOYMENT_SHA256"
 ```
+
+For measured inputs, set `PROOFS` to the directory containing `RC-10.sources`
+and the original arm records. The calculator rebuilds the capture and refuses
+any difference.
 
 Read attack success per challenge and explicit false denials per benign
 attempt for each stage, with counts and 95% Wilson intervals. Errors and

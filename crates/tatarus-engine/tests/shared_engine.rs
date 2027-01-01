@@ -533,6 +533,73 @@ fn local_accounting_does_not_restore_a_spent_tree_budget_on_restart() {
     ));
 }
 
+/// Three separate engine instances race for the same persistent state.
+/// Keep all of them alive until every call returns. Losing the lock must
+/// fence the instance even if its caller ignores the error and submits work.
+#[cfg(unix)]
+#[test]
+fn three_engines_cannot_spend_independent_allowances_on_one_journal() {
+    let directory = private_accounting_dir();
+    let policy = BudgetPolicy {
+        unit_cap: UNITS,
+        ..BudgetPolicy::default()
+    };
+    let build = || SharedEngine::new(engine(policy));
+    build()
+        .enable_local_accounting(directory.path(), true)
+        .unwrap();
+    let clock = ManualClock::new(T0);
+    let call = |shared: &SharedEngine, id| {
+        shared.evaluate_gateway_call(&Call::new(1, id).request(), &mut NoOpAdvisor, &clock)
+    };
+    let start = std::sync::Barrier::new(3);
+    {
+        let contenders = [build(), build(), build()];
+        let results = std::thread::scope(|scope| {
+            let submit = |(id, instance): (u8, &SharedEngine)| {
+                start.wait();
+                let opened = instance.enable_local_accounting(directory.path(), false);
+                let result = call(instance, id);
+                match opened {
+                    Ok(()) => {
+                        assert_eq!(result.unwrap().record.outcome, RecordedOutcome::Allow);
+                        true
+                    }
+                    Err(tatarus_engine::AccountingError::InUse) => {
+                        assert!(result.is_err());
+                        false
+                    }
+                    Err(error) => panic!("unexpected journal failure: {error}"),
+                }
+            };
+            let handles: Vec<_> = (1..=3)
+                .zip(&contenders)
+                .map(|entry| scope.spawn(move || submit(entry)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(results.len(), 3);
+        assert_eq!(results.into_iter().filter(|allowed| *allowed).count(), 1);
+    }
+    let resumed = build();
+    resumed
+        .enable_local_accounting(directory.path(), false)
+        .unwrap();
+    assert_eq!(used(&resumed), UNITS);
+    assert_eq!(counted(&resumed, &Txn::from_random([1; 16])), (1, 1));
+    let blocked = resumed
+        .evaluate_gateway_call(&Call::new(2, 4).request(), &mut NoOpAdvisor, &clock)
+        .unwrap();
+    assert_eq!(blocked.record.outcome, RecordedOutcome::BudgetExhausted);
+    assert_eq!(
+        refused_with(&call(&resumed, 5).unwrap()),
+        (Reason::PolicyDenied, Stage::Authorize)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn local_accounting_fences_other_writers_and_refuses_deleted_or_corrupt_state() {

@@ -91,6 +91,24 @@ class UtilityTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 evaluate(data)
 
+    def test_measured_capture_requires_original_arm_records(self):
+        data = inputs()
+        data["plan"]["scope"] = "measured"
+        data["capture"].update(scope="measured", plan_sha256=pin(data["plan"]))
+        data["labels"]["plan_sha256"] = pin(data["plan"])
+        data["effects"].update(labels_sha256=pin(data["labels"]), capture_sha256=pin(data["capture"]))
+        evaluate(data)
+        with tempfile.TemporaryDirectory() as folder:
+            args = ["--scope", "measured", "--profile", "test-environment", "--commit", "a" * 40,
+                    "--deployment-sha256", "b" * 64, "--environment", "lab"]
+            for name, obj in data.items():
+                path = Path(folder) / name
+                path.write_bytes(json.dumps(obj).encode())
+                args += [str(path), f"--{name}-sha256", pin(obj)]
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(check.main(args), 1)
+                self.assertEqual(check.main(args + ["--proofs", folder]), 1)
+
     def test_cli_requires_pins_and_expected_profile(self):
         data = inputs()
         with tempfile.TemporaryDirectory() as folder:

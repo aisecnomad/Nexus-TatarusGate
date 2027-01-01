@@ -266,6 +266,23 @@ def outages(runs, adapters):
                 f"RC-10 shows too few calls served without {name}")
 
 
+def verify_route_sources(plan, pin, data, proofs):
+    """Rebuild the comparison from the monitored arms before using measured results."""
+    require(data["schema"] == route_latency.WITNESSED_CAPTURE, "qualification needs the observed route sources")
+    sources_pin = data["sources_sha256"]
+    sources_path = proofs / "RC-10.sources"
+    sources, _ = document(sources_path, sources_pin)
+    require(isinstance(sources, dict), "missing route inventory")
+    if sources.get("schema") == "tatarus.route-arms.v2":
+        import collect_route_latency
+        rebuilt = collect_route_latency.assemble(plan, pin, sources_path, sources_pin)
+    else:
+        # The caller recorder uses the caller's monotonic clock domain.
+        from route_capture import assemble
+        rebuilt, _ = assemble(plan, pin, sources, proofs, windows_sha256=sources_pin)
+    require(rebuilt == data, "route capture differs from the monitored arm records")
+
+
 def observations(claim, data, candidate, proofs, series, qualification,
                  deployment=None, image_inventory=None, final_nodes=None, final_pods=None):
     if claim == "RC-1":
@@ -329,19 +346,7 @@ def observations(claim, data, candidate, proofs, series, qualification,
         report = route_latency.compare(plan, data, pin)
         require(all(not run["budget_failures"] for run in report["runs"].values()),
                 "route observations exceed the reviewed budgets")
-        require(data["schema"] == route_latency.WITNESSED_CAPTURE, "qualification needs the observed route sources")
-        sources_pin = data["sources_sha256"]
-        sources_path = proofs / "RC-10.sources"
-        sources, _ = document(sources_path, sources_pin)
-        require(isinstance(sources, dict), "missing route inventory")
-        if sources.get("schema") == "tatarus.route-arms.v2":
-            import collect_route_latency
-            rebuilt = collect_route_latency.assemble(plan, pin, sources_path, sources_pin)
-        else:
-            # The caller recorder uses the caller's monotonic clock domain.
-            from route_capture import assemble
-            rebuilt, _ = assemble(plan, pin, sources, proofs, windows_sha256=sources_pin)
-        require(rebuilt == data, "route capture differs from the monitored arm records")
+        verify_route_sources(plan, pin, data, proofs)
         return report["runs"]
     else:
         raise ValueError("unknown claim")

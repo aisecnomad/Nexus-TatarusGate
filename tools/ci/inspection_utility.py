@@ -92,6 +92,7 @@ def main(argv=None):
     for name in names:
         parser.add_argument(name, type=Path)
         parser.add_argument(f"--{name}-sha256", required=True)
+    parser.add_argument("--proofs", type=Path, help="directory with RC-10.sources and observed arms")
     parser.add_argument("--commit", required=True)
     parser.add_argument("--deployment-sha256", required=True)
     parser.add_argument("--environment", required=True)
@@ -109,6 +110,10 @@ def main(argv=None):
                 and plan.get("scope") == args.scope and plan.get("profile") == args.profile,
                 "wrong candidate, profile or scope")
         report = compare(**data, pins=pins)
+        if args.scope == "measured":
+            require(args.proofs is not None, "missing source directory")
+            from qualify_1a import verify_route_sources
+            verify_route_sources(plan, pins["plan"], data["capture"], args.proofs)
     except (ValueError, RecursionError, OSError):
         print("Refused inspection evidence. Check pins, scope, coverage and adjudication.", file=sys.stderr)
         return 1
