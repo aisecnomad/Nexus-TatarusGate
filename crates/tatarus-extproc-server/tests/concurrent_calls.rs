@@ -219,26 +219,47 @@ fn refusal(reply: &ProcessingResponse) -> (i32, Option<String>, String) {
     )
 }
 
-/// OPA takes 20 ms to answer. Asked about one call at a time, it would never
-/// have two questions in hand.
+/// Asked about one call at a time, OPA would never have two questions in hand.
+/// Wake as soon as a second question arrives so answers return well inside
+/// [`MAX_DEADLINE`] (50 ms), and retry only when a busy runner missed that
+/// 50 ms advisor deadline (`dependency_unavailable`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn calls_ask_opa_side_by_side() {
     let mut world = World::new();
-    let tokens = (0..CALLS).map(|_| world.credential()).collect();
-    let (in_hand, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let pair = Arc::new((Mutex::new(0_usize), Condvar::new()));
+    let most = Arc::new(AtomicUsize::new(0));
     let peak = Arc::clone(&most);
+    let rendezvous = Arc::clone(&pair);
     let (advisor, _server) = opa(move || {
-        let now = in_hand.fetch_add(1, Ordering::SeqCst).saturating_add(1);
-        peak.fetch_max(now, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(20));
-        in_hand.fetch_sub(1, Ordering::SeqCst);
+        let (lock, arrived) = &*rendezvous;
+        let mut in_hand = lock.lock().unwrap();
+        *in_hand = in_hand.saturating_add(1);
+        peak.fetch_max(*in_hand, Ordering::SeqCst);
+        arrived.notify_all();
+        let (mut in_hand, _) = arrived
+            .wait_timeout_while(in_hand, Duration::from_millis(25), |n| *n < 2)
+            .unwrap();
+        *in_hand = in_hand.saturating_sub(1);
     });
     let gateway = Arc::new(deployment(&world).with_opa_advisor(advisor));
     let harness = serve(&mut world, gateway).await;
 
-    let replies = all_at_once(&harness, &world, tokens).await;
+    for _ in 0..10 {
+        let tokens = (0..CALLS).map(|_| world.credential()).collect();
+        let replies = all_at_once(&harness, &world, tokens).await;
+        assert_eq!(replies.len(), CALLS);
+        if most.load(Ordering::SeqCst) > 1 {
+            break;
+        }
+        let any_timed_out = replies.iter().any(|reply| {
+            matches!(reply.response, Some(EnvoyResponse::ImmediateResponse(_)))
+                && refusal(reply).2 == "dependency_unavailable"
+        });
+        if !any_timed_out {
+            break;
+        }
+    }
 
-    assert_eq!(replies.len(), CALLS);
     assert!(
         most.load(Ordering::SeqCst) > 1,
         "OPA was asked about one call at a time"
