@@ -1039,6 +1039,20 @@ impl Authority {
             total_reserved <= self.capacity.automated_pool_limit(),
             "combined provisioned tenant floors exceed automated pool capacity"
         );
+        let physical = self.physical_automated_by_tenant();
+        let mut unmet_reserved = 0usize;
+        for tenant in &policy.provisioned_tenants {
+            let used = physical.get(tenant.as_str()).copied().unwrap_or(0);
+            unmet_reserved = unmet_reserved
+                .checked_add(policy.per_tenant_reserved_floor.saturating_sub(used))
+                .ok_or_else(|| anyhow::anyhow!("unmet reserved tenant floor total overflowed"))?;
+        }
+        let remaining_pool = self.remaining_automated_pool_slots();
+        ensure!(
+            unmet_reserved <= remaining_pool,
+            "remaining automated pool capacity ({remaining_pool}) cannot satisfy unmet provisioned \
+             tenant floors ({unmet_reserved}); compact the journal or expand capacity first"
+        );
         self.tenant_floor = Some(policy);
         Ok(self)
     }

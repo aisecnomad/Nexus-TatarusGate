@@ -362,14 +362,36 @@ impl TokenEndpoint {
         page: ReadResponse,
         now: UnixMillis,
     ) -> Result<FeedReport, IntentPageError> {
-        let report = self
-            .with_service(|service| feed.apply_page(page, service, now))
+        self.apply_intent_page_observed(feed, page, now)
+            .map(|(report, _)| report)
+    }
+
+    /// Hands one page of Receipt WAL records to the service's intent registry and returns
+    /// both the [`FeedReport`] and cryptographically verified cursor observations (`TD3`).
+    ///
+    /// # Errors
+    /// [`IntentPageError::Unavailable`] when the service's lock was poisoned, and
+    /// [`IntentPageError::Feed`] when the page is not a page after the feed's cursor.
+    pub fn apply_intent_page_observed(
+        &self,
+        feed: &mut IntentFeed,
+        page: ReadResponse,
+        now: UnixMillis,
+    ) -> Result<
+        (
+            FeedReport,
+            Vec<tatarus_token_service::VerifiedFeedObservation>,
+        ),
+        IntentPageError,
+    > {
+        let (report, observations) = self
+            .with_service(|service| feed.apply_page_observed(page, service, now))
             .map_err(|ServiceUnavailable| IntentPageError::Unavailable)?
             .map_err(IntentPageError::Feed)?;
         if report.intents_stored > 0 {
             self.intent_changed.notify_waiters();
         }
-        Ok(report)
+        Ok((report, observations))
     }
 
     /// What `caller` may do on `route`, if anything: the allowlist, from the signed catalog.

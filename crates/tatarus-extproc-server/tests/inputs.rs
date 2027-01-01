@@ -1033,3 +1033,65 @@ fn gateway_requires_the_previous_revocation_head_before_accepting_freshness() {
         .unwrap();
     assert_eq!(replica.freshness(now), tatarus_revocation::Freshness::Fresh);
 }
+
+#[test]
+fn staged_policy_remains_retryable_until_live_installation_succeeds_and_accepts_rotated_roots() {
+    use tatarus_pap::EngineBundleLoader;
+
+    let world = World::new();
+    let v1 = world.registry_file_at(1);
+    let b1 = world.policy_bundle(&world.schema_of(&v1), 1);
+    let disk = Disk::new(&world, &world.signed_registry(&v1), &b1);
+    let (inputs, _loaded) = disk.open().unwrap();
+
+    // Advance Registry + policy bundle to v2 on disk.
+    let v2 = world.registry_file_with_more_tools(2);
+    let b2 = world.policy_bundle(&world.schema_of(&v2), 2);
+    disk.write_registry(&world.signed_registry(&v2));
+    disk.write_bundle(&b2);
+
+    // Stage reload and commit ONLY the policy guard (simulating a subsequent
+    // Registry commit or Engine swap failure before live installation completes).
+    let first = inputs.reload_trust_and_policy_staged(NOW, true).unwrap();
+    let staged_policy = first.policy.expect("v2 policy must be staged");
+    inputs.commit_policy_guard(&staged_policy, NOW).unwrap();
+    // Live installed version is STILL 1 because live publication did not finish.
+    assert_eq!(inputs.policy_version(), Some(BundleVersion(1)));
+
+    // Retrying with the exact same on-disk files MUST STILL stage policy v2 (not None!)
+    // and idempotently commit + mark installed.
+    let retry = inputs.reload_trust_and_policy_staged(NOW, true).unwrap();
+    let retry_policy = retry
+        .policy
+        .expect("uninstalled v2 policy must remain staged on retry");
+    inputs.commit_policy(&retry_policy, NOW).unwrap();
+    inputs.commit_registry(&retry.trust.registry).unwrap();
+    assert_eq!(inputs.policy_version(), Some(BundleVersion(2)));
+
+    // Verify EngineBundleLoader::apply_envelope_with_roots accepts a bundle signed
+    // under rotated policy signing keys without mutating roots on a bad signature.
+    let dir = TempDir::new().unwrap();
+    let state_file = dir.path().join("policy-version");
+    let mut loader = EngineBundleLoader::open(domain(), world.roots.clone(), &state_file).unwrap();
+    loader.apply_envelope(&b1, NOW).unwrap();
+
+    // Rotate to a new pair of policy signers in a fresh TrustRoots document.
+    let rotated_world = World::new();
+    let wrong_world = World::new();
+    let b2_rotated = rotated_world.policy_bundle(&world.schema_of(&v2), 2);
+    // Under old startup roots or unrelated roots, the rotated bundle is refused without mutating state.
+    assert!(loader.apply_envelope(&b2_rotated, NOW).is_err());
+    assert!(
+        loader
+            .apply_envelope_with_roots(&b2_rotated, &wrong_world.roots, NOW)
+            .is_err()
+    );
+    assert_eq!(loader.running_version(), Some(BundleVersion(1)));
+    // Supplying the rotated trust roots verifies and commits cleanly while preserving rollback state.
+    assert!(
+        loader
+            .apply_envelope_with_roots(&b2_rotated, &rotated_world.roots, NOW)
+            .is_ok()
+    );
+    assert_eq!(loader.running_version(), Some(BundleVersion(2)));
+}

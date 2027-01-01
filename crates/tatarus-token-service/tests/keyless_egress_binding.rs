@@ -314,7 +314,10 @@ fn keyless_gateway_exchange_refuses_revoked_processor_revoked_egress_or_expired_
             T0,
         )
         .unwrap_err();
-    assert!(matches!(err, MintError::Revoked { .. }), "got {err:?}");
+    assert!(
+        matches!(err, MintError::Revoked { .. }),
+        "expected MintError::Revoked for revoked processor pod"
+    );
 
     // 2. Revoking Envoy's pod refuses exchange even though processor is healthy.
     let mut envoy_revoked = RevocationSet::new();
@@ -340,7 +343,10 @@ fn keyless_gateway_exchange_refuses_revoked_processor_revoked_egress_or_expired_
             T0,
         )
         .unwrap_err();
-    assert!(matches!(err, MintError::Revoked { .. }), "got {err:?}");
+    assert!(
+        matches!(err, MintError::Revoked { .. }),
+        "expected MintError::Revoked for revoked envoy pod"
+    );
 
     // 3. An expired Envoy public certificate is refused.
     let short_envoy = world

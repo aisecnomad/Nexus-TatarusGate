@@ -438,6 +438,10 @@ enum Command {
         records: Vec<Vec<u8>>,
         reply: Reply<()>,
     },
+    CompactPrefix {
+        first_seq: u64,
+        reply: Reply<u64>,
+    },
 }
 
 struct Inner {
@@ -671,6 +675,29 @@ impl FramedLog {
             records,
             reply,
         })?;
+        answer.await.map_err(|_| LogError::Closed)?
+    }
+
+    /// Streams all durable records with sequence numbers at or above `first_seq`
+    /// into a new log generation without loading the retained history into RAM,
+    /// returning the count of retained records.
+    ///
+    /// Preserves monotonic sequence numbers via the CRC-32-authenticated
+    /// `<generation>.base` manifest (`first_seq > 1`) synced before the atomic
+    /// segment rename.
+    ///
+    /// # Errors
+    /// Returns [`LogError::InvalidOptions`] when `first_seq == 0`,
+    /// [`LogError::Gap`] if `first_seq` precedes the current first sequence or
+    /// exceeds `last_seq() + 1`, [`LogError::Corrupt`] if a durable frame is
+    /// damaged, and [`LogError::Poisoned`] or [`LogError::Io`] on write/sync
+    /// failure.
+    pub async fn compact_prefix(&self, first_seq: u64) -> Result<u64, LogError> {
+        if first_seq == 0 {
+            return Err(LogError::InvalidOptions);
+        }
+        let (reply, answer) = oneshot::channel();
+        self.submit(Command::CompactPrefix { first_seq, reply })?;
         answer.await.map_err(|_| LogError::Closed)?
     }
 
@@ -1503,6 +1530,15 @@ impl Writer {
                     };
                     drop(reply.send(result));
                 }
+                Command::CompactPrefix { first_seq, reply } => {
+                    self.commit(&mut waiting);
+                    let result = if self.poisoned {
+                        Err(LogError::Poisoned)
+                    } else {
+                        self.compact_prefix(first_seq)
+                    };
+                    drop(reply.send(result));
+                }
             }
         }
         self.commit(&mut waiting);
@@ -1715,6 +1751,210 @@ impl Writer {
         }
         Ok(())
     }
+
+    /// Streams all durable frames with `seq >= first_seq` into a new log
+    /// generation using O(1) record buffers, then commits atomically by rename.
+    fn compact_prefix(&mut self, first_seq: u64) -> Result<u64, LogError> {
+        let (current_first, current_segments) = {
+            let meta = self.shared.meta();
+            (meta.first_seq(), meta.segments.clone())
+        };
+        if first_seq < current_first || first_seq > self.next_seq {
+            return Err(LogError::Gap);
+        }
+        let expected_retained = self.next_seq.saturating_sub(first_seq);
+        let old_generation = self.generation;
+        let new_generation = self.generation.checked_add(1).ok_or(LogError::Exhausted)?;
+        let base_path = (first_seq > 1).then(|| self.shared.dir.join(base_name(new_generation)));
+        if first_seq > 1 {
+            write_base_file(&self.shared.dir, new_generation, first_seq)?;
+        }
+        let final_path = self
+            .shared
+            .dir
+            .join(segment_name(new_generation, first_seq));
+        let mut temporary_name = segment_name(new_generation, first_seq);
+        temporary_name.push_str(TEMPORARY_SUFFIX);
+        let temporary_path = self.shared.dir.join(temporary_name);
+
+        if let Err(error) = fs::remove_file(&temporary_path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            if let Some(base) = &base_path {
+                drop(fs::remove_file(base));
+            }
+            return Err(LogError::Io {
+                during: "clearing an old temporary file",
+                source: error,
+            });
+        }
+        let mut file = match self.opener.create(&temporary_path) {
+            Ok(file) => file,
+            Err(source) => {
+                if let Some(base) = &base_path {
+                    drop(fs::remove_file(base));
+                }
+                return Err(LogError::Io {
+                    during: "creating the replacement",
+                    source,
+                });
+            }
+        };
+        let mut info = SegmentInfo::empty(final_path.clone(), first_seq);
+        let max_record_bytes = self.shared.options.max_record_bytes;
+        match stream_retained_segments(
+            &current_segments,
+            first_seq,
+            expected_retained,
+            max_record_bytes,
+            file.as_mut(),
+            &mut info,
+        ) {
+            Ok(()) => {}
+            Err(error) => {
+                self.poison();
+                drop(fs::remove_file(&temporary_path));
+                if let Some(base) = &base_path {
+                    drop(fs::remove_file(base));
+                }
+                return Err(error);
+            }
+        }
+        if let Err(source) = fs::rename(&temporary_path, &final_path) {
+            drop(fs::remove_file(&temporary_path));
+            if let Some(base) = &base_path {
+                drop(fs::remove_file(base));
+            }
+            return Err(LogError::Io {
+                during: "committing the replacement",
+                source,
+            });
+        }
+        if let Err(source) = sync_directory(&self.shared.dir) {
+            self.poison();
+            return Err(LogError::Io {
+                during: "syncing the log directory after the replacement",
+                source,
+            });
+        }
+
+        let old_paths: Vec<PathBuf> = {
+            let mut meta = self.shared.meta();
+            let old = meta.segments.iter().map(|s| s.path.clone()).collect();
+            meta.generation = new_generation;
+            meta.segments = vec![info.clone()];
+            old
+        };
+        self.generation = new_generation;
+        self.next_seq = info.next_seq().ok_or(LogError::Exhausted)?;
+        self.active = info;
+        self.file = file;
+        for path in old_paths {
+            if let Err(error) = fs::remove_file(&path) {
+                tracing::warn!(%error, "an old log segment could not be removed after compaction");
+            }
+        }
+        let old_base = self.shared.dir.join(base_name(old_generation));
+        if let Err(error) = fs::remove_file(&old_base)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, "an old log base marker could not be removed after compaction");
+        }
+        if let Err(error) = sync_directory(&self.shared.dir) {
+            tracing::warn!(%error, "the log directory could not be synced after compaction");
+        }
+        Ok(expected_retained)
+    }
+}
+
+fn stream_retained_segments(
+    segments: &[SegmentInfo],
+    first_seq: u64,
+    expected_retained: u64,
+    max_record_bytes: usize,
+    out_file: &mut dyn SegmentWriter,
+    info: &mut SegmentInfo,
+) -> Result<(), LogError> {
+    let mut buffer = Vec::new();
+    let mut frame = Vec::new();
+    let mut expected_seq = first_seq;
+    let mut written = 0u64;
+
+    for segment in segments {
+        if segment.count == 0 || segment.first_seq.saturating_add(segment.count) <= first_seq {
+            continue;
+        }
+        let skip = first_seq.saturating_sub(segment.first_seq);
+        let stride_index = usize::try_from(skip / OFFSET_STRIDE).unwrap_or(usize::MAX);
+        let (start_offset, skipped_records) = match segment.offsets.get(stride_index) {
+            Some(offset) => (*offset, stride_index_to_records(stride_index)),
+            None => (0, 0),
+        };
+        let mut seq = segment.first_seq.saturating_add(skipped_records);
+        let mut file = File::from(
+            rustix::fs::open(
+                &segment.path,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(|source| io_error("opening a segment for compaction")(source.into()))?,
+        );
+        require_private_file(
+            &file,
+            "reading a segment's metadata for compaction",
+            SegmentAccess::Read,
+        )?;
+        file.seek(SeekFrom::Start(start_offset))
+            .map_err(io_error("seeking in a segment for compaction"))?;
+        let mut reader = BufReader::with_capacity(
+            SCAN_BUFFER,
+            file.take(segment.len.saturating_sub(start_offset)),
+        );
+        let segment_end = segment.first_seq.saturating_add(segment.count);
+        while seq < segment_end {
+            match read_frame(&mut reader, max_record_bytes, None, &mut buffer)
+                .map_err(io_error("reading a segment for compaction"))?
+            {
+                Frame::Good(_) => {}
+                Frame::End | Frame::Bad | Frame::ValidOverLimit => {
+                    return Err(LogError::Corrupt {
+                        first_seq: segment.first_seq,
+                        offset: start_offset,
+                    });
+                }
+            }
+            if seq >= first_seq {
+                if seq != expected_seq {
+                    return Err(LogError::Gap);
+                }
+                let frame_len =
+                    FramedLogOptions::frame_len(buffer.len()).ok_or(LogError::Exhausted)?;
+                let length = u32::try_from(buffer.len()).map_err(|_| LogError::Exhausted)?;
+                let length_bytes = length.to_le_bytes();
+                let crc = crc32(&[length_bytes.as_slice(), &buffer]);
+                frame.clear();
+                frame.extend_from_slice(&length_bytes);
+                frame.extend_from_slice(&crc.to_le_bytes());
+                frame.extend_from_slice(&buffer);
+                out_file
+                    .write_all(&frame)
+                    .map_err(io_error("writing the replacement"))?;
+                info.note_frame(frame_len).ok_or(LogError::Exhausted)?;
+                expected_seq = expected_seq.checked_add(1).ok_or(LogError::Exhausted)?;
+                written = written.checked_add(1).ok_or(LogError::Exhausted)?;
+            }
+            seq = seq.saturating_add(1);
+        }
+    }
+    if written != expected_retained {
+        return Err(LogError::Gap);
+    }
+    out_file
+        .sync_data()
+        .map_err(io_error("syncing the replacement"))
 }
 
 fn write_replacement(
