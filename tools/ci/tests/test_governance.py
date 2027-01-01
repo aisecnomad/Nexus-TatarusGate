@@ -155,7 +155,11 @@ class DependencyUpdateCoverage(unittest.TestCase):
         manifests = {
             "pip": self.manifests("requirements.txt"),
             "gomod": self.manifests("go.mod"),
-            "cargo": [ROOT / "Cargo.toml", ROOT / "fuzz" / "Cargo.toml"],
+            "cargo": [
+                path
+                for path in self.manifests("Cargo.toml")
+                if (path.parent / "Cargo.lock").is_file()
+            ],
             "npm": [
                 path
                 for path in self.manifests("package.json")
