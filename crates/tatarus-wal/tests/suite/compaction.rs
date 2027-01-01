@@ -50,6 +50,13 @@ impl World {
         )
     }
 
+    fn resolution(&self, n: u8, result: Outcome, way: Resolution) -> VerifiedRecord {
+        let mut out = outcome(&engine(), n, NOW, result);
+        out.resolved_by = Some(way);
+        self.pki
+            .verified(&self.engine, &Statement::Outcome(DispatchOutcome { ..out }))
+    }
+
     fn resolved_outcome(&self, n: u8, result: Outcome) -> VerifiedRecord {
         let mut out = outcome(&engine(), n, NOW, result);
         out.resolved_by = Some(Resolution::StatusLookup);
@@ -426,4 +433,42 @@ async fn dropping_compaction_future_keeps_disk_and_index_consistent() {
     assert_eq!(reopened.last_position(), 6);
     assert_eq!(reopened.position_of(&r5.digest()), Some(5));
     assert_eq!(reopened.position_of(&r6.digest()), Some(6));
+}
+
+#[tokio::test]
+async fn compact_through_keeps_conflicting_terminal_resolutions() {
+    let w = world();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("wal");
+    let store = open(&path);
+
+    assert_eq!(store.append(&w.intent(1)).await.unwrap().position, 1);
+    assert_eq!(
+        store
+            .append(&w.outcome(1, Outcome::Unknown))
+            .await
+            .unwrap()
+            .position,
+        2
+    );
+    assert_eq!(
+        store
+            .append(&w.resolution(1, Outcome::Committed, Resolution::StatusLookup))
+            .await
+            .unwrap()
+            .position,
+        3
+    );
+    assert_eq!(
+        store
+            .append(&w.resolution(1, Outcome::NotSent, Resolution::Resend))
+            .await
+            .unwrap()
+            .position,
+        4
+    );
+
+    let report = store.compact_through(4).await.unwrap();
+    assert_eq!(report.records_removed, 0);
+    assert_eq!(store.positions_for_operation(&op(1)), vec![1, 2, 3, 4]);
 }

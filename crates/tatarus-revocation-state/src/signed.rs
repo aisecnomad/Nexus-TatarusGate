@@ -270,7 +270,8 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
     ///
     /// On any error before publication, the current journal and head remain
     /// untouched, any existing file at `next_path` is untouched, and the
-    /// staging file is removed best-effort.
+    /// staging file is removed best-effort. After publication, a later
+    /// failure leaves the published journal in place.
     pub(crate) fn roll_over_into(
         &mut self,
         next_path: &Path,
@@ -351,15 +352,12 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
                 .sync_all()
                 .context("sync compacted revocation journal")?;
             // Publish atomically without clobbering any existing file at `next_path`.
+            // After this link exists the generation is durable. A later failure
+            // must not delete it: recovery may already select that path.
             fs::hard_link(&temp_path, next_path).context("publish compacted revocation journal")?;
-            if let Err(error) = fs::remove_file(&temp_path) {
-                drop(fs::remove_file(next_path));
-                return Err(error).context("remove compacted revocation journal staging link");
-            }
-            if let Err(error) = local_file::sync_parent(next_path) {
-                drop(fs::remove_file(next_path));
-                return Err(error);
-            }
+            fs::remove_file(&temp_path)
+                .context("remove compacted revocation journal staging link")?;
+            local_file::sync_parent(next_path)?;
             Ok((next_file, next_head, next_records))
         })();
 

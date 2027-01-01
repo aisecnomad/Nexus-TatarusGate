@@ -705,6 +705,8 @@ impl WalStore {
     /// - Never drops any conflicting entry (or the earlier entries of its
     ///   operation) discovered at recovery, preserving forensic evidence for
     ///   reconciliation.
+    /// - Never drops an operation whose terminal resolutions disagree, even
+    ///   when those resolutions use different statement keys.
     /// - Never renumbers retained records or regresses `last_position()`: the
     ///   next append after compaction always takes `last_position() + 1`.
     ///
@@ -722,12 +724,12 @@ impl WalStore {
     }
 
     async fn compact_once(&self, checkpoint_position: u64) -> Result<CompactionReport, StoreError> {
-        #[derive(Clone, Copy)]
         struct OpLifecycle {
             earliest: u64,
             latest: u64,
             has_open_work: bool,
             has_terminal_outcome: bool,
+            outcomes: Vec<(Option<Resolution>, Outcome)>,
         }
 
         let _compact_guard = self.compaction.write().await;
@@ -781,22 +783,31 @@ impl WalStore {
                 if let Some(op_id) = statement.operation_id() {
                     let is_open =
                         matches!(statement, Statement::Intent(_) | Statement::TaskGrant(_));
-                    let is_terminal = matches!(
-                        statement,
-                        Statement::Outcome(ref outcome) if outcome.outcome != Outcome::Unknown
-                    );
+                    let outcome = match &statement {
+                        Statement::Outcome(outcome) => Some((outcome.resolved_by, outcome.outcome)),
+                        Statement::TaskGrant(_)
+                        | Statement::Intent(_)
+                        | Statement::Mint(_)
+                        | Statement::ApprovalUse(_)
+                        | Statement::RevocationAccepted(_) => None,
+                    };
+                    let is_terminal = outcome.is_some_and(|(_, result)| result != Outcome::Unknown);
                     ops.entry(op_id.clone())
                         .and_modify(|life| {
                             life.earliest = life.earliest.min(entry.seq);
                             life.latest = life.latest.max(entry.seq);
                             life.has_open_work |= is_open;
                             life.has_terminal_outcome |= is_terminal;
+                            if let Some(outcome) = outcome {
+                                life.outcomes.push(outcome);
+                            }
                         })
                         .or_insert(OpLifecycle {
                             earliest: entry.seq,
                             latest: entry.seq,
                             has_open_work: is_open,
                             has_terminal_outcome: is_terminal,
+                            outcomes: outcome.into_iter().collect(),
                         });
                 }
                 if !conflicting_positions.is_empty() {
@@ -835,7 +846,7 @@ impl WalStore {
         }
         for life in ops.values() {
             let unresolved = life.has_open_work && !life.has_terminal_outcome;
-            if unresolved {
+            if unresolved || terminal_outcomes_conflict(&life.outcomes) {
                 safe_prefix = safe_prefix.min(life.earliest.saturating_sub(1));
             }
         }
@@ -973,4 +984,22 @@ impl WalStore {
         }
         Ok(records)
     }
+}
+
+/// Whether the outcomes of one operation contradict each other.
+///
+/// This matches reconciliation: two statements of the same resolution way, or
+/// two settled resolutions that disagree, are conflict evidence that
+/// compaction must keep.
+fn terminal_outcomes_conflict(outcomes: &[(Option<Resolution>, Outcome)]) -> bool {
+    let mut ways = HashSet::new();
+    let repeated_way = outcomes.iter().any(|(way, _)| !ways.insert(*way));
+    let mut settled = outcomes
+        .iter()
+        .filter(|(way, outcome)| way.is_some() && *outcome != Outcome::Unknown)
+        .map(|(_, outcome)| *outcome);
+    let settled_differently = settled
+        .next()
+        .is_some_and(|first| settled.any(|other| other != first));
+    repeated_way || settled_differently
 }
