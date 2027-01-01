@@ -371,9 +371,10 @@ async fn framed_log_refuses_parent_traversal_and_writable_parent_directories() {
 async fn wal_store_max_records_fails_closed_before_oom_while_allowing_duplicate_retries() {
     let w = world();
     let dir = TempDir::new().unwrap();
-    let wal_dir = dir.path().join("wal");
-    let (store, _) = WalStore::open(&wal_dir, default_log_options()).unwrap();
+    let (store, _) = WalStore::open(&dir.path().join("wal"), default_log_options()).unwrap();
+    let earlier_clone = store.clone();
     let store = store.with_max_records(2);
+    assert_eq!(earlier_clone.max_records(), Some(2));
     assert_eq!(store.max_records(), Some(2));
     assert_eq!(store.indexed_records(), 0);
 
@@ -391,30 +392,117 @@ async fn wal_store_max_records_fails_closed_before_oom_while_allowing_duplicate_
         Err(tatarus_wal::StoreError::Log(LogError::Exhausted))
     ));
     assert_eq!(store.indexed_records(), 2);
+    // Neither an old handle nor a new builder call can relax the bound.
+    let earlier_clone = earlier_clone.with_max_records(3);
+    assert!(matches!(
+        earlier_clone.append(&r3).await,
+        Err(tatarus_wal::StoreError::Log(LogError::Exhausted))
+    ));
 
     // Idempotent retry of already-committed record 1 still succeeds as duplicate.
     let dup = store.append(&r1).await.unwrap();
     assert!(dup.duplicate);
     assert_eq!(dup.position, 1);
+}
+
+#[tokio::test]
+async fn wal_store_recovery_refuses_a_log_that_already_exceeds_max_records() {
+    let w = world();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("wal");
+    let (store, _) = WalStore::open(&path, default_log_options()).unwrap();
+    store.append(&w.intent(1)).await.unwrap();
+    store.append(&w.intent(2)).await.unwrap();
+    store.append(&w.intent(3)).await.unwrap();
     drop(store);
 
-    // Reopening an existing 2-record log with cap 1 must fail closed during recovery.
+    // A failed open must not repair the tail before detecting the limit.
+    use std::io::Write;
+    let segment = std::fs::read_dir(&path)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&segment)
+        .unwrap()
+        .write_all(&[1, 2, 3])
+        .unwrap();
+    let before = std::fs::read(&segment).unwrap();
     assert!(matches!(
-        WalStore::open_for_with_max_records(
-            &wal_dir,
+        WalStore::open_for_bounded(
+            &path,
             default_log_options(),
             tatarus_wal::WalProfile::PRODUCTION,
-            Some(1),
+            Some(2),
         ),
         Err(tatarus_wal::StoreError::Log(LogError::Exhausted))
     ));
-    // Reopening with cap 2 succeeds with both records indexed.
-    let (reopened, _) = WalStore::open_for_with_max_records(
-        &wal_dir,
+    assert_eq!(std::fs::read(&segment).unwrap(), before);
+    let (reopened, report) = WalStore::open_for_bounded(
+        &path,
+        default_log_options(),
+        tatarus_wal::WalProfile::PRODUCTION,
+        Some(3),
+    )
+    .unwrap();
+    assert_eq!(report.log.dropped_bytes, 3);
+    assert_eq!(reopened.indexed_records(), 3);
+}
+
+#[tokio::test]
+async fn framed_log_refuses_symlinked_ancestor_directories() {
+    use std::os::unix::fs::symlink;
+
+    let outer = TempDir::new().unwrap();
+    let real = outer.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = outer.path().join("link");
+    symlink(&real, &link).unwrap();
+    assert!(matches!(
+        FramedLog::open(
+            &link.join("log"),
+            FramedLogOptions::default(),
+            &mut |_, _| {}
+        ),
+        Err(LogError::NotPlain)
+    ));
+}
+
+#[tokio::test]
+async fn compaction_reclaims_capacity_and_keeps_the_shared_ceiling() {
+    use tatarus_core::Outcome;
+
+    let w = world();
+    let dir = TempDir::new().unwrap();
+    let (store, _) = WalStore::open_for_bounded(
+        &dir.path().join("wal"),
         default_log_options(),
         tatarus_wal::WalProfile::PRODUCTION,
         Some(2),
     )
     .unwrap();
-    assert_eq!(reopened.indexed_records(), 2);
+    let clone = store.clone();
+    let resolved = w.pki.verified(
+        &w.engine,
+        &Statement::Outcome(crate::common::outcome(
+            &engine(),
+            1,
+            NOW,
+            Outcome::Committed,
+        )),
+    );
+    store.append(&w.intent(1)).await.unwrap();
+    store.append(&resolved).await.unwrap();
+    assert_eq!(clone.compact_through(2).await.unwrap().records_removed, 2);
+    assert_eq!(store.indexed_records(), 0);
+    assert_eq!(store.max_records(), Some(2));
+    assert_eq!(store.append(&w.intent(2)).await.unwrap().position, 3);
+    assert_eq!(clone.append(&w.intent(3)).await.unwrap().position, 4);
+    assert!(matches!(
+        store.append(&w.intent(4)).await,
+        Err(tatarus_wal::StoreError::Log(LogError::Exhausted))
+    ));
 }
