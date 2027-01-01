@@ -376,6 +376,88 @@ async fn refused_registry_commit_never_publishes_a_staged_trust_state() {
     }
 }
 
+#[tokio::test]
+async fn staged_trust_and_policy_reload_upgrades_schema_and_policy_live_and_refuses_rollback() {
+    use tatarus_extproc_server::deployment::{DeploymentError, WorkingKeyPolicy};
+
+    let world = World::new();
+    let v1 = world.registry_file_at(1);
+    let b1 = world.policy_bundle(&world.schema_of(&v1), 1);
+    let disk = Disk::new(&world, &world.signed_registry(&v1), &b1);
+    let (inputs, loaded) = disk.open().unwrap();
+    assert_eq!(inputs.policy_version(), Some(BundleVersion(1)));
+
+    let deployment = world.deployment(Some(600));
+    // Seed engine with v1 policy store from disk.
+    deployment.replace_policy_store(loaded.policy).unwrap();
+    assert_eq!(
+        deployment.with_engine(|e| e.policy_store().floor_version().0),
+        1
+    );
+
+    // 1. Advancing Registry schema WITHOUT a matching policy bundle still fails closed (SchemaMismatch).
+    let v2_more = world.registry_file_with_more_tools(2);
+    disk.write_registry(&world.signed_registry(&v2_more));
+    let mismatch = inputs
+        .reload_trust_and_policy_staged(NOW, true)
+        .unwrap_err();
+    assert!(
+        matches!(
+            mismatch,
+            LoadError::SchemaMismatch {
+                registry_version: 2,
+                bundle_version: 1
+            }
+        ),
+        "{mismatch}"
+    );
+
+    // 2. Writing a matching signed policy bundle v2 for the expanded Registry schema allows
+    //    atomic live reload of BOTH Registry and PolicyStore without restarting!
+    let b2 = world.policy_bundle(&world.schema_of(&v2_more), 2);
+    disk.write_bundle(&b2);
+    let staged = inputs.reload_trust_and_policy_staged(NOW, true).unwrap();
+    assert!(staged.policy.is_some());
+    let (_keys, swap) = deployment
+        .replace_trust_and_policy_persisted(staged, WorkingKeyPolicy::Supplied, &inputs, NOW)
+        .unwrap();
+    let swap = swap.expect("policy store should have swapped");
+    assert_eq!(swap.previous_floor, BundleVersion(1));
+    assert_eq!(swap.next_floor, BundleVersion(2));
+    assert_eq!(deployment.trust().registry.version(), 2);
+    assert_eq!(inputs.policy_version(), Some(BundleVersion(2)));
+    assert_eq!(
+        deployment.with_engine(|e| e.policy_store().floor_version().0),
+        2
+    );
+
+    // 3. Re-running reload with unchanged v2 files is a clean no-op for the policy store.
+    let noop = inputs.reload_trust_and_policy_staged(NOW, true).unwrap();
+    assert!(noop.policy.is_none());
+
+    // 4. Rolling policy bundle back to v1 (even with matching schema) is refused before any swap.
+    let b1_for_v2 = world.policy_bundle(&world.schema_of(&v2_more), 1);
+    disk.write_bundle(&b1_for_v2);
+    let staged_rollback = inputs.reload_trust_and_policy_staged(NOW, true).unwrap();
+    let err = deployment
+        .replace_trust_and_policy_persisted(
+            staged_rollback,
+            WorkingKeyPolicy::Supplied,
+            &inputs,
+            NOW,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, DeploymentError::PolicyReload(_)),
+        "expected PolicyReload refusal, got {err:?}"
+    );
+    assert_eq!(inputs.policy_version(), Some(BundleVersion(2)));
+    assert_eq!(
+        deployment.with_engine(|e| e.policy_store().floor_version().0),
+        2
+    );
+}
+
 // ---- Key files ------------------------------------------------------------------------
 
 fn write_mode(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> PathBuf {

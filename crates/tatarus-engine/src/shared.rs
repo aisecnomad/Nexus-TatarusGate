@@ -112,6 +112,46 @@ impl SharedEngine {
         .map_err(|_| crate::AccountingError::Invalid)?
     }
 
+    /// Pre-validates a hot [`tatarus_policy::PolicyStore`] replacement without
+    /// modifying live engine state.
+    ///
+    /// # Errors
+    /// Returns [`crate::PolicyReloadError`] if the engine is poisoned or if
+    /// trust-domain / version-monotonicity checks fail.
+    pub fn check_policy_store_replacement(
+        &self,
+        next: &tatarus_policy::PolicyStore,
+    ) -> Result<crate::PolicyStoreSwap, crate::PolicyReloadError> {
+        self.inspect(|engine| engine.check_policy_store_replacement(next))?
+    }
+
+    /// Hot-swaps the active [`tatarus_policy::PolicyStore`] in place while
+    /// preserving all live budgets, behaviour history, task grants, and
+    /// open/finalized operations — in both in-memory and durable-accounting modes.
+    ///
+    /// Concurrent evaluations already in flight under the previous snapshot
+    /// fail closed at commit time because `Arc<Rules>` changes.
+    ///
+    /// # Errors
+    /// Returns [`crate::PolicyReloadError`] if the engine is poisoned, fencing
+    /// fails, or trust-domain / monotonicity checks fail.
+    pub fn replace_policy_store(
+        &self,
+        next: tatarus_policy::PolicyStore,
+    ) -> Result<crate::PolicyStoreSwap, crate::PolicyReloadError> {
+        let mut state = self.engine.lock().map_err(|_| EnginePoisoned)?;
+        if state.failed {
+            return Err(EnginePoisoned.into());
+        }
+        if let Some(journal) = &state.journal
+            && journal.check_fenced(&state.engine).is_err()
+        {
+            state.failed = true;
+            return Err(EnginePoisoned.into());
+        }
+        state.engine.replace_policy_store(next)
+    }
+
     /// Runs `f` on the engine, for instance to close an operation. Replacing
     /// a durable engine here fences it. Use [`Self::replace_engine`] for reloads.
     /// Every other call waits until `f` returns, so `f` must not

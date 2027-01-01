@@ -13,227 +13,36 @@ use std::time::Instant;
 
 use crate::grant::{self, GrantCounter, GrantDebit, RecordCheck};
 use tatarus_approval::VerifiedTaskGrant as VerifiedAuthority;
-use tatarus_registry::{Registry, RouteBehaviour, ToolEntry};
-
-use serde_json::{Map as JsonMap, Value as JsonValue};
-use tatarus_behaviour_detector::{Anomaly, CallRecord, Profile, Verdict};
+use tatarus_behaviour_detector::{CallRecord, Profile, Verdict};
 use tatarus_core::{
-    ActionClasses, DataZone, Effect, EnforcementMode, KeyCustody, Namespace, OperationId, Outcome,
-    Reason, Refusal, RouteId, ScopeName, Sha256Digest, Stage, Subject, TaintView, TicketId,
-    TraceId, Txn, UnixMillis,
+    ActionClasses, Effect, EnforcementMode, Namespace, OperationId, Outcome, Reason, Sha256Digest,
+    Stage, Txn, UnixMillis,
 };
-use tatarus_crypto::HmacKey;
-use tatarus_inspection::{ArgZoneIndex, ValueKind};
-use tatarus_pep::{
-    Allowed, EchoedTag, EngineAnswer, EngineReply, Pending, Reservation, Target, TargetKind,
-};
+use tatarus_pep::{Reservation, Target, TargetKind};
 use tatarus_policy::{
-    Approvers, BundleVersion, CallContext, Decision, DecisionInput, Denial, DispatchBinding, Holds,
-    Permit, PolicyAction, PolicyStore, Principal, Tool, VerifiedApprovals, evaluate,
+    Approvers, CallContext, Decision, DecisionInput, DispatchBinding, Holds, Permit, PolicyAction,
+    PolicyStore, Tool, evaluate,
 };
-use tatarus_schema::{CompiledSchema, project};
+use tatarus_registry::{RouteBehaviour, ToolEntry};
+use tatarus_schema::project;
 
 use crate::advisor::{AdvisorFailure, AdvisorHold, AdvisorVerdict, PolicyAdvisorPort};
+pub use crate::arg_zones::derive_arg_zones;
+use crate::arg_zones::{raise_untrusted_taint, validate_and_project_arg_zones};
 use crate::behaviour::{
     BehaviourMonitor, BehaviourMonitorError, anomaly_reason, anomaly_retry_after_secs,
     call_signature_for_backend, tree_identity,
 };
 use crate::budget::{BudgetDenyReason, BudgetKey, BudgetLedger, OutageShare, StreamBudgetVerdict};
+use crate::decision::EvaluationFacts;
+pub use crate::decision::{
+    ApprovalAssessment, EngineCallRequest, EngineDecision, EngineDecisionRecord, EvaluationOutput,
+    PolicyReloadError, PolicyStoreSwap, RecordedOutcome,
+};
 use crate::envelope::{AuthorizedDispatch, DispatchSeal, EnvelopeError};
 use crate::task_grant::{
     TaskGrantError, TaskGrantReservation, TaskGrantTracker, VerifiedTaskGrant,
 };
-
-/// Derives a validated Cedar `arg_zones` JSON object (`{"arg": 1|2|3}`) directly from
-/// canonical JSON tool arguments and a [`tatarus_inspection::ArgZoneIndex`] (`NTG-SWARM-033`, `L-151-2`).
-///
-/// # Errors
-/// Returns [`Reason::InvalidArguments`] if `raw_arguments_json` fails RFC 8785 strict JSON
-/// parsing or is not a top-level JSON object.
-pub fn derive_arg_zones(
-    raw_arguments_json: &[u8],
-    index: &ArgZoneIndex,
-    key: &HmacKey,
-) -> Result<JsonValue, Reason> {
-    let parsed = tatarus_canon::parse(raw_arguments_json, &tatarus_canon::Limits::DEFAULT)
-        .map_err(|_| Reason::InvalidArguments)?;
-    let tatarus_canon::Value::Object(entries) = parsed else {
-        return Err(Reason::InvalidArguments);
-    };
-    let mut out = JsonMap::with_capacity(entries.len());
-    for (name, val) in &entries {
-        let zone = resolve_canon_value_zone(val, index, key);
-        out.insert((*name).to_owned(), JsonValue::from(zone.as_number()));
-    }
-    Ok(JsonValue::Object(out))
-}
-
-fn resolve_string_zone(raw: &str, index: &ArgZoneIndex, key: &HmacKey) -> DataZone {
-    let generic = index.resolve(key, raw, ValueKind::Generic);
-    let mut worst = generic.effective_zone;
-    let generic_matched = !generic.all_seen_zones.is_empty();
-    for kind in [ValueKind::Identifier, ValueKind::Url, ValueKind::Path] {
-        let res = index.resolve(key, raw, kind);
-        if res.forced_zone3
-            || res.matched_schema_literal
-            || !res.all_seen_zones.is_empty()
-            || (!generic_matched && res.confusable_of_trusted_value)
-        {
-            worst = worst.combine(res.effective_zone);
-        }
-    }
-    worst
-}
-
-/// Checks whether `raw` matches any observed Zone 3 entry, confusable skeleton,
-/// `tenant_forced_zone3` entry, or pinned schema/prompt literal (`INS-094`)
-/// across all `ValueKind`s without forcing short schema keys (e.g. `"id"`) or
-/// benign numeric literals (e.g. `10`) to Zone 3 on an untainted ephemeral tree.
-fn resolve_matched_or_unmatched_zone(raw: &str, index: &ArgZoneIndex, key: &HmacKey) -> DataZone {
-    if tatarus_inspection::has_stealth_chars(raw)
-        || raw.len() > tatarus_inspection::MAX_NORMALIZE_BYTES
-    {
-        return DataZone::Zone3;
-    }
-    let mut worst = index.unmatched_zone();
-    let generic = index.resolve(key, raw, ValueKind::Generic);
-    let generic_matched = !generic.all_seen_zones.is_empty();
-    if generic.forced_zone3
-        || generic.matched_schema_literal
-        || generic_matched
-        || generic.confusable_of_trusted_value
-    {
-        worst = worst.combine(generic.effective_zone);
-    }
-    for kind in [ValueKind::Identifier, ValueKind::Url, ValueKind::Path] {
-        let res = index.resolve(key, raw, kind);
-        if res.forced_zone3
-            || res.matched_schema_literal
-            || !res.all_seen_zones.is_empty()
-            || (!generic_matched && res.confusable_of_trusted_value)
-        {
-            worst = worst.combine(res.effective_zone);
-        }
-    }
-    worst
-}
-
-fn resolve_canon_value_zone(
-    value: &tatarus_canon::Value,
-    index: &ArgZoneIndex,
-    key: &HmacKey,
-) -> DataZone {
-    let mut worst: Option<DataZone> = None;
-    let mut fold = |z: DataZone| {
-        worst = Some(match worst {
-            Some(prev) => prev.combine(z),
-            None => z,
-        });
-    };
-    let mut stack = vec![value];
-    while let Some(cur) = stack.pop() {
-        match cur {
-            tatarus_canon::Value::String(s) => {
-                fold(resolve_string_zone(s, index, key));
-            }
-            tatarus_canon::Value::Null => {
-                fold(resolve_matched_or_unmatched_zone("null", index, key));
-            }
-            tatarus_canon::Value::Bool(b) => {
-                fold(resolve_matched_or_unmatched_zone(
-                    if *b { "true" } else { "false" },
-                    index,
-                    key,
-                ));
-            }
-            tatarus_canon::Value::Number(_) => {
-                let text = tatarus_canon::canonical_bytes_of(cur)
-                    .ok()
-                    .and_then(|bytes| String::from_utf8(bytes).ok());
-                match text {
-                    Some(s) => fold(resolve_matched_or_unmatched_zone(&s, index, key)),
-                    None => fold(DataZone::Zone3),
-                }
-            }
-            tatarus_canon::Value::Array(items) => {
-                if items.is_empty() {
-                    fold(index.unmatched_zone());
-                } else {
-                    stack.extend(items.iter());
-                }
-            }
-            tatarus_canon::Value::Object(fields) => {
-                if fields.is_empty() {
-                    fold(index.unmatched_zone());
-                } else {
-                    for (k, v) in fields {
-                        fold(resolve_matched_or_unmatched_zone(k, index, key));
-                        stack.push(v);
-                    }
-                }
-            }
-        }
-    }
-    worst.unwrap_or_else(|| index.unmatched_zone())
-}
-
-/// Validates `arg_zones` against both raw `canonical` arguments and
-/// schema-`projected` arguments, returning `(cedar_arg_zones, omitted_zone3)`:
-///
-/// - Every key in `projected` must have a `1 | 2 | 3` entry in `arg_zones`.
-/// - Every key in `arg_zones` must exist in raw `canonical` top-level arguments
-///   (so forged keys absent from the request fail closed, while valid
-///   nullable-`null`, `Opaque`, and `additionalProperties` keys omitted by
-///   [`tatarus_schema::project`] are accepted).
-/// - If any argument omitted from `projected` carries Zone 3 (`untrusted`),
-///   `omitted_zone3` is `true` so `CallContext.tree` raises `untrusted_content`
-///   (`INV-10`), preventing opaque/extra arguments from bypassing taint guards.
-fn validate_and_project_arg_zones(
-    arg_zones: &JsonValue,
-    canonical: &tatarus_canon::Value,
-    projected_input: &JsonValue,
-) -> Option<(JsonValue, bool)> {
-    let zone_obj = arg_zones.as_object()?;
-    let tatarus_canon::Value::Object(raw_map) = canonical else {
-        return None;
-    };
-    let in_map = projected_input.as_object()?;
-    if !in_map.keys().all(|k| zone_obj.contains_key(k)) {
-        return None;
-    }
-    let mut projected_zones = JsonMap::with_capacity(in_map.len());
-    let mut omitted_zone3 = false;
-    for (k, v) in zone_obj {
-        let num = v.as_u64()?;
-        if !(1..=3).contains(&num) {
-            return None;
-        }
-        if !raw_map.contains_key(k.as_str()) {
-            return None;
-        }
-        if in_map.contains_key(k) {
-            projected_zones.insert(k.clone(), v.clone());
-        } else if num == 3 {
-            omitted_zone3 = true;
-        }
-    }
-    // Fail closed if a raw argument key was omitted from both the projected
-    // Cedar input and `arg_zones`: treat unclassified omitted data as Zone 3.
-    if raw_map.iter().any(|(k, _)| !zone_obj.contains_key(k)) {
-        omitted_zone3 = true;
-    }
-    Some((JsonValue::Object(projected_zones), omitted_zone3))
-}
-
-fn raise_untrusted_taint(view: TaintView) -> TaintView {
-    match view {
-        TaintView::Known(mut flags) => {
-            flags.untrusted_content = true;
-            TaintView::Known(flags)
-        }
-        TaintView::Assumed | TaintView::Unknown => view,
-    }
-}
 
 const fn target_kind_rank(kind: TargetKind) -> u8 {
     match kind {
@@ -282,113 +91,6 @@ fn hold_refusal_reason(cedar_holds: Option<&Holds>, advisor_hold: Option<&Adviso
     } else {
         Reason::ApprovalRequired
     }
-}
-
-/// Request submitted to [`DecisionEngine::evaluate_call`].
-pub struct EngineCallRequest<'a> {
-    /// Tenant isolation key (`DEP-031`).
-    pub tenant_id: &'a str,
-    /// Trace ID propagated into refusals and receipts.
-    pub trace_id: &'a TraceId,
-    /// Delegation tree (`Txn`) identifier (`DEP-246`).
-    pub txn: &'a Txn,
-    /// Authenticated caller principal (from mTLS + Registry).
-    pub principal: Principal,
-    /// Dispatches use `ToolsCall`. Evaluate `ToolsList` directly in policy
-    /// when simulating listing visibility without releasing a request.
-    pub action: PolicyAction,
-    /// Registry-authoritative tool metadata including [`ActionClasses`] (`RMP-050`).
-    pub tool: Tool,
-    /// Compiled Gate 4 argument schema for `tool`.
-    pub schema: &'a CompiledSchema,
-    /// Raw JSON request arguments bytes parsed via RFC 8785 strict canonical parser.
-    pub raw_arguments_json: &'a [u8],
-    /// Per-argument data zones JSON object (`{"arg": 1|2|3}`).
-    pub arg_zones: JsonValue,
-    /// Authenticated user subject (`RMP-053`).
-    pub sub: Subject,
-    /// Optional pod UID for per-replica budget scoping (`IDN-039`).
-    pub pod: Option<tatarus_core::PodUid>,
-    /// Verified token scopes.
-    pub scope: BTreeSet<ScopeName>,
-    /// Delegation tree taint state.
-    pub tree_taint: TaintView,
-    /// Registry snapshot captured for this request, after signature and version checks.
-    pub registry: Arc<Registry>,
-    /// The route the call arrived on. The Engine reads the route's signed
-    /// behaviour thresholds from `registry`. `None` for an enforcement point
-    /// that has no route; a route the snapshot does not hold is refused, and
-    /// a gateway call naming no route is refused when the snapshot holds a
-    /// route to the tool's backend, so a signed tightening cannot be dropped
-    /// by omission.
-    pub route: Option<&'a RouteId>,
-    /// The final transport message. It must carry exactly the validated arguments.
-    pub request_payload: &'a [u8],
-    /// Authority independently verified by the workflow or owner verifier.
-    pub task_grant: Option<VerifiedAuthority>,
-    /// Enforcement point mode.
-    pub mode: EnforcementMode,
-    /// Whether high-assurance mode is active.
-    pub high_assurance: bool,
-    /// Remaining delegation hops.
-    pub hops_left: u8,
-    /// Signing key custody class.
-    pub key_custody: KeyCustody,
-    /// Pre-verified human approvals bound to this exact request.
-    pub approved_rules: VerifiedApprovals,
-    /// Estimated budget units to reserve before dispatch.
-    pub estimated_budget_units: u64,
-    /// Current Valkey connectivity / per-node outage share (`DEP-154`).
-    pub outage_share: OutageShare,
-    /// Request hint. Only [`DecisionEngine::with_advisor`] or [`DecisionEngine::set_advisor`]
-    /// determines whether permitted or held calls consult the advisor.
-    pub consult_advisor: bool,
-    /// Operation identifier for allowed dispatch.
-    pub operation_id: OperationId,
-    /// Resolved PEP dispatch target.
-    pub target: Target,
-    /// Optional approval ticket ID to attach when held.
-    pub hold_ticket_id: Option<TicketId>,
-}
-
-/// Summary kind recorded on every [`EngineDecisionRecord`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecordedOutcome {
-    /// Call passed validation, policy, advisor, budget, behaviour and task-grant checks.
-    Allow,
-    /// Validation, policy, advisor, behaviour or task grant denied the call.
-    /// [`EngineDecisionRecord::anomaly`] identifies a behaviour threshold denial.
-    Deny,
-    /// Call was held for human approval.
-    Hold,
-    /// Call was refused due to identity budget or tree call cap (HTTP 429).
-    BudgetExhausted,
-    /// External advisor failed closed (HTTP 503).
-    Outage,
-}
-
-/// Structured audit record emitted for every Engine evaluation (`RMP-050`, `RMP-062`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EngineDecisionRecord {
-    /// Tenant identifier.
-    pub tenant_id: String,
-    /// Registry-authoritative action classes recorded verbatim (`RMP-050`).
-    pub action_classes: ActionClasses,
-    /// Registry-authoritative effect.
-    pub effect: Effect,
-    /// Version of the platform floor the call was judged under.
-    pub floor_version: BundleVersion,
-    /// Outcome classification.
-    pub outcome: RecordedOutcome,
-    /// Signed grant considered by the decision, when present and valid.
-    pub task_grant_digest: Option<Sha256Digest>,
-    /// Canonical input digest when Cedar issued a permit, even if a later gate refused.
-    pub input_digest: Option<Sha256Digest>,
-    /// Elapsed Cedar policy evaluation latency in microseconds (`RMP-062`).
-    pub policy_eval_micros: u64,
-    /// The behaviour threshold that denied the call, when the deny came from the
-    /// fixed-threshold detector (`THR-050`).
-    pub anomaly: Option<Anomaly>,
 }
 
 /// A single Engine decision. Neither its permit nor its decision input can be
@@ -627,185 +329,6 @@ fn dispatch_binding(
         policy_version: versions_digest(&versions)?,
         request_digest: tatarus_crypto::sha256(req.request_payload),
     })
-}
-
-/// Outcome of [`DecisionEngine::evaluate_call`].
-pub enum EngineDecision {
-    /// Call is allowed; carries unforgeable [`Permit`] and budget [`Reservation`].
-    Allow(Box<EngineAllowed>),
-    /// Call is denied at Gate 4 (validation) or Gate 5 (authorization).
-    Deny {
-        /// Canonical refusal for the caller.
-        refusal: Refusal,
-        /// Optional Cedar [`Denial`] detail when Cedar refused.
-        policy_denial: Option<Box<Denial>>,
-    },
-    /// Call is held for human approval (`POL-015`).
-    Hold {
-        /// Canonical refusal (`ApprovalRequired` or `ApprovalPendingGroup`).
-        refusal: Refusal,
-        /// Cedar holds (if held by Cedar).
-        cedar_holds: Option<Holds>,
-        /// Advisor hold (rule and approver specification) when narrowed by the external advisor.
-        advisor_hold: Option<Box<AdvisorHold>>,
-        /// Optional ticket ID for PEP `Pending` replies.
-        ticket: Option<TicketId>,
-    },
-    /// Call exceeded identity budget or tree call cap (HTTP `429` + `Retry-After`, `LIFE-199`).
-    BudgetDenied {
-        /// Canonical refusal with `Retry-After`.
-        refusal: Refusal,
-        /// Budget refusal detail.
-        detail: BudgetDenyReason,
-    },
-    /// External advisor timed out or failed closed (HTTP `503` + `Retry-After`).
-    Outage {
-        /// Canonical refusal (`DependencyUnavailable`).
-        refusal: Refusal,
-        /// Advisor failure reason.
-        failure: AdvisorFailure,
-    },
-}
-
-/// Non-mutating pre-dispatch policy assessment produced by
-/// [`crate::SharedEngine::assess_for_approval`].
-///
-/// Runs Gate 4 (canonical argument validation, schema projection, `arg_zones`,
-/// `RecordCheck`, `VerifiedTaskGrant` assessment, and exact `policy_version`
-/// digest computation) plus Gate 5a (Cedar) and Gate 5b (external advisor)
-/// without mutating budgets, behaviour counters, open operations, or durable
-/// grant counters.
-pub enum ApprovalAssessment {
-    /// Policy already permits the call under the active grant and rules.
-    Allow {
-        /// Exact policy bundle version digest enforced by Gate 5 at dispatch.
-        policy_version: Sha256Digest,
-    },
-    /// Cedar and/or the external advisor hold the call for human approval.
-    Hold {
-        /// Exact policy bundle version digest enforced by Gate 5 at dispatch.
-        policy_version: Sha256Digest,
-        /// Cedar holds, when Cedar held the call.
-        cedar_holds: Option<Holds>,
-        /// Advisor hold, when the external advisor narrowed to a hold.
-        advisor_hold: Option<Box<AdvisorHold>>,
-    },
-    /// Call is refused by Gate 4, Cedar, or the external advisor.
-    Deny {
-        /// Canonical refusal.
-        refusal: Refusal,
-    },
-    /// External advisor timed out or was unavailable (fail-closed, retryable).
-    Outage {
-        /// Canonical refusal (`DependencyUnavailable`).
-        refusal: Refusal,
-    },
-}
-
-/// Complete Engine evaluation output pairing the [`EngineDecision`] with its
-/// [`EngineDecisionRecord`] (`RMP-050`).
-pub struct EvaluationOutput {
-    /// The enforcement decision.
-    pub decision: EngineDecision,
-    /// Receipt record capturing exact [`ActionClasses`] (`RMP-050`) and Cedar latency (`RMP-062`).
-    pub record: EngineDecisionRecord,
-}
-
-impl EvaluationOutput {
-    /// Converts this Engine outcome into a [`tatarus_pep::EngineReply`] bound to `tag`.
-    #[must_use]
-    pub fn into_pep_reply(self, tag: EchoedTag) -> EngineReply<EngineAllowed> {
-        let answer = match self.decision {
-            EngineDecision::Allow(allowed) => EngineAnswer::Allow(Allowed {
-                request_digest: allowed.request_digest(),
-                policy_version: allowed.policy_version(),
-                registry_version: allowed.registry_version(),
-                operation: allowed.operation().clone(),
-                target: allowed.target.clone(),
-                payload: *allowed,
-            }),
-            EngineDecision::Deny { refusal, .. }
-            | EngineDecision::BudgetDenied { refusal, .. }
-            | EngineDecision::Outage { refusal, .. } => EngineAnswer::Refuse(refusal),
-            EngineDecision::Hold {
-                refusal, ticket, ..
-            } => {
-                if let Some(ticket) = ticket {
-                    EngineAnswer::Pause(Pending { refusal, ticket })
-                } else {
-                    // `AG-AUD-034` / `AG-AUD-070`: `EngineAnswer::Refuse` MUST NOT carry a
-                    // pause-only reason (`ApprovalRequired` / `ApprovalPendingGroup`); if a
-                    // caller invokes `into_pep_reply` without minting/attaching a `TicketId`,
-                    // fail closed explicitly as `Reason::PolicyError` at `Stage::Authorize`.
-                    let mut err_refusal = Refusal::new(Reason::PolicyError, Stage::Authorize);
-                    if let Some(trace_id) = refusal.trace_id {
-                        err_refusal = err_refusal.with_trace(trace_id);
-                    }
-                    EngineAnswer::Refuse(err_refusal)
-                }
-            }
-        };
-        EngineReply { tag, answer }
-    }
-}
-
-// Only stages actually reached can contribute these fields. Derive the recorded
-// outcome from the final decision so a new decision cannot silently diverge.
-struct EvaluationFacts {
-    floor_version: BundleVersion,
-    task_grant_digest: Option<Sha256Digest>,
-    input_digest: Option<Sha256Digest>,
-    policy_eval_micros: u64,
-    anomaly: Option<Anomaly>,
-}
-
-impl EvaluationFacts {
-    const fn new(floor_version: BundleVersion) -> Self {
-        Self {
-            floor_version,
-            task_grant_digest: None,
-            input_digest: None,
-            policy_eval_micros: 0,
-            anomaly: None,
-        }
-    }
-
-    fn finish(self, req: &EngineCallRequest<'_>, decision: EngineDecision) -> EvaluationOutput {
-        let outcome = match &decision {
-            EngineDecision::Allow(_) => RecordedOutcome::Allow,
-            EngineDecision::Deny { .. } => RecordedOutcome::Deny,
-            EngineDecision::Hold { .. } => RecordedOutcome::Hold,
-            EngineDecision::BudgetDenied { .. } => RecordedOutcome::BudgetExhausted,
-            EngineDecision::Outage { .. } => RecordedOutcome::Outage,
-        };
-        EvaluationOutput {
-            decision,
-            record: EngineDecisionRecord {
-                tenant_id: req.tenant_id.to_owned(),
-                action_classes: req.tool.classes.clone(),
-                effect: req.tool.effect,
-                floor_version: self.floor_version,
-                outcome,
-                task_grant_digest: self.task_grant_digest,
-                input_digest: self.input_digest,
-                policy_eval_micros: self.policy_eval_micros,
-                anomaly: self.anomaly,
-            },
-        }
-    }
-}
-
-impl EngineCallRequest<'_> {
-    fn refusal(&self, reason: Reason, stage: Stage) -> Refusal {
-        Refusal::new(reason, stage).with_trace(self.trace_id.clone())
-    }
-
-    fn deny(&self, reason: Reason, stage: Stage) -> EngineDecision {
-        EngineDecision::Deny {
-            refusal: self.refusal(reason, stage),
-            policy_denial: None,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -1362,6 +885,71 @@ impl DecisionEngine {
     #[must_use]
     pub fn policy_snapshot(&self) -> Arc<PolicyStore> {
         Arc::clone(&self.rules.policy_store)
+    }
+
+    /// Validates that `next` can replace the active [`PolicyStore`] without
+    /// mutating engine state: same trust domain, monotonic platform floor
+    /// version (`>=`), and monotonic bundle version (`>=`) for every team
+    /// present in both stores.
+    ///
+    /// # Errors
+    /// Returns [`PolicyReloadError`] on trust-domain mismatch or version rollback.
+    pub fn check_policy_store_replacement(
+        &self,
+        next: &PolicyStore,
+    ) -> Result<PolicyStoreSwap, PolicyReloadError> {
+        let current = &self.rules.policy_store;
+        if next.trust_domain() != current.trust_domain() {
+            return Err(PolicyReloadError::TrustDomainMismatch);
+        }
+        let previous_floor = current.floor_version();
+        let next_floor = next.floor_version();
+        if next_floor.0 < previous_floor.0 {
+            return Err(PolicyReloadError::FloorRollback {
+                current: previous_floor.0,
+                next: next_floor.0,
+            });
+        }
+        for (namespace, prev_version) in current.team_versions() {
+            if let Some(next_version) = next.team_version(namespace)
+                && next_version.0 < prev_version.0
+            {
+                return Err(PolicyReloadError::TeamRollback {
+                    namespace: namespace.clone(),
+                    current: prev_version.0,
+                    next: next_version.0,
+                });
+            }
+        }
+        Ok(PolicyStoreSwap {
+            previous_floor,
+            next_floor,
+        })
+    }
+
+    /// Hot-swaps the active [`PolicyStore`] while preserving 100% of live
+    /// budget reservations, spend totals, behaviour detector history, task
+    /// grants, and open/finalized operation tracking.
+    ///
+    /// Always allocates a fresh `Arc<Rules>` and `Arc<PolicyStore>` so any
+    /// concurrent evaluation started under the previous snapshot fails
+    /// `Arc::ptr_eq` at commit time rather than committing a stale permit.
+    ///
+    /// # Errors
+    /// Returns [`PolicyReloadError`] without modifying the active store if
+    /// trust-domain or monotonicity checks fail.
+    pub fn replace_policy_store(
+        &mut self,
+        next: PolicyStore,
+    ) -> Result<PolicyStoreSwap, PolicyReloadError> {
+        let swap = self.check_policy_store_replacement(&next)?;
+        self.rules = Arc::new(Rules {
+            policy_store: Arc::new(next),
+            advisor_required: self.rules.advisor_required,
+            grant_counter: self.rules.grant_counter.clone(),
+            record_check: self.rules.record_check.clone(),
+        });
+        Ok(swap)
     }
 
     /// Computes the exact policy bundle version digest bound into dispatch
