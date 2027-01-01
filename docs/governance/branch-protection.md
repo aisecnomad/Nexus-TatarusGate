@@ -4,7 +4,9 @@ What the repository's rulesets enforce and what they do not. Rulesets are owner 
 
 ## Active rulesets
 
-The GitHub API returned two active rulesets on 13 December 2026. This snapshot predates activation of the proposed review requirement.
+The GitHub API returned two active rulesets on 13 December 2026. A fresh
+read of [the main ruleset](https://github.com/aisecnomad/Nexus-TatarusGate/rules/28669761)
+on 1 January 2027 confirmed the review requirement was still pending.
 
 ### Ruleset `main` (28669761), applied 2026-12-07
 
@@ -21,7 +23,9 @@ The GitHub API returned two active rulesets on 13 December 2026. This snapshot p
 
 **Enforces:** no direct push to `main`, no force-push, no merge without green `Verified CI` on an up-to-date head, no merge with unresolved review threads, no merge that CodeQL or code quality fails.
 
-At this snapshot GitHub required zero reviews and did not require a fresh approval from someone other than the last pusher. The policy below requires both settings to change.
+On 1 January 2027 the read-only preview proposed raising the required review
+count from zero to one and enabling approval of the most recent reviewable
+push. Neither setting was applied by the preview.
 
 The [Release 1a candidate preflight](../how-to/review-release-candidate.md#check-the-branch-policy)
 rejects that policy. It checks the independently supplied GitHub export during
@@ -52,7 +56,7 @@ The [recommended baseline](recommended-ruleset.json) retains the observed target
 Keep the existing ruleset and its checks. Applying these settings requires an owner.
 CI validates the committed recommendation on every PR. It cannot change or prove live settings.
 
-1. Confirm a second trusted maintainer has accepted write access and can review the
+1. Confirm a second trusted maintainer has accepted direct write access and can review the
    owner's PRs. Sessions using the same GitHub login cannot approve each other's
    work. With only two maintainers, have the author push all revisions so the other
    maintainer can approve the latest push.
@@ -63,19 +67,23 @@ CI validates the committed recommendation on every PR. It cannot change or prove
    strict Verified CI. Keep the bypass list empty.
    Apply only these two review changes in the live settings once the rehearsal passes.
    Do not replace the live ruleset with a static copy or lower a stronger review count.
-3. Obtain a fresh export with an identity that can read the bypass list. In a
+3. Follow the [maintainer procedure](../how-to/add-a-maintainer.md) to
+   check current access and enforcement. Obtain a fresh export with an
+   identity that can read the direct collaborator list and bypass list. In a
    separately reviewed checkout, run the following from the repository root.
 
 ```sh
 set -eu
+tools/governance/apply-review-gate.sh --check
 out="$(mktemp -d)"
 gh api repos/aisecnomad/Nexus-TatarusGate/rulesets/28669761 > "$out/main.json"
 python3 -I tools/ci/check_main_ruleset.py "$out/main.json"
 ```
 
-The checker exits nonzero for the December 13 snapshot, a template without the
-repository identity, a missing bypass list or an unmet protection. It checks the
-supplied export offline. The owner must verify the export's source and freshness
+The live check requires two distinct direct user accounts with push access.
+The offline checker validates the ruleset export alone. It exits nonzero for
+the 1 January snapshot, a template without the repository identity, a missing
+bypass list or an unmet protection. The owner must verify the export's source and freshness
 and keep it with the rehearsal results. If GitHub reports a changed policy, review
 the difference before acting. Preserve all stronger protections.
 
@@ -93,6 +101,18 @@ commits remain pending publication of signing keys. Approval of a pull request
 does not satisfy the separate two-maintainer release policy.
 
 [GitHub ruleset reference](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
+
+## Repository description
+
+After the scope change lands, the owner should update the GitHub **About**
+description to match the [README](../../README.md). Proposed wording follows.
+
+> A deterministic MCP gateway for tool calls routed through Envoy.
+
+Reload the repository page and verify the public description. Record the
+date and result in the [coordination ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
+The broader Agent Control Plane remains a design goal. Editing the README
+or applying branch protection leaves the GitHub description unchanged.
 
 ## Settings outside rulesets
 

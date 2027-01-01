@@ -100,7 +100,7 @@ use tatarus_wal::outbox::OutcomeJournal;
 use tatarus_wal::{MtlsTransport, WalClient};
 use tokio::signal::unix::{SignalKind, signal};
 
-use cli::{Args, Command, ServeArgs, parse_address, replication};
+use cli::{Args, Command, ServeArgs, check_write_counter, parse_address, replication};
 use reload::{
     IDENTITY_RELOAD_INTERVAL, RuntimeParts, WriteAuthoritySpec, fetch_working_certificates, finish,
     report_feed,
@@ -244,6 +244,12 @@ async fn run(args: ServeArgs) -> Result<()> {
         args.security_adapters.is_none() || args.accounting_dir.is_some(),
         "--security-adapters requires --accounting-dir on persistent storage; initialize once with --initialize-accounting and resume without that flag"
     );
+    check_write_counter(
+        args.security_adapters.as_deref(),
+        args.write_authority_listen,
+        args.grant_counter_dir.as_deref(),
+        args.grant_counter_postgres.as_deref(),
+    )?;
     let roots = Sha256Digest::from_hex(&args.trust_roots_sha256).context("--trust-roots-sha256")?;
     let paths = InputPaths {
         trust_roots: args.trust_roots,

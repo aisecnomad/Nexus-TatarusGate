@@ -37,6 +37,9 @@ SCHEMA = "tatarus.cluster-record.v1"
 # deploy/helm/tatarusgate/templates/workloads.yaml labels each log replica Pod.
 REPLICA_LABEL = ("app.kubernetes.io/component", "wal")
 REPLICAS = 3
+# The sole permitted environment binding on the processor's staging container.
+STAGE_POD_ENV = [{"name": "TATARUS_STAGE_POD_NAME",
+                  "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.name"}}}]
 IMAGE = re.compile(r"[^\s@]+@(sha256:[0-9a-f]{64})")
 # A shared services image alone does not identify the program. These are the
 # commands and first arguments in the chart's workloads.yaml and tg.roleArgs.
@@ -268,6 +271,13 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
         args = []
     if image["command"] != [binary] or args[:1] != [first]:
         refusals.append(f"{name}/{container} is not started with the chart's command")
+    if container in ("backend", "connector"):
+        prefix = "--backend-" if container == "connector" else "--"
+        peer = ["--backend-uid", "10013"] if container == "connector" else ["--connector-uid", "10012"]
+        required = ([prefix + "socket", "/run/backend/private/records.sock"],
+                    [prefix + "credential", "/run/tatarus/private/credential"], peer)
+        if not all(given(args, option) for option in required):
+            refusals.append(f"{name}/{container} differs from the private backend socket binding")
     if container == "opa" and args != [
         "run",
         "--server",
@@ -386,6 +396,19 @@ def check_deployment(nodes, pods, deployment, qualification: str = profile.PRODU
             extra += 1
             continue
         found[name] = containers(pod)
+        if pod["spec"].get("hostNetwork", False) is not False:
+            refusals.append(f"{name} uses the host network")
+        if name == "connector" and named(pod["spec"], "containers").get("backend", {}).get("ports"):
+            refusals.append("the socket-only backend declares a network port")
+        if name == "processor":
+            expected = f"{deployment.release}-processor-0"
+            stage = named(pod["spec"], "initContainers").get("stage-inputs", {})
+            args = stage.get("args")
+            if (pod["metadata"]["name"] != expected or stage.get("env") != STAGE_POD_ENV
+                    or stage.get("envFrom") or not isinstance(args, list)
+                    or not all(isinstance(arg, str) for arg in args)
+                    or not given(args, ["--require-pod-name", expected])):
+                refusals.append("processor staging must be bound to the single assigned Pod")
         # A node still reports the images of a Pod that stopped.
         if (pod["status"].get("phase") != "Running" or pod["spec"].get("nodeName") not in machines
                 or pod["metadata"].get("deletionTimestamp") is not None):

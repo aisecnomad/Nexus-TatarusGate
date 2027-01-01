@@ -1198,13 +1198,17 @@ impl<G: Gateway> Stream<G> {
         let gateway = Arc::clone(&self.server.gateway);
         let recorded = tokio::spawn(async move {
             let (outcome, record) = answered.record(backend, reply).await.into_parts();
-            let mut unrecorded = matches!(&record, OutcomeRecord::Unrecorded(_));
+            let durable = matches!(&record, OutcomeRecord::Durable(_));
+            let settled = match hooks.write_settlement(durable) {
+                Some(finish) => tokio::task::spawn_blocking(finish).await.unwrap_or(false),
+                None => true,
+            };
+            let mut unrecorded = !settled || matches!(&record, OutcomeRecord::Unrecorded(_));
             gateway.outcome_recorded(record);
             let ruled = match outcome {
                 tatarus_envoy::ExtProcResponseOutcome::Deliver(delivery) => {
-                    // Released: the hooks closed the operation, and the
-                    // route's slot is settled here, with the stream or
-                    // without it.
+                    // A released reply can have an unresolved write. The
+                    // route slot is independent of the accounting hold.
                     gateway.delivered(delivery.operation(), delivery.settled());
                     Ruled::Deliver(delivery.into_response())
                 }

@@ -62,6 +62,7 @@ struct Rig {
 struct State {
     deny: bool,
     hold: bool,
+    hold_after_read: bool,
     unavailable: bool,
     complete: bool,
     tombstone: Option<Sha256Digest>,
@@ -140,6 +141,10 @@ impl Provider for Rig {
     async fn read_back(&self, attempt: &Attempt<'_>) -> Result<Presence, Unavailable> {
         let mut state = self.state.lock().unwrap();
         state.events.push("read-back");
+        if state.hold_after_read {
+            state.hold_after_read = false;
+            state.hold = true;
+        }
         if state.deferred && attempt.target().partition.store.as_str() == "provider-b" {
             return Ok(Presence::Present);
         }
@@ -276,4 +281,41 @@ fn key_inventory_is_total_bounded_and_contains_only_approved_partitions() {
         Err(Error::Scope)
     ));
     assert!(CustodyPlan::new(plan(), entries).is_ok());
+}
+
+#[tokio::test]
+async fn a_hold_between_providers_pauses_the_same_durable_plan_until_release() {
+    let rig = Rig::default();
+    let plan = plan();
+    let digest = plan.digest().unwrap();
+    rig.state.lock().unwrap().hold_after_read = true;
+    assert_eq!(erase(&plan, &rig, &rig, &rig).await, Ok(Outcome::LegalHold));
+    {
+        let mut state = rig.state.lock().unwrap();
+        assert_eq!(state.events, ["tombstone", "delete", "read-back"]);
+        assert_eq!(state.tombstone, Some(digest));
+        assert!(!state.complete);
+        state.hold = false;
+    }
+    assert_eq!(erase(&plan, &rig, &rig, &rig).await, Ok(Outcome::Complete));
+    let state = rig.state.lock().unwrap();
+    assert_eq!(state.tombstone, Some(digest));
+    assert!(state.complete);
+    assert!(state.events.ends_with(&["delete", "read-back", "complete"]));
+}
+
+#[test]
+fn plan_order_is_stable_and_retention_covers_the_last_backup() {
+    let first = target("provider-a", Selector::PersonalPartition);
+    let mut last = target("provider-b", Selector::PersonalPartition);
+    last.backups_expire_at = UnixMillis::from_secs(300);
+    let reversed = vec![last.clone(), first.clone()];
+    let ordered = vec![first, last];
+    let a = Plan::new(operation(), ns(), person(), reversed).unwrap();
+    let b = Plan::new(operation(), ns(), person(), ordered).unwrap();
+    assert_eq!(a.tenant(), &ns());
+    assert_eq!(a.subject(), &person());
+    assert_eq!(a.retain_until(), UnixMillis::from_secs(300));
+    assert_eq!(a.digest().unwrap(), b.digest().unwrap());
+    assert_ne!(a.digest().unwrap(), plan().digest().unwrap());
 }

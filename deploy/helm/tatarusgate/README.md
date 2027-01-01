@@ -25,6 +25,21 @@ resets the accounting file. Follow the [one-time full-configuration ceremony](..
 before ordinary resume. The deployment collector refuses `--initialize-accounting`
 during evidence collection. One persistent local journal does not enable replicas.
 
+Keep one processor StatefulSet at one replica. The processor Service selects
+only `NAME-processor-0`. Before staging files, the init container checks the
+actual Pod name supplied by Kubernetes against this same name. Scaling to more
+ordinals leaves them unable to start the processor. Upgrade the chart and
+services image together. An old staging binary rejects the new option. After
+an accidental scale-out, restore one replica and confirm that ordinal zero
+resumed the original claim and is the only ready endpoint.
+
+This guard does not provide distributed locking or active-active failover.
+Restrict changes to workloads, Pod labels, Services, storage and scale
+subresources. Do not force-delete the writer or start a parallel release
+with the same authority. Fence the old writer before recovering the Pod on
+another node. The three WAL members replicate receipts, not session keys,
+budgets or behaviour counts.
+
 Only the staging init container mounts the processor's whole state claim. It
 creates or repairs the owned `private` directory as mode `0700`; the serving
 processor mounts that `subPath` directly at `/var/lib/tatarus/private`. The
@@ -139,7 +154,7 @@ tokenEntry:
   podLabels: {app.kubernetes.io/name: authorized-edge}
 ```
 
-For a replicated processor route, set `intent_feed.all_replicas` to true in
+When the processor writes to three receipt WAL replicas, set `intent_feed.all_replicas` to true in
 the [Token Service configuration](../../../docs/how-to/run-the-token-service.md).
 Match `intent_feed.replica` to one exact member of `receipt_wal.replicas`.
 The service reads every configured WAL member with independent mTLS sessions.

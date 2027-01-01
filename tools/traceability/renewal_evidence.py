@@ -278,7 +278,11 @@ def installed_sources(pods, deployment, sources, values) -> dict[str, str]:
             for container in spec.get(field, []):
                 require(isinstance(container, dict) and cluster_record.text(container.get("name"))
                         and container["name"] not in containers, "invalid renewal Pod container")
-                for forbidden in ("env", "envFrom", "volumeDevices"):
+                guard = role == "processor" and container["name"] == "stage-inputs"
+                required_env = cluster_record.STAGE_POD_ENV if guard else []
+                require(container.get("env", []) == required_env,
+                        "renewal Pod container differs from its reviewed env")
+                for forbidden in ("envFrom", "volumeDevices"):
                     require(not container.get(forbidden),
                             f"renewal Pod container sets unreviewed {forbidden}")
                 containers[container["name"]] = container

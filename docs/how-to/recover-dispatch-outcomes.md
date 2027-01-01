@@ -39,6 +39,47 @@ recorder leaves any unconfirmed copy for reconciliation.
    startup. Do not erase the directory, replace a signature or infer success
    from an empty backlog.
 
+## Resolve a blocked write
+
+The buffered gateway requires an approved write to carry a nonempty string
+at its registered idempotency argument. The intent binds the digest of the
+canonical value. Preserve the original key privately at the connector. Do
+not put the key or tool arguments in an incident ticket.
+
+Within one processor the authenticated tenant and delegation tree form the
+dependency boundary. An earlier open call blocks the next write before it
+can reserve budget or reach the backend. Reads and other trees remain
+subject to their own policies. A confirmed success or rejection closes the
+write after WAL quorum and, when configured, local receipt sync. A timeout,
+lost reply, failed receipt or unconfirmed WAL append leaves the operation
+open. Treat it as unresolved even if the caller received a valid result.
+The local accounting snapshot preserves that hold across a restart. This
+does not coordinate replicas, separate trees or processors with new state.
+Run with persistent accounting and the receipt spool for qualification.
+
+The gateway on-call owns reconciliation. Route unresolved-operation logs
+to that rotation and escalate within five minutes of detection, using
+`escalate_by_ms` (Unix milliseconds). The deadline never releases a hold.
+After a crash, check open accounting entries against outstanding intents
+even when there was no alert.
+
+1. Pause writes and retain the original state, trust roots and writer
+   identity. Match the tenant, operation, transaction and idempotency digest
+   to the signed intent, grant, approval use, mint record and backend journal.
+2. Restore quorum and verify the signed outcome and receipt against the
+   backend evidence. A replayed WAL record alone cannot release a hold.
+   Obtain independent review and retain the evidence and reviewer decision.
+   If evidence is missing or inconsistent, keep the operation open.
+3. For a confirmed result only, stop the processor and use a trusted offline
+   embedding of the same configured engine. Reopen the original directory
+   with `SharedEngine::enable_local_accounting(path, false)`. Through
+   `SharedEngine::with`, call `DecisionEngine::close_tenant_operation` with
+   that tenant and operation, `Outcome::Committed` or `Outcome::Rejected`,
+   and the verified charge or `None` for the reservation. Require `Ok(true)`
+   and verify the persisted state before resuming traffic. There is no
+   network override or automatic timeout. Never reset accounting or replay
+   the write to clear a hold.
+
 ## Check before qualifying RC-7
 
 The [stock Envoy write rehearsal](qualify-the-read-pilot.md) cuts off outcome
@@ -51,6 +92,9 @@ the single note against that operation. WAL transport in this test is in process
 Run the component and backend process checks from the repository root.
 
 ```sh
+cargo test --locked -p tatarus-engine --test shared_engine gateway
+cargo test --locked -p tatarus-extproc-server --lib a_write_confirmation
+cargo test --locked -p tatarus-extproc-server --test token_exchange an_unrecorded_write
 cargo test --locked -p tatarus-dispatch-record --test dispatch_record
 cargo test --locked -p tatarus-extproc-server --test server_path
 cargo test --locked -p tatarus-connector --test backend_restart

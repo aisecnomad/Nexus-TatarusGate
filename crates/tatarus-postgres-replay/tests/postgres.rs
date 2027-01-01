@@ -436,6 +436,82 @@ async fn assert_federated_replay(
     }
 }
 
+// Three independent authenticated sessions compete for one unit of one grant.
+// Gateway-local accounting remains outside this fixture.
+async fn race_grant_writers(
+    db: &Database,
+    source: &Arc<IdentitySource>,
+    server: &SpiffeId,
+    addr: SocketAddr,
+    expires: UnixMillis,
+) {
+    let connect = || {
+        PostgresReplay::connect_grant_counter(
+            source.clone(),
+            server.clone(),
+            addr,
+            "postgres",
+            "grant_writer",
+        )
+    };
+    let charges = [GrantDebitItem {
+        clause: 0,
+        amount: 1,
+        max: 1,
+        window_ms: 60_000,
+    }];
+    let ops = [1, 2, 3].map(|id| Sha256Digest::from_bytes([id; 32]));
+    let until = Instant::now().checked_add(SETTLE).unwrap();
+    loop {
+        assert!(Instant::now() < until, "grant debit race did not settle");
+        let (Ok(a), Ok(b), Ok(c)) = (connect().await, connect().await, connect().await) else {
+            continue;
+        };
+        let grant = Sha256Digest::from_bytes(tatarus_crypto::random::random_array().unwrap());
+        let (first, second, third) = tokio::join!(
+            a.debit_grant(grant, ops[0], &charges, expires),
+            b.debit_grant(grant, ops[1], &charges, expires),
+            c.debit_grant(grant, ops[2], &charges, expires),
+        );
+        drop((a, b, c));
+        let results = [first, second, third];
+        let wins = results.iter().filter(|r| r.is_ok()).count();
+        assert!(wins <= 1, "{results:?}");
+        assert!(!results.contains(&Err(GrantDebitError::Duplicate)));
+        if results.contains(&Err(GrantDebitError::Unavailable)) {
+            // An unacknowledged commit may have consumed this grant. Start
+            // over with a new grant and never retry an ambiguous debit.
+            continue;
+        }
+        let winner = results.iter().position(Result::is_ok).expect("one winner");
+        let mut decisions = [Err(GrantDebitError::OverLimit); 3];
+        decisions[winner] = Ok(());
+        assert_eq!(results, decisions);
+        let Ok(reopened) = connect().await else {
+            continue;
+        };
+        let fresh = Sha256Digest::from_bytes([4; 32]);
+        let denied = reopened.debit_grant(grant, fresh, &charges, expires).await;
+        if denied == Err(GrantDebitError::Unavailable) {
+            continue;
+        }
+        assert_eq!(denied, Err(GrantDebitError::OverLimit));
+
+        // The primary and both synchronous standbys must have exactly the
+        // acknowledged operation, with no charge for any refused operation.
+        let rows = format!(
+            "SELECT encode(operation_key, 'hex'), clause_idx, amount
+             FROM tatarus_proof.grant_debit WHERE grant_key = decode('{}', 'hex')",
+            grant.to_hex()
+        );
+        let expected = format!("{}|0|1", ops[winner].to_hex());
+        for port in [PORT, REPLICAS[0].1, REPLICAS[1].1] {
+            assert_eq!(db.query(port, &rows), expected);
+        }
+        return;
+    }
+}
+
 async fn exercise_separate_counters(
     source: &Arc<IdentitySource>,
     server: &SpiffeId,
@@ -587,6 +663,7 @@ async fn exercise() {
     );
     db.sql("REVOKE EXECUTE ON FUNCTION tatarus_proof.advance_authenticator_counter(text,bytea,bigint) FROM grant_writer");
     exercise_separate_counters(&source, &server, addr, now.plus(ttl)).await;
+    race_grant_writers(&db, &source, &server, addr, now.plus(ttl)).await;
     let target = ResourceUri::parse("https://backend.replay.test/fixture").unwrap();
     let request = ExchangeRequest::new(
         &target,
