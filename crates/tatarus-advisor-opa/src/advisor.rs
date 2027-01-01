@@ -337,6 +337,7 @@ fn failure_of(error: &ClientError) -> AdvisorFailure {
         // The rest are a connection that could not be made, or one that ended
         // before an answer.
         ClientError::PeerCredentials
+        | ClientError::AddressDenied { .. }
         | ClientError::Connect(_)
         | ClientError::Handshake(_)
         | ClientError::IdentityMismatch(_)

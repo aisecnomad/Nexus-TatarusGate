@@ -541,9 +541,65 @@ pub struct Inputs {
     paths: InputPaths,
     trust_domain: TrustDomain,
     registry_guard: Arc<VersionGuard>,
-    policy: EngineBundleLoader,
+    policy: std::sync::Mutex<PolicyState>,
+}
+
+#[derive(Debug)]
+struct PolicyState {
+    loader: EngineBundleLoader,
+    /// Payload digest of the bundle currently installed in the live Engine.
+    installed_digest: Sha256Digest,
+    /// Platform floor version currently installed in the live Engine.
+    installed_version: BundleVersion,
     /// The schema text the running bundle was proved against.
-    policy_schema: String,
+    installed_schema: String,
+}
+
+/// A verified replacement policy bundle staged for `SIGHUP` hot reload,
+/// before either the persisted policy version guard or the live Engine swaps.
+#[derive(Debug)]
+pub struct StagedPolicy {
+    store: PolicyStore,
+    envelope: Envelope,
+    roots: TrustRoots,
+    digest: Sha256Digest,
+    schema: String,
+    version: BundleVersion,
+}
+
+impl StagedPolicy {
+    /// The staged platform policy bundle version.
+    #[must_use]
+    pub const fn version(&self) -> BundleVersion {
+        self.version
+    }
+
+    /// Borrow the verified [`PolicyStore`] before committing.
+    #[must_use]
+    pub const fn store(&self) -> &PolicyStore {
+        &self.store
+    }
+
+    /// Consume the staged bundle to extract the [`PolicyStore`] after commit.
+    #[must_use]
+    pub fn into_store(self) -> PolicyStore {
+        self.store
+    }
+
+    /// Extract the installed metadata needed to record live publication after
+    /// the Engine swaps in `store`.
+    pub(crate) fn installed_meta(&self) -> (Sha256Digest, BundleVersion, String) {
+        (self.digest, self.version, self.schema.clone())
+    }
+}
+
+/// Staged trust state and optional replacement policy bundle read together on `SIGHUP`.
+#[derive(Debug)]
+pub struct StagedReload {
+    /// Verified trust roots, staged Registry, and working certificates (empty if deferred).
+    pub trust: TrustState,
+    /// Replacement policy bundle when the on-disk policy bundle changed (or schema advanced).
+    pub policy: Option<StagedPolicy>,
 }
 
 /// What [`Inputs::open`] hands the deployment.
@@ -618,6 +674,7 @@ impl Inputs {
         let envelope: Envelope =
             parse_as(&bytes, &BUNDLE_ENVELOPE_LIMITS).map_err(LoadError::BundleEnvelope)?;
         let (store, digest) = build_policy_store(&envelope, &trust, &schema, &trust_domain, now)?;
+        let version = store.floor_version();
         // Only now do the guards advance: everything this server needs from the
         // Registry, working certificates and policy bundle is already in hand,
         // so a refusal leaves nothing half accepted that the server would run.
@@ -635,8 +692,12 @@ impl Inputs {
                 paths,
                 trust_domain,
                 registry_guard: Arc::new(registry_guard),
-                policy,
-                policy_schema: schema.text().to_owned(),
+                policy: std::sync::Mutex::new(PolicyState {
+                    loader: policy,
+                    installed_digest: digest,
+                    installed_version: version,
+                    installed_schema: schema.text().to_owned(),
+                }),
             },
             Loaded {
                 trust,
@@ -659,10 +720,14 @@ impl Inputs {
         let roots = load_roots(&self.paths, &self.trust_domain)?;
         let trust = load_trust_staged(&self.paths, roots, &self.registry_guard, now)?;
         let schema = registry_schema(&trust.registry)?;
-        if schema.text() != self.policy_schema {
+        let policy = self
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if schema.text() != policy.installed_schema {
             return Err(LoadError::SchemaMismatch {
                 registry_version: trust.registry.version(),
-                bundle_version: self.policy_version().map_or(0, |version| version.0),
+                bundle_version: policy.installed_version.0,
             });
         }
         Ok(trust)
@@ -685,10 +750,14 @@ impl Inputs {
         )?;
         let registry = Registry::load_staged(&bytes, &roots, &self.registry_guard, now)?;
         let schema = registry_schema(&registry)?;
-        if schema.text() != self.policy_schema {
+        let policy = self
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if schema.text() != policy.installed_schema {
             return Err(LoadError::SchemaMismatch {
                 registry_version: registry.version(),
-                bundle_version: self.policy_version().map_or(0, |version| version.0),
+                bundle_version: policy.installed_version.0,
             });
         }
         Ok(TrustState {
@@ -696,6 +765,142 @@ impl Inputs {
             roots,
             working_certificates: Vec::new(),
         })
+    }
+
+    /// Reads and verifies trust roots, staged Registry, and the on-disk policy
+    /// bundle together for live `SIGHUP` hot reload without advancing any
+    /// persisted version guard.
+    ///
+    /// When the policy bundle file has not changed relative to the bundle
+    /// currently installed in the live Engine and matches the staged Registry's
+    /// generated Cedar schema, [`StagedReload::policy`] is `None`. When either
+    /// the policy bundle or the Registry schema changed, the on-disk policy
+    /// bundle is verified against the staged Registry's schema (`POL-021`),
+    /// `RELEASE_1A_FLOOR`, and version monotonicity before returning
+    /// `Some(StagedPolicy)`.
+    ///
+    /// # Errors
+    /// Returns [`LoadError`] if roots, Registry, working certificates (when
+    /// `require_working_certs` is true), or the policy bundle fails verification.
+    pub fn reload_trust_and_policy_staged(
+        &self,
+        now: UnixMillis,
+        require_working_certs: bool,
+    ) -> Result<StagedReload, LoadError> {
+        let roots = load_roots(&self.paths, &self.trust_domain)?;
+        let trust = if require_working_certs {
+            load_trust_staged(&self.paths, roots, &self.registry_guard, now)?
+        } else {
+            let bytes = read_file(
+                &self.paths.registry,
+                u64::try_from(MAX_ENVELOPE_BYTES).unwrap_or(u64::MAX),
+            )?;
+            let registry = Registry::load_staged(&bytes, &roots, &self.registry_guard, now)?;
+            TrustState {
+                registry: Arc::new(registry),
+                roots,
+                working_certificates: Vec::new(),
+            }
+        };
+        let schema = registry_schema(&trust.registry)?;
+        let bytes = read_file(
+            &self.paths.policy_bundle,
+            u64::try_from(MAX_STATEMENT_BYTES).unwrap_or(u64::MAX),
+        )?;
+        let envelope: Envelope =
+            parse_as(&bytes, &BUNDLE_ENVELOPE_LIMITS).map_err(LoadError::BundleEnvelope)?;
+        let (store, digest) =
+            build_policy_store(&envelope, &trust, &schema, &self.trust_domain, now)?;
+
+        let policy_guard = self
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let unchanged = policy_guard.installed_digest == digest
+            && policy_guard.installed_schema == schema.text();
+        if unchanged {
+            return Ok(StagedReload {
+                trust,
+                policy: None,
+            });
+        }
+        let version = store.floor_version();
+        let staged_roots = trust.roots.clone();
+        Ok(StagedReload {
+            trust,
+            policy: Some(StagedPolicy {
+                store,
+                envelope,
+                roots: staged_roots,
+                digest,
+                schema: schema.text().to_owned(),
+                version,
+            }),
+        })
+    }
+
+    /// Persists a staged policy bundle in the policy version guard and floor
+    /// record using the staged trust roots, without yet marking the bundle as
+    /// installed in the live Engine.
+    ///
+    /// Call [`Self::mark_policy_installed`] only after all remaining commit
+    /// steps (Registry version guard and live Engine replacement) succeed so a
+    /// failed reload stays retryable with the same files.
+    ///
+    /// # Errors
+    /// Returns [`LoadError`] if the policy loader's version guard or floor
+    /// anchor rejects or cannot persist the bundle.
+    pub fn commit_policy_guard(
+        &self,
+        staged: &StagedPolicy,
+        now: UnixMillis,
+    ) -> Result<(), LoadError> {
+        let mut policy = self
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        policy
+            .loader
+            .apply_envelope_with_roots(&staged.envelope, &staged.roots, now)?;
+        if policy
+            .loader
+            .active()
+            .map(tatarus_pap::ActiveBundle::payload_digest)
+            != Some(staged.digest)
+        {
+            return Err(LoadError::PolicyDigest);
+        }
+        Ok(())
+    }
+
+    /// Records that `digest`/`version`/`schema` has been installed in the live
+    /// Decision Engine after commit succeeded.
+    pub fn mark_policy_installed(
+        &self,
+        digest: Sha256Digest,
+        version: BundleVersion,
+        schema: String,
+    ) {
+        let mut policy = self
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        policy.installed_digest = digest;
+        policy.installed_version = version;
+        policy.installed_schema = schema;
+    }
+
+    /// Persists a staged policy bundle in the policy version guard and floor
+    /// record and marks it installed.
+    ///
+    /// # Errors
+    /// Returns [`LoadError`] if the policy loader's version guard or floor
+    /// anchor rejects or cannot persist the bundle.
+    pub fn commit_policy(&self, staged: &StagedPolicy, now: UnixMillis) -> Result<(), LoadError> {
+        self.commit_policy_guard(staged, now)?;
+        let (digest, version, schema) = staged.installed_meta();
+        self.mark_policy_installed(digest, version, schema);
+        Ok(())
     }
 
     /// Persists a staged [`Registry`] version in the Registry version guard.
@@ -727,7 +932,12 @@ impl Inputs {
     /// The version of the policy bundle the Engine runs.
     #[must_use]
     pub fn policy_version(&self) -> Option<BundleVersion> {
-        self.policy.running_version()
+        Some(
+            self.policy
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .installed_version,
+        )
     }
 
     /// The trust domain the state is for.

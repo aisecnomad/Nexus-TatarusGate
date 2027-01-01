@@ -19,8 +19,8 @@ use tatarus_envoy::{ExchangedCredential, TokenExchangePort, TokenExchangeRequest
 use tatarus_pep::{Caller, Port, PortFailure, TargetKind};
 use tatarus_registry::{Audience, Registry};
 use tatarus_token_api::wire::{
-    ACCESS_TOKEN_TYPE, ActorBody, ConfirmationBody, ExchangeBody, MAX_CHAIN_CERTIFICATES,
-    OperationBody, TOKEN_EXCHANGE_GRANT,
+    ACCESS_TOKEN_TYPE, ActorBody, ConfirmationBody, EgressBody, ExchangeBody,
+    MAX_CHAIN_CERTIFICATES, OperationBody, TOKEN_EXCHANGE_GRANT,
 };
 use tatarus_token_api::{AnswerFault, CallError, Issued, TokenServiceClient};
 use tokio::runtime::Handle;
@@ -432,6 +432,7 @@ pub struct TokenServicePort<R> {
     wait: Duration,
     facts: FactsSlot,
     actor: ForwardedActor,
+    egress: Option<ForwardedActor>,
     failure: Option<ExchangeFailure>,
     asked: bool,
 }
@@ -444,6 +445,7 @@ impl<R> fmt::Debug for TokenServicePort<R> {
         f.debug_struct("TokenServicePort")
             .field("deadline", &self.deadline)
             .field("actor", &self.actor)
+            .field("egress", &self.egress)
             .field("failure", &self.failure)
             .field("asked", &self.asked)
             .finish_non_exhaustive()
@@ -474,9 +476,19 @@ impl<R: ExchangeRoutes> TokenServicePort<R> {
             wait: deadline.saturating_add(WAIT_GRACE),
             facts,
             actor,
+            egress: None,
             failure: None,
             asked: false,
         }
+    }
+
+    /// Bind the exchanged token's `cnf` (`x5t#S256`) to a separately attested egress
+    /// forwarding gateway certificate chain while authenticating to the Token Service
+    /// under this process's own distinct workload SVID (no cross-pod private key sharing).
+    #[must_use]
+    pub fn with_egress_binding(mut self, egress: ForwardedActor) -> Self {
+        self.egress = Some(egress);
+        self
     }
 
     /// Why the port refused, where it did.
@@ -598,6 +610,11 @@ impl<R: ExchangeRoutes> TokenServicePort<R> {
                 pod_uid: self.actor.pod_uid.clone(),
                 certificate_chain: self.actor.chain.clone(),
                 proof,
+            }),
+            egress: self.egress.as_ref().map(|egress| EgressBody {
+                spiffe_id: egress.spiffe_id.clone(),
+                pod_uid: egress.pod_uid.clone(),
+                certificate_chain: egress.chain.clone(),
             }),
         })
     }
