@@ -12,6 +12,8 @@ mod attribution;
 #[cfg(test)]
 mod common;
 #[cfg(test)]
+mod compaction;
+#[cfg(test)]
 mod e2e;
 #[cfg(test)]
 mod framed_log;

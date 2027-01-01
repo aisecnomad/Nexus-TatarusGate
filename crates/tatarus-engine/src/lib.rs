@@ -40,9 +40,11 @@
 
 mod accounting;
 pub mod advisor;
+mod arg_zones;
 pub mod behaviour;
 pub mod budget;
 pub mod circuit_breaker;
+mod decision;
 pub mod degraded;
 pub mod egress;
 pub mod engine;
@@ -74,7 +76,8 @@ pub use egress::{
 };
 pub use engine::{
     ApprovalAssessment, DecisionEngine, EngineAllowed, EngineCallRequest, EngineDecision,
-    EngineDecisionRecord, EvaluationOutput, RecordedOutcome, derive_arg_zones,
+    EngineDecisionRecord, EvaluationOutput, PolicyReloadError, PolicyStoreSwap, RecordedOutcome,
+    derive_arg_zones,
 };
 pub use envelope::{
     AuthorizedDispatch, DispatchSeal, EnvelopeError, MAX_ENVELOPE_REPLAY_ENTRIES,

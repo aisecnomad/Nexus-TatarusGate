@@ -1,6 +1,6 @@
 //! Signed local revocation statements and the gateway freshness ladder.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -29,6 +29,7 @@ const STREAM: &str = "revocation-stream-v1";
 const RECORD_DOMAIN: &str = "nexus-tatarusgate/revocation-entry/v1";
 const HEARTBEAT_DOMAIN: &str = "nexus-tatarusgate/revocation-heartbeat/v1";
 const ACK_DOMAIN: &str = "nexus-tatarusgate/revocation-ack/v1";
+const ROLLOVER_DOMAIN: &str = "nexus-tatarusgate/revocation-rollover/v1";
 /// One full legacy history plus 30 days of minute drills, the original
 /// automated pool and emergency headroom. No entry is ever retired.
 pub const MAX_ENTRIES: usize = 63_200;
@@ -193,6 +194,136 @@ impl Default for AuthorityCapacity {
     fn default() -> Self {
         Self::DEFAULT
     }
+}
+
+/// Provisioned-tenant automated revocation floor preventing noisy tenants from
+/// starving sibling tenants out of the shared automated pool (`I8`).
+///
+/// When installed via [`Authority::with_tenant_floor`]:
+/// - Only tenants listed in `provisioned_tenants` may consume automated slots.
+/// - Every provisioned tenant is guaranteed at least `per_tenant_reserved_floor`
+///   physical automated journal rows per generation, protected against burst
+///   consumption by all other tenants.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TenantFloorPolicy {
+    provisioned_tenants: BTreeSet<String>,
+    per_tenant_reserved_floor: usize,
+}
+
+impl TenantFloorPolicy {
+    /// Constructs a validated tenant floor policy.
+    ///
+    /// # Errors
+    /// Fails if no tenants are provided, any tenant name is invalid, or
+    /// `per_tenant_reserved_floor` is zero.
+    pub fn new(
+        provisioned_tenants: impl IntoIterator<Item = String>,
+        per_tenant_reserved_floor: usize,
+    ) -> Result<Self> {
+        ensure!(
+            per_tenant_reserved_floor > 0,
+            "per_tenant_reserved_floor must be at least 1"
+        );
+        let mut set = BTreeSet::new();
+        for tenant in provisioned_tenants {
+            validate_id(&tenant)?;
+            set.insert(tenant);
+        }
+        ensure!(
+            !set.is_empty(),
+            "tenant floor policy requires at least one provisioned tenant"
+        );
+        Ok(Self {
+            provisioned_tenants: set,
+            per_tenant_reserved_floor,
+        })
+    }
+
+    /// The provisioned tenant set eligible for automated writes.
+    #[must_use]
+    pub const fn provisioned_tenants(&self) -> &BTreeSet<String> {
+        &self.provisioned_tenants
+    }
+
+    /// Physical automated slots reserved exclusively for each provisioned tenant.
+    #[must_use]
+    pub const fn per_tenant_reserved_floor(&self) -> usize {
+        self.per_tenant_reserved_floor
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RolloverBody {
+    domain: String,
+    cluster: String,
+    previous_head: Head,
+    next_head: Head,
+    compacted_at_unix_ms: u64,
+    records_retained: u64,
+    records_reclaimed: u64,
+}
+
+/// Authority-signed attestation linking a compacted revocation journal
+/// generation (`next_head`) back to the prior generation's verified tip
+/// (`previous_head`) (`I8`).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenerationRolloverCertificate {
+    body: RolloverBody,
+    signature: String,
+}
+
+impl GenerationRolloverCertificate {
+    /// Verifies the rollover attestation against the authority's pinned entry
+    /// verification key and expected cluster identifier.
+    ///
+    /// # Errors
+    /// Fails if domain, cluster, clock range, or Ed25519 signature check fails.
+    pub fn verify(&self, expected_cluster: &str, key: &PublicKey) -> Result<()> {
+        ensure!(
+            self.body.domain == ROLLOVER_DOMAIN && self.body.cluster == expected_cluster,
+            "wrong revocation generation rollover scope"
+        );
+        ensure!(
+            (1..=MAX_SAFE_INTEGER).contains(&self.body.compacted_at_unix_ms),
+            "invalid rollover timestamp"
+        );
+        verify_signature(key, &canonical(&self.body)?, &self.signature)
+    }
+
+    /// Tip of the superseded journal generation.
+    #[must_use]
+    pub const fn previous_head(&self) -> &Head {
+        &self.body.previous_head
+    }
+
+    /// Tip of the newly compacted journal generation.
+    #[must_use]
+    pub const fn next_head(&self) -> &Head {
+        &self.body.next_head
+    }
+
+    /// Unix millisecond timestamp used to prune expired session cutoffs.
+    #[must_use]
+    pub const fn compacted_at_unix_ms(&self) -> u64 {
+        self.body.compacted_at_unix_ms
+    }
+}
+
+/// Outcome of [`Authority::compact_generation`].
+#[derive(Clone, Debug)]
+pub struct GenerationCompactionReport {
+    /// Verified tip of the superseded journal before compaction.
+    pub previous_head: Head,
+    /// Verified tip of the newly compacted journal generation.
+    pub next_head: Head,
+    /// Live effective entries carried forward into the new generation.
+    pub records_retained: usize,
+    /// Superseded or expired rows reclaimed from disk and physical quota.
+    pub records_reclaimed: usize,
+    /// Authority-signed certificate attesting the rollover lineage.
+    pub certificate: GenerationRolloverCertificate,
 }
 
 /// Resume a pull from a verified journal head and bind its freshness proof
@@ -656,6 +787,7 @@ pub struct Authority {
     journal: Journal<Kill>,
     freshness_key: SigningKey,
     capacity: AuthorityCapacity,
+    tenant_floor: Option<TenantFloorPolicy>,
     entries: Vec<Record<Kill>>,
     // Physical usage, including expired or superseded session cutoffs.
     automated_written: usize,
@@ -877,10 +1009,58 @@ impl Authority {
             journal,
             freshness_key,
             capacity,
+            tenant_floor: None,
             entries,
             automated_written,
             revoked,
         })
+    }
+
+    /// Configures a provisioned-tenant reserved floor inside the automated pool
+    /// (`I8`), guaranteeing each provisioned tenant at least
+    /// `policy.per_tenant_reserved_floor()` physical automated rows per
+    /// generation and rejecting automated writes for unprovisioned tenants.
+    ///
+    /// # Errors
+    /// Fails if the per-tenant floor exceeds `per_tenant_automated_cap`, or if
+    /// `provisioned_tenants.len() * per_tenant_reserved_floor` exceeds the
+    /// automated pool capacity.
+    pub fn with_tenant_floor(mut self, policy: TenantFloorPolicy) -> Result<Self> {
+        ensure!(
+            policy.per_tenant_reserved_floor <= self.capacity.per_tenant_automated_cap,
+            "per_tenant_reserved_floor cannot exceed per_tenant_automated_cap"
+        );
+        let total_reserved = policy
+            .provisioned_tenants
+            .len()
+            .checked_mul(policy.per_tenant_reserved_floor)
+            .ok_or_else(|| anyhow::anyhow!("reserved tenant floor total overflowed"))?;
+        ensure!(
+            total_reserved <= self.capacity.automated_pool_limit(),
+            "combined provisioned tenant floors exceed automated pool capacity"
+        );
+        let physical = self.physical_automated_by_tenant();
+        let mut unmet_reserved = 0usize;
+        for tenant in &policy.provisioned_tenants {
+            let used = physical.get(tenant.as_str()).copied().unwrap_or(0);
+            unmet_reserved = unmet_reserved
+                .checked_add(policy.per_tenant_reserved_floor.saturating_sub(used))
+                .ok_or_else(|| anyhow::anyhow!("unmet reserved tenant floor total overflowed"))?;
+        }
+        let remaining_pool = self.remaining_automated_pool_slots();
+        ensure!(
+            unmet_reserved <= remaining_pool,
+            "remaining automated pool capacity ({remaining_pool}) cannot satisfy unmet provisioned \
+             tenant floors ({unmet_reserved}); compact the journal or expand capacity first"
+        );
+        self.tenant_floor = Some(policy);
+        Ok(self)
+    }
+
+    /// Returns the configured provisioned-tenant floor policy, if any.
+    #[must_use]
+    pub const fn tenant_floor(&self) -> Option<&TenantFloorPolicy> {
+        self.tenant_floor.as_ref()
     }
 
     /// Return the configured V22 capacity policy for this authority.
@@ -898,9 +1078,10 @@ impl Authority {
     /// Return the automated slots that are free: what is left of the automated pool, or of
     /// the journal where operator kills have taken more than their reserve.
     ///
-    /// An operator's gauge for known limit I8. The pool is still one pool for every tenant.
-    /// Replaced and expired cutoffs release per-tenant quota but still occupy
-    /// real journal rows. The reserve must survive a restart and logout churn.
+    /// An operator's gauge for known limit I8. When [`Self::with_tenant_floor`] is configured,
+    /// each provisioned tenant's reserved floor is protected inside this pool; superseded and
+    /// expired cutoffs still occupy real journal rows until [`Self::compact_generation`] rolls
+    /// the journal over.
     #[must_use]
     pub fn remaining_automated_pool_slots(&self) -> usize {
         let pool = self
@@ -927,18 +1108,64 @@ impl Authority {
         )
     }
 
-    /// Return remaining automated slots available to `tenant` under V22 pool and per-tenant
-    /// caps, with nobody else writing in between.
+    /// Return remaining automated slots available to `tenant` under V22 pool,
+    /// per-tenant cap, and any configured [`TenantFloorPolicy`], with nobody
+    /// else writing in between.
     #[must_use]
     pub fn remaining_automated_slots_for_tenant(&self, tenant: &str) -> usize {
         let free = self.remaining_automated_pool_slots();
+        let available_pool = if let Some(policy) = &self.tenant_floor {
+            if !policy.provisioned_tenants.contains(tenant) {
+                return 0;
+            }
+            let reserved_for_others = self.reserved_automated_for_other_tenants(policy, tenant);
+            free.saturating_sub(reserved_for_others)
+        } else {
+            free
+        };
         let by_tenant = self.automated_occupancy(unix_ms().unwrap_or(0));
         let tenant_used = by_tenant.get(tenant).copied().unwrap_or(0);
         let tenant_remaining = self
             .capacity
             .per_tenant_automated_cap
             .saturating_sub(tenant_used);
-        free.min(tenant_remaining)
+        available_pool.min(tenant_remaining)
+    }
+
+    /// Physical automated journal rows written per tenant in the current
+    /// generation (including superseded and expired cutoffs).
+    fn physical_automated_by_tenant(&self) -> HashMap<&str, usize> {
+        let mut by_tenant: HashMap<&str, usize> = HashMap::new();
+        for record in &self.entries {
+            if record.body.payload.origin != KillOrigin::Automated {
+                continue;
+            }
+            let count = by_tenant
+                .entry(record.body.payload.selector.tenant.as_str())
+                .or_insert(0);
+            *count = count.saturating_add(1);
+        }
+        by_tenant
+    }
+
+    /// Physical automated slots currently owed to all provisioned tenants
+    /// other than `tenant` so their guaranteed floors cannot be starved.
+    fn reserved_automated_for_other_tenants(
+        &self,
+        policy: &TenantFloorPolicy,
+        tenant: &str,
+    ) -> usize {
+        let physical = self.physical_automated_by_tenant();
+        let mut reserved = 0usize;
+        for other in &policy.provisioned_tenants {
+            if other == tenant {
+                continue;
+            }
+            let used = physical.get(other.as_str()).copied().unwrap_or(0);
+            reserved =
+                reserved.saturating_add(policy.per_tenant_reserved_floor.saturating_sub(used));
+        }
+        reserved
     }
 
     /// Whether automated occupancy is at or above [`AUTOMATED_QUOTA_ALERT_PERCENT`] of the
@@ -992,6 +1219,99 @@ impl Authority {
         }
     }
 
+    /// Compacts the current journal into a brand-new signed journal generation
+    /// at `next_path`, carrying forward every persistent revocation and every
+    /// unexpired session cutoff (`cutoff + MAX_TREE_LIFE_MS > now_ms`), and
+    /// reclaiming superseded and expired physical rows (`I8`).
+    ///
+    /// Returns a [`GenerationCompactionReport`] containing an authority-signed
+    /// [`GenerationRolloverCertificate`] linking `previous_head` to `next_head`.
+    /// On failure before the durable swap, the current journal stays untouched.
+    ///
+    /// # Errors
+    /// Fails if `now_ms` is out of range, the current journal is unhealthy,
+    /// `next_path` already exists or cannot be durably written/synced, or
+    /// signing the rollover certificate fails.
+    pub fn compact_generation(
+        &mut self,
+        next_path: &Path,
+        now_ms: u64,
+    ) -> Result<GenerationCompactionReport> {
+        ensure!(
+            (1..=MAX_SAFE_INTEGER).contains(&now_ms),
+            "invalid compaction timestamp"
+        );
+        self.journal.require_healthy()?;
+
+        let original_len = self.entries.len();
+        let mut retained_payloads = Vec::new();
+        for (index, record) in self.entries.iter().enumerate() {
+            let kill = &record.body.payload;
+            let Some(state) = self.revoked.get(&kill.selector) else {
+                continue;
+            };
+            if state.record_index != index {
+                continue;
+            }
+            let keep = match kill.session_cutoff_unix_ms {
+                None => true,
+                Some(cutoff) => now_ms < cutoff.saturating_add(MAX_TREE_LIFE_MS),
+            };
+            if keep {
+                retained_payloads.push(kill.clone());
+            }
+        }
+        let records_retained = retained_payloads.len();
+        let records_reclaimed = original_len.saturating_sub(records_retained);
+
+        let (previous_head, next_records) =
+            self.journal.roll_over_into(next_path, retained_payloads)?;
+        let next_head = self.journal.head().clone();
+
+        let mut next_revoked: HashMap<Selector, SelectorState> =
+            HashMap::with_capacity(next_records.len());
+        let mut next_automated_written = 0usize;
+        for (index, record) in next_records.iter().enumerate() {
+            let effective = match record.body.payload.session_cutoff_unix_ms {
+                None => EffectiveKill::Persistent,
+                Some(cutoff) => EffectiveKill::SessionCutoff(cutoff),
+            };
+            next_revoked.insert(
+                record.body.payload.selector.clone(),
+                SelectorState {
+                    effective,
+                    record_index: index,
+                },
+            );
+            if record.body.payload.origin == KillOrigin::Automated {
+                next_automated_written = next_automated_written.saturating_add(1);
+            }
+        }
+        self.entries = next_records;
+        self.revoked = next_revoked;
+        self.automated_written = next_automated_written;
+
+        let body = RolloverBody {
+            domain: ROLLOVER_DOMAIN.into(),
+            cluster: self.cluster.clone(),
+            previous_head: previous_head.clone(),
+            next_head: next_head.clone(),
+            compacted_at_unix_ms: now_ms,
+            records_retained: u64::try_from(records_retained)?,
+            records_reclaimed: u64::try_from(records_reclaimed)?,
+        };
+        let signature = hex::encode(self.journal.signing_key()?.sign(&canonical(&body)?)?);
+        let certificate = GenerationRolloverCertificate { body, signature };
+
+        Ok(GenerationCompactionReport {
+            previous_head,
+            next_head,
+            records_retained,
+            records_reclaimed,
+            certificate,
+        })
+    }
+
     fn check_admission(&self, kill: &Kill) -> Result<()> {
         ensure!(
             self.entries.len() < self.capacity.max_entries,
@@ -1008,10 +1328,23 @@ impl Authority {
                 Ok(())
             }
             KillOrigin::Automated => {
+                let pool_free = self.remaining_automated_pool_slots();
                 ensure!(
-                    self.remaining_automated_pool_slots() > 0,
+                    pool_free > 0,
                     "automated revocation pool exhausted; remaining capacity reserved for operator kills"
                 );
+                if let Some(policy) = &self.tenant_floor {
+                    ensure!(
+                        policy.provisioned_tenants.contains(&kill.selector.tenant),
+                        "tenant is not in the provisioned automated revocation floor set"
+                    );
+                    let reserved_for_others =
+                        self.reserved_automated_for_other_tenants(policy, &kill.selector.tenant);
+                    ensure!(
+                        pool_free > reserved_for_others,
+                        "automated revocation capacity reserved for other provisioned tenants' floors"
+                    );
+                }
                 let now_ms = unix_ms().unwrap_or(0);
                 let by_tenant = self.automated_occupancy(now_ms);
                 // A newer cutoff for a selector that already holds a slot replaces it.

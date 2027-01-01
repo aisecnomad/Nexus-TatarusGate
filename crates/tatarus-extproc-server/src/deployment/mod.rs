@@ -58,6 +58,7 @@
 //!   its behavior requires separate qualification.
 
 mod authority;
+mod egress_cert;
 mod exchange;
 mod grant_counter;
 mod inventory;
@@ -104,6 +105,7 @@ use tokio::runtime::Handle;
 use crate::gateway::{CallParts, Gateway, RouteSettings};
 use crate::peer::PresentedPeer;
 pub(crate) use authority::{CeremonyAssessError, CeremonyRevocationCheck, StageRemoteWriteError};
+pub use egress_cert::{EgressCertError, EgressCertificate, EgressCertificateSource};
 pub use exchange::{CallExchange, ExchangeSource, ServicePort, TokenServiceExchange};
 pub use grant_counter::{PostgresGrantCounter, PostgresGrantCounterConfig};
 pub use inventory::{InventoryUnavailable, MtlsInventory, ToolInventory};
@@ -212,6 +214,12 @@ pub enum DeploymentError {
     /// The Registry version guard rejected or could not persist the staged update.
     #[error("registry commit failed: {0}")]
     RegistryCommit(#[source] Box<crate::files::LoadError>),
+    /// The policy version guard rejected or could not persist the staged policy bundle.
+    #[error("policy bundle commit failed: {0}")]
+    PolicyCommit(#[source] Box<crate::files::LoadError>),
+    /// The live Decision Engine rejected the replacement policy store.
+    #[error("policy store reload refused: {0}")]
+    PolicyReload(#[from] tatarus_engine::PolicyReloadError),
     /// An internal security-state lock was poisoned.
     #[error(transparent)]
     Poisoned(#[from] LockPoisoned),
@@ -651,6 +659,90 @@ impl<X: ExchangeSource> Deployment<X> {
         inputs: &crate::files::Inputs,
     ) -> Result<usize, DeploymentError> {
         self.install_trust(trust, keys, Some(inputs))
+    }
+
+    /// Hot-swaps the live Decision Engine's [`tatarus_policy::PolicyStore`]
+    /// while preserving all live budget reservations, spend counters, behaviour
+    /// detector history, task grants, and open/finalized operations.
+    ///
+    /// # Errors
+    /// Returns [`tatarus_engine::PolicyReloadError`] on trust-domain mismatch,
+    /// version rollback, or a poisoned engine.
+    pub fn replace_policy_store(
+        &self,
+        next: tatarus_policy::PolicyStore,
+    ) -> Result<tatarus_engine::PolicyStoreSwap, tatarus_engine::PolicyReloadError> {
+        self.shared.engine.replace_policy_store(next)
+    }
+
+    /// Atomically commits and installs a staged Registry, working certificates,
+    /// and (when changed) policy bundle on `SIGHUP` while preserving 100% of
+    /// live engine budgets, behaviour history, grants, and open operations.
+    ///
+    /// Pre-validates relationship bindings, vault bindings, and Engine policy
+    /// monotonicity BEFORE advancing any persisted version guard (`N1`).
+    ///
+    /// # Errors
+    /// A binding, monotonicity, or version-guard failure leaves the live trust,
+    /// policy store, and relationship bindings untouched.
+    pub fn replace_trust_and_policy_persisted(
+        &self,
+        reload: crate::files::StagedReload,
+        keys: WorkingKeyPolicy,
+        inputs: &crate::files::Inputs,
+        now: UnixMillis,
+    ) -> Result<(usize, Option<tatarus_engine::PolicyStoreSwap>), DeploymentError> {
+        let crate::files::StagedReload { mut trust, policy } = reload;
+        let gate = self.shared.relationship()?;
+        let bindings = self.stage_trust_bindings(&trust, gate.as_deref())?;
+        if let Some(staged_policy) = &policy {
+            self.shared
+                .engine
+                .check_policy_store_replacement(staged_policy.store())?;
+        }
+        let mut current = self
+            .shared
+            .trust
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(keys, WorkingKeyPolicy::RetainVerified) {
+            trust.working_certificates = tatarus_token_api::verified_working_certificates(
+                current.working_certificates.clone(),
+                &trust.roots,
+                &self.shared.config.token_service,
+                now,
+            )
+            .unwrap_or_default();
+        }
+        let count = trust.working_certificates.len();
+        let next = Arc::new(trust);
+        let installed_meta = if let Some(staged_policy) = &policy {
+            inputs
+                .commit_policy_guard(staged_policy, now)
+                .map_err(|err| DeploymentError::PolicyCommit(Box::new(err)))?;
+            Some(staged_policy.installed_meta())
+        } else {
+            None
+        };
+        inputs
+            .commit_registry(&next.registry)
+            .map_err(|err| DeploymentError::RegistryCommit(Box::new(err)))?;
+        let swap = match policy {
+            Some(staged_policy) => Some(
+                self.shared
+                    .engine
+                    .replace_policy_store(staged_policy.into_store())?,
+            ),
+            None => None,
+        };
+        if let Some((digest, version, schema)) = installed_meta {
+            inputs.mark_policy_installed(digest, version, schema);
+        }
+        if let Some(bindings) = bindings {
+            bindings.publish();
+        }
+        *current = next;
+        Ok((count, swap))
     }
 
     fn install_trust(

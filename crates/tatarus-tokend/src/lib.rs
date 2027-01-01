@@ -30,6 +30,7 @@ pub mod admission;
 pub(crate) mod approval_desk;
 pub mod bindings;
 pub mod config;
+pub mod cursor;
 pub mod feed;
 pub mod log;
 pub mod mintlog;
@@ -44,6 +45,7 @@ pub use admission::{AdmissionLimits, Allowance, InvalidAllowance};
 pub use bindings::{
     POD_BINDINGS_DIR, PodBindingJournal, PodBindingJournalError, PodBindingUnwritable,
 };
+pub use cursor::IntentCursorStore;
 pub use mintlog::{MintLog, MintLogUnavailable, WalMintLog};
 pub use refusals::{REFUSAL_LINES_PER_WINDOW, REFUSAL_WINDOW_SECS};
 pub use replay::MemoryReplayStore;
