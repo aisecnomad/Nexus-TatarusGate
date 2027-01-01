@@ -247,6 +247,7 @@ class SigningWorkflow(unittest.TestCase):
             self.assertEqual(JOBS[name]["permissions"], {"contents": "read"})
         for name in ("service-authorization", "service-signatures"):
             self.assertEqual(JOBS[name]["environment"], "release-1a-signing")
+        self.assertIn("--custody hardware", json.dumps(JOBS["service-authorization"]["steps"]))
         generator = JOBS["service-provenance"]
         self.assertEqual(generator["needs"], "service-authorization")
         self.assertEqual(generator["uses"], JOBS["provenance"]["uses"])

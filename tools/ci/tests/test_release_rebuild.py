@@ -183,6 +183,7 @@ class SignatureKeyCustody(unittest.TestCase):
     def test_fido2_form_passes_the_shape_check_under_both_custodies(self):
         import base64
         import struct
+        from unittest.mock import patch
 
         # Wire-valid OpenSSH sk-ssh-ed25519@openssh.com public key blob (74 bytes
         # with default "ssh:" application string -> 100 base64 characters).
@@ -194,8 +195,16 @@ class SignatureKeyCustody(unittest.TestCase):
             + struct.pack(">I", 4)
             + b"ssh:"
         )
-        key = b"sk-ssh-ed25519@openssh.com " + base64.b64encode(blob) + b" reviewer@example\n"
-        self.pub.write_bytes(key)
+        expected_key = b"sk-ssh-ed25519@openssh.com " + base64.b64encode(blob)
+        self.pub.write_bytes(expected_key + b" reviewer@example\n")
+        for hardware in (False, True):
+            with self.subTest(hardware=hardware):
+                with patch.object(release_rebuild, "run") as mock_run:
+                    returned = self.check(hardware=hardware)
+                self.assertEqual(returned, expected_key)
+                mock_run.assert_called_once()
+                call_args = mock_run.call_args.args
+                self.assertEqual(call_args[1:4], ("ssh-keygen", "-Y", "verify"))
         with self.assertRaisesRegex(ValueError, "independent signature"):
             self.check(hardware=False)
         with self.assertRaisesRegex(ValueError, "independent signature"):

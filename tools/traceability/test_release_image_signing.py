@@ -202,13 +202,20 @@ class ContainerApproval(unittest.TestCase):
 
         result = verify()
         self.assertEqual(result["gate"], "awaiting-distribution-review")
+        self.assertEqual(result["custody"], "rehearsal")
         self.assertFalse(result["multi_party_verified"])
+        self.assertNotIn("custody", result["distribution"])
         self.assertCountEqual(checked, img.BUNDLES)
+        hw_unendorsed = verify(hardware=True)
+        self.assertEqual(hw_unendorsed["custody"], "hardware")
+        self.assertFalse(hw_unendorsed["multi_party_verified"])
         proofs = self.root / "endorsements"
         proofs.mkdir()
         for role in ("builder", "maintainer-1", "maintainer-2"):
             self.sign(role, proofs, candidate.encode(result["distribution"]), img.IMAGE_REVIEW_NAMESPACE)
-        self.assertTrue(verify(proofs)["multi_party_verified"])
+        verified = verify(proofs)
+        self.assertTrue(verified["multi_party_verified"])
+        self.assertEqual(verified["custody"], "rehearsal")
         # The rehearsal's file-backed reviewer keys are refused under
         # hardware custody, before any signature is accepted.
         with self.assertRaises(ValueError) as refused:
@@ -280,6 +287,8 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(JOBS["container-package"]["needs"], "container-inventories")
         self.assertNotIn("environment", JOBS["container-package"])
         self.assertIn("prepare-package", str(JOBS["container-inventories"]["steps"]))
+        self.assertIn("--custody hardware", json.dumps(JOBS["container-inventories"]["steps"]))
+        self.assertIn("--custody hardware", json.dumps(JOBS["container-authorization"]["steps"]))
         self.assertEqual(signer["environment"], "release-1a-signing")
         self.assertNotIn("checkout", str(signer["steps"]))
         self.assertNotIn("tarfile", SIGNER)

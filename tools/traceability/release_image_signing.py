@@ -291,6 +291,7 @@ def verify_signed_archives(
     return {
         "gate": "signed-container-distribution-only" if proofs is not None else "awaiting-distribution-review",
         "record_sha256": hashlib.sha256(record).hexdigest(),
+        "custody": "hardware" if hardware else "rehearsal",
         "multi_party_verified": proofs is not None,
         "distribution": record_obj,
     }

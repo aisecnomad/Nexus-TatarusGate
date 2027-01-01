@@ -98,7 +98,8 @@ jobs:
           python3 -I -B tools/traceability/release_image_signing.py prepare-package \
             --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --input-commit "$INPUT_COMMIT" \
             --service-request-sha256 "$SERVICE_SHA256" --trust "$RUNNER_TEMP/trust" \
-            --candidate "$RUNNER_TEMP/candidate" --output "$RUNNER_TEMP/approved"
+            --candidate "$RUNNER_TEMP/candidate" --output "$RUNNER_TEMP/approved" \
+            --custody hardware
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: approved-candidate
@@ -182,7 +183,8 @@ jobs:
             --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --input-commit "$INPUT_COMMIT" \
             --service-request-sha256 "$SERVICE_SHA256" --request-sha256 "$REQUEST_SHA256" \
             --trust "$RUNNER_TEMP/trust" --binaries "$RUNNER_TEMP/unsigned/binaries" \
-            --images "$RUNNER_TEMP/unsigned/images" --output "$RUNNER_TEMP/approved"
+            --images "$RUNNER_TEMP/unsigned/images" --output "$RUNNER_TEMP/approved" \
+            --custody hardware
           printf 'digest=%s\n' "$REQUEST_SHA256" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

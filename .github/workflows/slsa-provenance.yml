@@ -457,7 +457,8 @@ jobs:
           matrix=$(python3 -I -B tools/traceability/release_signing.py authorize \
             --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --binaries "$RUNNER_TEMP/unsigned" \
             --trust "$RUNNER_TEMP/trust" --output "$RUNNER_TEMP/staged" \
-            --input-commit "$INPUT_COMMIT" --request-sha256 "$REQUEST_SHA256")
+            --input-commit "$INPUT_COMMIT" --request-sha256 "$REQUEST_SHA256" \
+            --custody hardware)
           printf 'matrix=%s\ndigest=%s\n' "$matrix" "$REQUEST_SHA256" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
