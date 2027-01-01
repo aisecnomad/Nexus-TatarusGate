@@ -21,11 +21,7 @@
 
 ---
 
-## Enforcement boundary
-
-[Release 1a](docs/release-contract.md#the-path) targets buffered MCP `tools/call` through stock Envoy, one first-party connector, one read and one reversible annotation. Only the connector should hold the backend credential. Isolate the backend from both the workload and Envoy, enforce default-deny egress, and retain independent observations for [RC-1](docs/release-contract.md#rc-1-there-is-no-way-round) before claiming isolation.
-
-The [Agent Control Plane](docs/background.md) is the design target. Direct model APIs, arbitrary APIs, A2A traffic, databases, memory, sub-agents and AgentBOM admission have no general enforcement guarantee here. Authorization does not screen an allowed payload for sensitive data or prompt injection. Keep high-impact operations disabled until the deployment can verify its approval and inspection requirements.
+**[Enforcement boundary](#enforcement-boundary)** — Only the connector should hold the backend credential. Enforce default-deny egress. Authorization does not screen payloads for sensitive data or prompt injection.
 
 ## The Why
 
@@ -333,6 +329,12 @@ For one hour, the client repeats a read after each minute’s signed revocation 
 - [Release 1a contract](docs/release-contract.md) · [Acceptance dashboard](docs/traceability/acceptance.md) · [Recorded engineering results](docs/how-to/pre-release-1a-claims.md) · [Local 10-claim checker](docs/how-to/check-engineering-claims.md) · [Qualification guide](docs/how-to/qualify-release-1a.md) · [Candidate review](docs/how-to/review-release-candidate.md)
 - [Single-image build](docs/how-to/build-pre-release-1a.md) ([chart](deploy/helm/tatarusgate/README.md), [Debian 13 `fb040fe`](docs/engineering-results/fb040fe.md)) · [Per-service build](docs/how-to/install-pre-release-1a.md) ([chart](deploy/helm/tatarusgate/README.md), [retired cluster rehearsal](examples/release-1a/README.md)) · [Commissioned build](deploy/distribution/README.md) ([chart](deploy/helm/tatarusgate/README.md), [`kind` exercise](deploy/rehearsal/commission/README.md)) · [Evaluation bundle](docs/how-to/install-evaluation-bundle.md)
 - [Stock Envoy pilot](docs/how-to/qualify-the-read-pilot.md) · [Isolated Docker pilot](docs/getting-started.md#isolated-docker-pilot) · [Embedded approval host](docs/how-to/service-approval-ceremony.md#embed-the-trusted-processor-approval-host) · [Backend replacement rehearsal](deploy/rehearsal/README.md) · [Isolated Envoy timings](docs/traceability/envoy-isolated/README.md) · [Route latency guide](docs/how-to/measure-route-latency.md) · [Revocation collector](docs/how-to/collect-revocation-evidence.md)
+
+## Enforcement boundary
+
+[Release 1a](docs/release-contract.md#the-path) targets buffered MCP `tools/call` through stock Envoy, one first-party connector, one read and one reversible annotation. Only the connector should hold the backend credential. Isolate the backend from both the workload and Envoy, enforce default-deny egress, and retain independent observations for [RC-1](docs/release-contract.md#rc-1-there-is-no-way-round) before claiming isolation.
+
+The [Agent Control Plane](docs/background.md) is the design target. Direct model APIs, arbitrary APIs, A2A traffic, databases, memory, sub-agents and AgentBOM admission have no general enforcement guarantee here. Authorization does not screen an allowed payload for sensitive data or prompt injection. Keep high-impact operations disabled until the deployment can verify its approval and inspection requirements.
 
 ---
 
