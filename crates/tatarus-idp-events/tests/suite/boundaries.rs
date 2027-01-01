@@ -7,7 +7,7 @@ use bytes::Bytes;
 use http::StatusCode;
 use serde_json::json;
 use tatarus_idp_events::event_types::CAEP_SESSION_REVOKED;
-use tatarus_idp_events::push::{MEDIA_TYPE, PATH, RETRY_AFTER_SECS, handle};
+use tatarus_idp_events::push::{MEDIA_TYPE, PATH, RETRY_AFTER_SECS};
 use tatarus_idp_events::{
     Cause, DEFAULT_CAPACITY, DEFAULT_FUTURE_SKEW, DEFAULT_MAX_AGE, Delivery, ErrorCode, IssuerName,
     MAX_EVENT_TYPE_LEN, MAX_EVENT_TYPES, MAX_FUTURE_SKEW, MAX_ISSUERS, MAX_KEYS_PER_ISSUER,

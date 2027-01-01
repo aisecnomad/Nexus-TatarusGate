@@ -92,8 +92,10 @@ enum Liveness {
 /// How far a tree of the session may be renewed, or started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ceiling {
-    /// These rules set no bound: the provider pushes and is not polled, and
-    /// nothing has ended the session. The tree's own lifetime still applies.
+    /// These rules set no bound. Retained so a caller can match it.
+    /// [`Session::ceiling`] does not return it: a push-only provider is under
+    /// the edge-token expiry rule, so a lost push cannot renew a tree for
+    /// the tree's own lifetime.
     Unbounded,
     /// Not past `at`. The Token Service gives no token, and no txn record,
     /// a life beyond it.
@@ -265,9 +267,10 @@ impl Session {
         let signals = policy.signals();
         let failed_check = match self.liveness {
             Liveness::Ended { at } => return Err(Refusal::SessionEnded { at }),
-            // Push only: no poll, and the specification applies the expiry
-            // rule only "where the IdP offers neither".
-            _ if !signals.polls() && signals.pushes() => return Ok(Ceiling::Unbounded),
+            // Push-only providers are not polled. A lost push must not leave
+            // the tree renewable until its own lifetime: the edge token's
+            // expiry is the backstop (the same rule as a provider that
+            // offers neither signal).
             _ if !signals.polls() => None,
             Liveness::Alive {
                 at,

@@ -2512,22 +2512,25 @@ evidence:
   tests:
   - tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user
   - tatarus-idp-events::suite::journal::scim_deactivation_survives_reopen_and_refuses_the_enrolled_oidc_user
+  - tatarus-idp-session::suite::signals::each_provider_kind_gets_its_rule
   - tatarus-idp-session::suite::signals::rev_138_the_check_after_a_revocation_ends_the_trees
   - tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token
   - tatarus-idp-session::suite::signals::idn_150_a_failing_check_is_never_proof_and_the_refusal_names_it
   - tatarus-idp-session::suite::properties::no_renewal_outlives_the_last_proof_of_life
+  - tatarus-token-service::session_ceiling::a_push_only_session_cannot_renew_past_the_last_edge_token
   shows: 'Each of the three signals ends a user''s trees without operator action, at library level. A
     pushed event writes the user to the Phase 0 journal and a gateway replica refuses the user. With introspection,
-    the check after the provider answers inactive ends the session''s live trees. With neither signal,
-    or when checks fail, no renewal is allowed past the expiry of the last edge access token. Over 512
-    random histories of answers, edge tokens and time, no ceiling is later than the later of the last
+    the check after the provider answers inactive ends the session''s live trees. With push only, no
+    session is polled, and a lost push cannot renew a tree past the last edge access token. With neither
+    signal, or when checks fail, no renewal is allowed past the expiry of the last edge access token. Over
+    512 random histories of answers, edge tokens and time, no ceiling is later than the later of the last
     edge token''s expiry and the last active answer plus one interval and the timeout, a failed check
     never extends it, and an ended session refuses for good.
 
     '
   not_shown: 'The identity-provider termination test of the exit gate is not run: there is no Token Service
-    on main to apply the ceiling to real renewals, no fixture provider over the network, and no timing.
-    With push only, the poll and the expiry rule set no bound, as the specification words it.
+    deployment that applies the ceiling to renewals against a live provider over the network, and no timing
+    of that deployed path.
 
     '
 - requirement: IDN-144
@@ -6542,12 +6545,13 @@ evidence:
   - tatarus-idp-session::suite::signals::rev_138_the_check_after_a_revocation_ends_the_trees
   - tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token
   - tatarus-idp-session::suite::signals::each_provider_kind_gets_its_rule
+  - tatarus-token-service::session_ceiling::a_push_only_session_cannot_renew_past_the_last_edge_token
   shows: 'As for IDN-143: a push writes the user, a poll that finds the session inactive ends its trees,
-    and with neither signal the expiry rule bounds renewals; each provider kind gets its rule.
+    and with push only or with neither signal the expiry rule bounds renewals; each provider kind gets
+    its rule.
 
     '
-  not_shown: 'The termination test is not run three times against fixture providers over the network,
-    and no Token Service on main applies the rules.
+  not_shown: 'The termination test is not run three times against fixture providers over the network.
 
     '
 - requirement: REV-135

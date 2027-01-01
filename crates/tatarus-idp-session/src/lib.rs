@@ -37,9 +37,10 @@
 //!   [`TreeEnding`].
 //! * **What the provider offers.** With neither push nor introspection,
 //!   every session is under the expiry rule. With push only, no session is
-//!   polled and these rules set no bound, as the specification words it
-//!   ("where the IdP offers neither"); a lost push then leaves a tree
-//!   renewable until the tree's own lifetime ends.
+//!   polled, and the expiry rule still applies: a lost push cannot renew a
+//!   tree past the last access token the session presented at the edge.
+//!   Introspection, when the provider offers it, is what renews past that
+//!   token.
 //!
 //! The renewal bound is a [`Ceiling`]. The Token Service gives no token and
 //! no txn record a life beyond it, and refuses with the [`Refusal`], which

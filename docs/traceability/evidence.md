@@ -10,7 +10,7 @@ named test passes. It cannot check that the test shows what the entry says: that
 is mine, on one branch. No entry is *qualified*, which the ledger reserves for a control whose test
 another session has reproduced on the same commit.
 
-Branch `main`. 591 of 3,889 requirements have an entry (531 of 2,757 security-critical): 8 full and 583 partial, over 1130 named tests.
+Branch `main`. 591 of 3,889 requirements have an entry (531 of 2,757 security-critical): 8 full and 583 partial, over 1131 named tests.
 
 ## By section
 
@@ -1966,17 +1966,19 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** Each of the three signals ends a user's trees without operator action, at library level. A pushed event writes the user to the Phase 0 journal and a gateway replica refuses the user. With introspection, the check after the provider answers inactive ends the session's live trees. With neither signal, or when checks fail, no renewal is allowed past the expiry of the last edge access token. Over 512 random histories of answers, edge tokens and time, no ceiling is later than the later of the last edge token's expiry and the last active answer plus one interval and the timeout, a failed check never extends it, and an ended session refuses for good.
+**Shows.** Each of the three signals ends a user's trees without operator action, at library level. A pushed event writes the user to the Phase 0 journal and a gateway replica refuses the user. With introspection, the check after the provider answers inactive ends the session's live trees. With push only, no session is polled, and a lost push cannot renew a tree past the last edge access token. With neither signal, or when checks fail, no renewal is allowed past the expiry of the last edge access token. Over 512 random histories of answers, edge tokens and time, no ceiling is later than the later of the last edge token's expiry and the last active answer plus one interval and the timeout, a failed check never extends it, and an ended session refuses for good.
 
-**Does not show.** The identity-provider termination test of the exit gate is not run: there is no Token Service on main to apply the ceiling to real renewals, no fixture provider over the network, and no timing. With push only, the poll and the expiry rule set no bound, as the specification words it.
+**Does not show.** The identity-provider termination test of the exit gate is not run: there is no Token Service deployment that applies the ceiling to renewals against a live provider over the network, and no timing of that deployed path.
 
 Tests:
 - `tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user`
 - `tatarus-idp-events::suite::journal::scim_deactivation_survives_reopen_and_refuses_the_enrolled_oidc_user`
+- `tatarus-idp-session::suite::signals::each_provider_kind_gets_its_rule`
 - `tatarus-idp-session::suite::signals::rev_138_the_check_after_a_revocation_ends_the_trees`
 - `tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token`
 - `tatarus-idp-session::suite::signals::idn_150_a_failing_check_is_never_proof_and_the_refusal_names_it`
 - `tatarus-idp-session::suite::properties::no_renewal_outlives_the_last_proof_of_life`
+- `tatarus-token-service::session_ceiling::a_push_only_session_cannot_renew_past_the_last_edge_token`
 
 ### IDN-144: Phase 1 ships the authenticated endpoint POST /v1/revocations/idp-events
 
@@ -5412,9 +5414,9 @@ Tests:
 
 Partial; security-critical; components at level library.
 
-**Shows.** As for IDN-143: a push writes the user, a poll that finds the session inactive ends its trees, and with neither signal the expiry rule bounds renewals; each provider kind gets its rule.
+**Shows.** As for IDN-143: a push writes the user, a poll that finds the session inactive ends its trees, and with push only or with neither signal the expiry rule bounds renewals; each provider kind gets its rule.
 
-**Does not show.** The termination test is not run three times against fixture providers over the network, and no Token Service on main applies the rules.
+**Does not show.** The termination test is not run three times against fixture providers over the network.
 
 Tests:
 - `tatarus-idp-events::suite::journal::an_accepted_event_is_a_durable_signed_entry_and_the_gateway_refuses_the_user`
@@ -5422,6 +5424,7 @@ Tests:
 - `tatarus-idp-session::suite::signals::rev_138_the_check_after_a_revocation_ends_the_trees`
 - `tatarus-idp-session::suite::signals::idn_149_with_neither_signal_no_renewal_outlives_the_last_edge_token`
 - `tatarus-idp-session::suite::signals::each_provider_kind_gets_its_rule`
+- `tatarus-token-service::session_ceiling::a_push_only_session_cannot_renew_past_the_last_edge_token`
 
 ### REV-135: POST /v1/revocations/idp-events accepts signed session-revocation and user-deactivation events
 
