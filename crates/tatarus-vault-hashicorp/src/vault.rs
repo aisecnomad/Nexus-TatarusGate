@@ -1770,6 +1770,57 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used)]
+    fn a_mount_check_cannot_carry_a_token_into_its_last_tenth() {
+        use crate::common::{FakeVault, World, reference};
+
+        let world = World::new();
+        let fake = FakeVault::start(&world);
+        fake.token_life(1);
+        let (vault, mut worker, _queue) = paused_worker(&world, fake.address);
+        let secret = vault.table.get(&reference()).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let setup = Instant::now().checked_add(MAX_PROBE_TIMEOUT).unwrap();
+            let login = worker.link.login(setup).await.unwrap();
+
+            // Model a slow login without sleeping through it. The one-second
+            // token still has 20 ms of its usable 900 ms when the read starts.
+            let now = Instant::now();
+            let asked = now.checked_sub(Duration::from_millis(880)).unwrap();
+            worker.settle(asked, Ok(login));
+            let cutoff = asked.checked_add(Duration::from_millis(900)).unwrap();
+            assert!(worker.usable(now));
+            assert!(!worker.usable(cutoff));
+
+            // Poll through token selection into mount discovery, then withhold
+            // the next poll until the cutoff, regardless of how fast Vault is.
+            let deadline = now.checked_add(VAULT_DEADLINE).unwrap();
+            let mut read = std::pin::pin!(worker.read(secret, deadline));
+            std::future::poll_fn(|cx| {
+                assert!(read.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            tokio::time::sleep_until(cutoff).await;
+
+            assert!(matches!(
+                read.await,
+                Err(RejectedLease {
+                    error: VaultError::Unavailable,
+                    lease_id: None
+                })
+            ));
+            assert_eq!(fake.logins(), 1);
+            assert_eq!(fake.mount_checks(), 1);
+            assert_eq!(fake.reads(), 0);
+        });
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
     fn refresh_during_discovery_keeps_the_read_and_mount_bound_to_the_original_token() {
         use crate::common::{FakeVault, World, billing, config, gateway, reference};
 

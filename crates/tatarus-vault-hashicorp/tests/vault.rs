@@ -831,24 +831,6 @@ fn a_token_whose_replacement_could_not_be_made_is_used_until_its_last_tenth() {
 }
 
 #[test]
-fn a_mount_check_cannot_carry_a_token_into_its_last_tenth() {
-    let world = World::new();
-    let fake = FakeVault::start(&world);
-    // Establish TLS before timing the second login. It leaves about
-    // 120 ms of usable lifetime, less than the mount lookup. The first
-    // replacement is at least 500 ms after the login completes.
-    let mut vault = world.vault_at(fake.address, vec![billing()]);
-    vault.probe(PROBE).unwrap();
-    fake.token_life(1);
-    fake.login_delay(Duration::from_millis(780));
-    vault.probe(PROBE).unwrap();
-    fake.next_mount(Script::Silence(Duration::from_millis(160)));
-    assert_eq!(refusal(fetch(&mut vault)), VaultError::Unavailable);
-    assert_eq!(fake.mount_checks(), 1);
-    assert_eq!(fake.reads(), 0);
-}
-
-#[test]
 fn a_lease_that_expires_before_handoff_is_refused() {
     let world = World::new();
     let fake = FakeVault::start(&world);
