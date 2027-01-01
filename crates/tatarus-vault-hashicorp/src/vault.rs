@@ -184,7 +184,21 @@ const REVOKE_PATH: &str = "/v1/sys/leases/revoke";
 /// `keep` tells the worker to revoke it.
 struct Handed {
     lease: Lease,
-    keep: tokio::sync::mpsc::Sender<()>,
+    keep: oneshot::Sender<()>,
+}
+
+/// Close atomically with respect to the caller's send. A successful send
+/// must keep the lease even if it raced with the worker's timeout.
+fn close_handoff(mut kept: oneshot::Receiver<()>) -> bool {
+    kept.close();
+    kept.try_recv().is_ok()
+}
+
+async fn accepted(mut kept: oneshot::Receiver<()>) -> bool {
+    match tokio::time::timeout(KEEP_BUDGET, &mut kept).await {
+        Ok(result) => result.is_ok(),
+        Err(_) => close_handoff(kept),
+    }
 }
 
 enum Job {
@@ -507,7 +521,7 @@ impl ExternalVaultPort for HashiCorpVault {
         // Accept only once `at_handoff` confirms no background refusal settled
         // meanwhile. A worker that already closed `kept` revokes the lease,
         // and this read must not release it.
-        if keep.try_send(()).is_err() {
+        if keep.send(()).is_err() {
             return Err(VaultError::Timeout);
         }
         Ok(reply)
@@ -520,7 +534,7 @@ impl HashiCorpVault {
         secret: &Arc<Secret>,
         deadline: Duration,
         started: std::time::Instant,
-    ) -> Result<(RawVaultReply, tokio::sync::mpsc::Sender<()>), VaultError> {
+    ) -> Result<(RawVaultReply, oneshot::Sender<()>), VaultError> {
         // The caller's deadline, and never more than the broker's own.
         let timeout = deadline.min(VAULT_DEADLINE);
         if timeout.is_zero() {
@@ -666,15 +680,27 @@ fn is_outage(status: StatusCode) -> bool {
 enum Refusal {
     /// `403`: the token is not valid, or its policy does not allow the path.
     Forbidden,
+    /// Vault answered, but the credential failed validation.
+    Rejected(RejectedLease),
     /// Anything else.
     Error(VaultError),
 }
 
-impl Refusal {
-    const fn into_error(self) -> VaultError {
-        match self {
-            Self::Forbidden => VaultError::SecretNotFound,
-            Self::Error(error) => error,
+impl From<VaultError> for RejectedLease {
+    fn from(error: VaultError) -> Self {
+        Self {
+            error,
+            lease_id: None,
+        }
+    }
+}
+
+impl From<Refusal> for RejectedLease {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Forbidden => VaultError::SecretNotFound.into(),
+            Refusal::Rejected(rejected) => rejected,
+            Refusal::Error(error) => error.into(),
         }
     }
 }
@@ -1018,23 +1044,21 @@ impl Worker {
             } => match self.read(&secret, deadline).await {
                 Ok(lease) => {
                     let id = lease.id.clone();
-                    let (keep, mut kept) = tokio::sync::mpsc::channel(1);
-                    if reply.try_send(Ok(Handed { lease, keep })).is_err() {
+                    let (keep, kept) = oneshot::channel();
+                    if reply.try_send(Ok(Handed { lease, keep })).is_err() || !accepted(kept).await
+                    {
                         self.revoke_undelivered(id).await;
-                    } else {
-                        let acknowledged = tokio::time::timeout(KEEP_BUDGET, kept.recv()).await;
-                        if !matches!(acknowledged, Ok(Some(()))) {
-                            // Close the channel first so a paused caller cannot
-                            // enqueue an acknowledgment while the lease is being
-                            // revoked, and drain any acknowledgment already sent.
-                            kept.close();
-                            if kept.try_recv().is_err() {
-                                self.revoke_undelivered(id).await;
-                            }
-                        }
                     }
                 }
-                Err(error) => drop(reply.try_send(Err(error))),
+                Err(RejectedLease { error, lease_id }) => {
+                    // A slow cleanup must not turn an authoritative refusal
+                    // into an outage eligible for the broker's cached lease.
+                    // The worker owns cleanup even when the caller is gone.
+                    drop(reply.try_send(Err(error)));
+                    if let Some(id) = lease_id {
+                        self.revoke_undelivered(id).await;
+                    }
+                }
             },
             Job::Login { deadline, reply } => drop(reply.try_send(self.probe(deadline).await)),
         }
@@ -1199,15 +1223,14 @@ impl Worker {
     /// Reads `secret`, and remembers what Vault last said about its path:
     /// a refusal stands through an outage until a read of the path
     /// succeeds, whichever reference names the path.
-    async fn read(&mut self, secret: &Secret, deadline: Instant) -> Result<Lease, VaultError> {
+    async fn read(&mut self, secret: &Secret, deadline: Instant) -> Result<Lease, RejectedLease> {
         let outcome = self.read_vault(secret, deadline).await;
         let outcome = match outcome {
-            // The caller has stopped waiting. Revoke before this is recorded
-            // as a successful read of the path.
-            Ok(lease) if Instant::now() >= deadline => {
-                self.revoke_undelivered(lease.id).await;
-                Err(VaultError::Timeout)
-            }
+            // Keep the ID for cleanup without clearing a standing refusal.
+            Ok(lease) if Instant::now() >= deadline => Err(RejectedLease {
+                error: VaultError::Timeout,
+                lease_id: Some(lease.id),
+            }),
             other => other,
         };
         match outcome {
@@ -1215,12 +1238,16 @@ impl Worker {
                 self.refusals.set_path(&secret.request_path, false);
                 Ok(lease)
             }
-            Err(VaultError::Timeout | VaultError::Unavailable)
-                if self.refusals.path_refused(&secret.request_path) =>
-            {
-                Err(VaultError::SecretNotFound)
+            Err(mut rejection) => {
+                if matches!(
+                    rejection.error,
+                    VaultError::Timeout | VaultError::Unavailable
+                ) && self.refusals.path_refused(&secret.request_path)
+                {
+                    rejection.error = VaultError::SecretNotFound;
+                }
+                Err(rejection)
             }
-            Err(error) => Err(error),
         }
     }
 
@@ -1231,9 +1258,9 @@ impl Worker {
         &mut self,
         secret: &Secret,
         deadline: Instant,
-    ) -> Result<Lease, VaultError> {
+    ) -> Result<Lease, RejectedLease> {
         if Instant::now() >= deadline {
-            return Err(VaultError::Timeout);
+            return Err(VaultError::Timeout.into());
         }
         let before = self.generation;
         self.ensure_token(deadline).await?;
@@ -1242,30 +1269,28 @@ impl Worker {
             // A token this read has just taken into use is not one Vault
             // forgot: the `403` is the policy's.
             Err(Refusal::Forbidden) if used == before => {
-                // The `403` stands unless a new token is answered otherwise,
-                // and the caller is told while it still waits.
+                // The retry may still be draining a late reply when the
+                // caller times out. Publish the refusal before any await.
+                self.refusals.set_path(&secret.request_path, true);
                 let answer_by = answer_by(deadline);
                 match self.relogin_after_forbidden(secret, answer_by).await {
-                    Ok(()) if self.generation != used && self.usable(Instant::now()) => {
-                        // An outage now is not one that a model route's
-                        // lease would cover.
-                        self.get(secret, answer_by)
-                            .await
-                            .map_err(Refusal::into_error)
-                            .map_err(|error| {
-                                if matches!(error, VaultError::Timeout | VaultError::Unavailable) {
-                                    VaultError::SecretNotFound
-                                } else {
-                                    error
-                                }
-                            })
-                    }
-                    Ok(()) | Err(_) => Err(VaultError::SecretNotFound),
+                    Ok(()) if self.generation != used && self.usable(Instant::now()) => self
+                        .get(secret, answer_by)
+                        .await
+                        .map_err(RejectedLease::from),
+                    Ok(()) | Err(_) => Err(VaultError::SecretNotFound.into()),
                 }
             }
-            other => other.map_err(Refusal::into_error),
+            other => other.map_err(RejectedLease::from),
         };
-        if matches!(outcome, Err(VaultError::SecretNotFound)) && !self.refused() {
+        if matches!(
+            &outcome,
+            Err(RejectedLease {
+                error: VaultError::SecretNotFound,
+                ..
+            })
+        ) && !self.refused()
+        {
             // Vault's answer for the path, not a refused login's.
             self.refusals.set_path(&secret.request_path, true);
         }
@@ -1403,15 +1428,8 @@ impl Worker {
                     .map_err(Refusal::Error)
             })
             .await??;
-        let mut lease = match read_lease_or_reject(&body, &secret.field, &secret.engine) {
-            Ok(lease) => lease,
-            Err(RejectedLease { error, lease_id }) => {
-                if let Some(id) = lease_id {
-                    self.revoke_undelivered(id).await;
-                }
-                return Err(Refusal::Error(error));
-            }
-        };
+        let mut lease = read_lease_or_reject(&body, &secret.field, &secret.engine)
+            .map_err(Refusal::Rejected)?;
         if let Some(life_left) = life_left {
             lease.duration = lease.duration.min(life_left);
         }
@@ -1473,6 +1491,21 @@ mod tests {
             refusals,
         };
         (vault, worker, queue)
+    }
+
+    #[test]
+    fn lease_handoff_has_one_winner_at_the_timeout_boundary() {
+        let (keep, kept) = oneshot::channel();
+        assert!(keep.send(()).is_ok());
+        assert!(close_handoff(kept));
+
+        let (keep, kept) = oneshot::channel();
+        assert!(!close_handoff(kept));
+        assert!(keep.send(()).is_err());
+
+        let (keep, kept) = oneshot::channel();
+        drop(keep);
+        assert!(!close_handoff(kept));
     }
 
     #[test]
@@ -1634,7 +1667,8 @@ mod tests {
         assert_eq!(
             runtime
                 .block_on(worker.read(&secret, setup_deadline()))
-                .err(),
+                .err()
+                .map(|rejection| rejection.error),
             Some(VaultError::SecretNotFound)
         );
 
