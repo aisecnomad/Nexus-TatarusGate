@@ -1,5 +1,6 @@
 """Exercise the independent source rebuild with real git archives and disposable SSH keys."""
 
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_release_gate import envelope, good_statement, LOCK
@@ -175,53 +177,67 @@ class SignatureKeyCustody(unittest.TestCase):
             self.pub, self.sig, workspace, self.record, NAMESPACE, hardware=hardware
         )
 
+    @staticmethod
+    def key(algorithm, application=None):
+        """Build public wire-format fixtures only. No authenticator is required."""
+        def string(value):
+            return len(value).to_bytes(4, "big") + value
+
+        body = string(algorithm) + string(bytes(range(32)))
+        if application is not None:
+            body += string(application)
+        return algorithm + b" " + base64.b64encode(body)
+
     def test_file_backed_key_is_refused_under_hardware_custody(self):
-        self.pub.write_bytes(b"ssh-ed25519 " + b"A" * 68 + b"\n")
+        self.pub.write_bytes(self.key(b"ssh-ed25519") + b"\n")
         with self.assertRaisesRegex(ValueError, "hardware-held FIDO2"):
             self.check(hardware=True)
 
-    def test_fido2_form_passes_the_shape_check_under_both_custodies(self):
-        import base64
-        import struct
-        from unittest.mock import patch
+    def test_openssh_recognizes_the_fido2_keys_accepted_under_both_custodies(self):
+        if not (shutil.which("ssh-keygen") or os.environ.get("CI")):
+            self.skipTest("ssh-keygen is not installed")
+        for application in (b"ssh:", b"ssh:review", b"ssh:reviewer"):
+            with self.subTest(application=application):
+                key = self.key(b"sk-ssh-ed25519@openssh.com", application)
+                self.pub.write_bytes(key + b" maintainer\n")
+                parsed = subprocess.run(["ssh-keygen", "-l", "-f", self.pub],
+                                        capture_output=True, check=True)
+                self.assertIn(b"ED25519-SK", parsed.stdout)
+                for hardware in (False, True):
+                    self.assertEqual(release_rebuild.trusted_ed25519(
+                        self.pub.read_bytes(), hardware), key)
+                    # The fixture has no private key. Real OpenSSH must still
+                    # reject the placeholder signature after the key check.
+                    with self.assertRaisesRegex(ValueError, "independent signature"):
+                        self.check(hardware)
+                    allowed = self.root / f"workspace-{self.checked}" / "allowed"
+                    self.assertEqual(allowed.read_bytes(), b"rebuild " + key + b"\n")
 
-        # Wire-valid OpenSSH sk-ssh-ed25519@openssh.com public key blob (74 bytes
-        # with default "ssh:" application string -> 100 base64 characters).
-        blob = (
-            struct.pack(">I", 26)
-            + b"sk-ssh-ed25519@openssh.com"
-            + struct.pack(">I", 32)
-            + bytes(range(32))
-            + struct.pack(">I", 4)
-            + b"ssh:"
-        )
-        expected_key = b"sk-ssh-ed25519@openssh.com " + base64.b64encode(blob)
-        self.pub.write_bytes(expected_key + b" reviewer@example\n")
-        for hardware in (False, True):
-            with self.subTest(hardware=hardware):
-                with patch.object(release_rebuild, "run") as mock_run:
-                    returned = self.check(hardware=hardware)
-                self.assertEqual(returned, expected_key)
-                mock_run.assert_called_once()
-                call_args = mock_run.call_args.args
-                self.assertEqual(call_args[1:4], ("ssh-keygen", "-Y", "verify"))
-        with self.assertRaisesRegex(ValueError, "independent signature"):
-            self.check(hardware=False)
-        with self.assertRaisesRegex(ValueError, "independent signature"):
-            self.check(hardware=True)
-
-    def test_any_other_key_form_is_refused(self):
+    def test_any_other_key_form_is_refused_before_verification(self):
+        ordinary = self.key(b"ssh-ed25519")
+        sk = b"sk-ssh-ed25519@openssh.com"
+        fido = self.key(sk, b"ssh:")
         for line in (
-            b"ssh-ed25519 " + b"A" * 67 + b"\n",  # truncated body
-            b"ecdsa-sha2-nistp256 " + b"A" * 80 + b"\n",
-            b"sk-ecdsa-sha2-nistp256@openssh.com " + b"A" * 140 + b"\n",
-            b"ssh-ed25519-sk " + b"A" * 99 + b"=\n",  # CLI flag name, not OpenSSH key type
-            b"ssh-ed25519 " + b"A" * 68 + b" second@key\n" + b"ssh-ed25519 " + b"A" * 68 + b"\n",
-            b"rebuild ssh-ed25519 " + b"A" * 68 + b"\n",  # allowed-signers line
-            b"sk-ssh-ed25519@openssh.com " + b"A" * 60 + b"\n",  # FIDO2 body too short
-            b"sk-ssh-ed25519@openssh.com " + b"A" * 50 + b"=" + b"A" * 49 + b"\n",  # interior '='
+            ordinary[:-1],
+            b"ecdsa-sha2-nistp256 " + b"A" * 80,
+            b"sk-ecdsa-sha2-nistp256@openssh.com " + b"A" * 140,
+            sk + b" " + b"A" * 60,
+            sk + b" " + b"A" * 50 + b"=" + b"A" * 49,
+            self.key(sk, b"ssh:" + b"x" * 400),
+            ordinary + b" second@key\n" + ordinary,
+            b"rebuild " + ordinary,
+            fido.replace(sk, b"ssh-ed25519-sk"),
+            sk + b" " + ordinary.split()[1],
+            self.key(sk),
+            self.key(sk, b""),
+            self.key(sk, b"ssh:review\0extra"),
+            self.key(b"ssh-ed25519", b"ssh:"),
+            fido[:-4],
+            fido + b"=",
+            sk + b" " + b"A" * 100,
         ):
-            with self.subTest(line=line[:36]):
-                self.pub.write_bytes(line)
+            with self.subTest(line=line[:28]), patch.object(release_rebuild, "run") as run:
+                self.pub.write_bytes(line + b"\n")
                 with self.assertRaisesRegex(ValueError, "expected one trusted Ed25519"):
                     self.check(hardware=False)
+                run.assert_not_called()

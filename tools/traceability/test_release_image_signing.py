@@ -202,12 +202,12 @@ class ContainerApproval(unittest.TestCase):
 
         result = verify()
         self.assertEqual(result["gate"], "awaiting-distribution-review")
-        self.assertEqual(result["custody"], "rehearsal")
+        self.assertIsNone(result["custody"])
         self.assertFalse(result["multi_party_verified"])
         self.assertNotIn("custody", result["distribution"])
         self.assertCountEqual(checked, img.BUNDLES)
         hw_unendorsed = verify(hardware=True)
-        self.assertEqual(hw_unendorsed["custody"], "hardware")
+        self.assertIsNone(hw_unendorsed["custody"])
         self.assertFalse(hw_unendorsed["multi_party_verified"])
         proofs = self.root / "endorsements"
         proofs.mkdir()

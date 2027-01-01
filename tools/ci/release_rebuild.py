@@ -2,6 +2,7 @@
 """Rebuild a tagged source archive, compare an independent signature or verify both builders."""
 
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
@@ -92,40 +93,59 @@ def snapshot(source, target, limit=None):
             raise ValueError(f"truncated {target.name} file")
 
 
+FIDO_ED25519 = b"sk-ssh-ed25519@openssh.com"
+
+
+def trusted_ed25519(line, hardware):
+    """Read one canonical public key, excluding comments and allowed-signers syntax."""
+    error = "expected one trusted Ed25519 signature key"
+    match = re.fullmatch(rb"([^ ]+) ([A-Za-z0-9+/]+={0,2})(?: [ -~]*)?\n?", line)
+    if not match or match[1] not in (b"ssh-ed25519", FIDO_ED25519):
+        raise ValueError(error)
+    algorithm, encoded = match.groups()
+    if len(encoded) > 600:
+        raise ValueError(error)
+    try:
+        blob = base64.b64decode(encoded, validate=True)
+    except ValueError as exc:
+        raise ValueError(error) from exc
+    # Require a unique representation for the distinct-role comparisons.
+    # Both OpenSSH types encode the algorithm and 32-byte key as SSH strings.
+    prefix = len(algorithm).to_bytes(4, "big") + algorithm + (32).to_bytes(4, "big")
+    if (base64.b64encode(blob) != encoded or not blob.startswith(prefix)
+            or len(blob) < len(prefix) + 32):
+        raise ValueError(error)
+    rest = blob[len(prefix) + 32:]
+    if algorithm == FIDO_ED25519:
+        # The SK public key has one more SSH string, its application. Flags
+        # belong to the signature, not the public key.
+        application = rest[4:]
+        if (int.from_bytes(rest[:4], "big") != len(application)
+                or not application.startswith(b"ssh:") or b"\0" in application):
+            raise ValueError(error)
+    elif rest:
+        raise ValueError(error)
+    elif hardware:
+        raise ValueError("expected one hardware-held FIDO2 Ed25519 key")
+    return algorithm + b" " + encoded
+
+
 def verify_detached(public_key, detached_signature, workspace, record, namespace,
                     hardware=False):
-    """Verify one SSH signature and return the key without its optional comment.
+    """Verify an SSH signature against one independently provisioned Ed25519 pin.
 
-    The trusted key is one dedicated Ed25519 key: either a file-backed
-    ``ssh-ed25519`` key, or the OpenSSH FIDO2 form
-    ``sk-ssh-ed25519@openssh.com`` (provisioned with ``ssh-keygen -t ed25519-sk``)
-    whose private half an authenticator holds and never releases. With
-    ``hardware`` only the FIDO2 form is accepted, so a rehearsal cannot
-    authorize a release with a key that left a token. No allowed-signers syntax
-    or CAs.
+    Hardware mode requires OpenSSH's security-key format. The provisioning
+    ceremony must establish the authenticator's provenance separately.
     """
     key, signature = workspace / "key", workspace / "signature"
     snapshot(public_key, key, 4096)
     snapshot(detached_signature, signature, 4096)
-    # Accept one dedicated public key only. A file-backed Ed25519 public body
-    # is 51 bytes (68 base64 characters); an OpenSSH FIDO2 Ed25519 public body
-    # (70 bytes + application string, >= 74 bytes for default "ssh:") is at
-    # least 100 base64 characters with RFC 4648 trailing '=' padding.
-    fido2_b64 = rb"(?:[A-Za-z0-9+/]{4}){24,149}(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)"
-    match = re.fullmatch(
-        rb"(ssh-ed25519 [A-Za-z0-9+/]{68}|sk-ssh-ed25519@openssh\.com " + fido2_b64 + rb")"
-        rb"(?: [ -~]*)?\n?",
-        key.read_bytes(),
-    )
-    if not match:
-        raise ValueError("expected one trusted Ed25519 signature key")
-    if hardware and not match[1].startswith(b"sk-ssh-ed25519@openssh.com "):
-        raise ValueError("expected one hardware-held FIDO2 Ed25519 key")
+    trusted = trusted_ed25519(key.read_bytes(), hardware)
     allowed = workspace / "allowed"
-    allowed.write_bytes(b"rebuild " + match[1] + b"\n")
+    allowed.write_bytes(b"rebuild " + trusted + b"\n")
     run("independent signature or archive comparison", "ssh-keygen", "-Y", "verify",
         "-I", "rebuild", "-n", namespace, "-f", allowed, "-s", signature, data=record)
-    return match[1]
+    return trusted
 
 
 def compare(args, workspace, record):

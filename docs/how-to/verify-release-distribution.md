@@ -46,21 +46,26 @@ the package. Provision two additional files in `TRUST` from trusted channels.
   its validity and refresh it before verification. Refuse a root supplied by
   the distributor.
 
-Each maintainer provisions their reviewer key as a hardware-bound FIDO2
-resident key rather than a key file:
+Each maintainer provisions a separate resident Ed25519 key on an approved
+FIDO2 authenticator.
 
 ```sh
 ssh-keygen -t ed25519-sk -O resident -O verify-required
 ```
 
-The resulting public key has the OpenSSH `sk-ssh-ed25519@openssh.com` form; its
-private half never leaves the authenticator, and every signing operation
-requires the token and a touch (`verify-required` additionally asks for it
-during verification). The builder key may remain file-backed. Every
-`--custody hardware` check below refuses any reviewer key that is not
-`sk-ssh-ed25519@openssh.com`, so a rehearsal or a leaked key file cannot
-authorize a release. The default `--custody rehearsal` accepts the file-backed
-keys the offline drills use and records that fact in its result.
+OpenSSH writes a public key of type `sk-ssh-ed25519@openssh.com` and a local
+key handle. Protect the handle. The `verify-required` option requests user
+verification on the authenticator during signing. During enrollment, verify
+the authenticator's provenance and each maintainer's identity independently
+before pinning their public key. The public key format alone cannot prove
+hardware provenance or the authenticator's enrollment settings.
+
+The protected service and container jobs use `--custody hardware`. This
+requires both reviewer pins to have the OpenSSH security-key type and
+verifies their signatures. The builder may use a file-backed Ed25519 key.
+Offline drills default to `--custody rehearsal`, which also accepts ordinary
+Ed25519 reviewer keys. Check the reported custody mode before relying on
+a verification result.
 
 Use a private executable temporary filesystem with room for the verifiers and
 the largest binary. The [SLSA verifier installer](../../tools/ci/fetch_slsa_verifier.sh)
@@ -149,7 +154,7 @@ release or grants deployment approval.
      --tag "$TAG" --commit "$COMMIT" --binaries "$BINARIES" \
      --trust "$TRUST" --proofs "$PROOFS" --deployment "$DEPLOYMENT" \
      --image-inventory "$IMAGES" --environment "$ENVIRONMENT" \
-     --inventories "$INVENTORIES" > "$OUT/request.json"
+     --inventories "$INVENTORIES" --custody hardware > "$OUT/request.json"
    sha256sum "$OUT/request.json"
    ssh-keygen -Y sign -n service-signing-request-v1@tatarusgate \
      -f "$REVIEWER_SIGNER" "$OUT/request.json"
@@ -176,7 +181,7 @@ release or grants deployment approval.
    | `TATARUS_INPUT_COMMIT` | Full 40-character SHA of the reviewed public input commit on `main` |
    | `TATARUS_REQUEST_SHA256` | Lowercase digest both maintainers computed in step 2 |
    | `TATARUS_BUILDER_PUBLIC_KEY` | Independent builder's OpenSSH Ed25519 public key |
-   | `TATARUS_MAINTAINER_1_PUBLIC_KEY`, `TATARUS_MAINTAINER_2_PUBLIC_KEY` | Two distinct maintainer public keys, also distinct from the builder |
+   | `TATARUS_MAINTAINER_1_PUBLIC_KEY`, `TATARUS_MAINTAINER_2_PUBLIC_KEY` | Two distinct `sk-ssh-ed25519@openssh.com` maintainer keys, also distinct from the builder |
 
 5. Only after release approval, set the repository variable
    `TATARUS_BINARY_TAG` to this exact tag and arrange the protected push of
@@ -227,7 +232,7 @@ deployment. Each real run can create fifteen public transparency log entries.
    python3 -I -B "$POLICY/tools/traceability/release_image_signing.py" prepare-package \
      --candidate "$CANDIDATE" --trust "$TRUST" --tag "$TAG" --commit "$COMMIT" \
      --input-commit "$SERVICE_INPUT_COMMIT" --service-request-sha256 "$SERVICE_REQUEST_SHA256" \
-     --output "$OUT/approved"
+     --output "$OUT/approved" --custody hardware
    python3 -I -B "$POLICY/tools/traceability/package_candidate.py" \
      --candidate "$OUT/approved/candidate" --output "$OUT/dist" --images
    python3 -I -B "$POLICY/tools/traceability/package_candidate.py" --verify "$OUT/dist"
@@ -285,9 +290,9 @@ deployment. Each real run can create fifteen public transparency log entries.
    `container-distribution-review-v1@tatarusgate`. Re-run with
    `--proofs "$CONTAINER_PROOFS"` containing `builder.sig`, `maintainer-1.sig`
    and `maintainer-2.sig`. Require `multi_party_verified` to be true and
-   compare `record_sha256` independently. With `--custody hardware` the
-   maintainer endorsements must come from FIDO2-held keys; a file-backed key
-   is refused before any signature is accepted. Any changed input needs fresh review.
+   `custody` to read `hardware`. The preliminary result has null custody
+   until the endorsements are verified. Compare `record_sha256` independently.
+   Any changed input needs fresh review.
 
 ## Stage immutable inputs
 
@@ -328,7 +333,7 @@ python3 -I -B "$POLICY/tools/traceability/release_distribution.py" review \
   --tag "$TAG" --commit "$COMMIT" --binaries "$BINARIES" \
   --attachments "$ATTACHMENTS" --trust "$TRUST" --proofs "$PROOFS" \
   --deployment "$DEPLOYMENT" --image-inventory "$IMAGES" \
-  --environment "$ENVIRONMENT" > "$OUT/distribution.json"
+  --environment "$ENVIRONMENT" --custody hardware > "$OUT/distribution.json"
 ```
 
 Require success. Compare `review_sha256` with the verified candidate's
@@ -364,10 +369,8 @@ python3 -I -B "$POLICY/tools/traceability/release_distribution.py" verify \
 ```
 
 Require exit zero, `gate=signed-binary-distribution-only`, a `custody` field
-reading `hardware` and a
-`record_sha256` matching the announced public record. The check refuses any
-reviewer public key that is not FIDO2-held, so a rehearsal key cannot produce
-this result. Use only immutable
+reading `hardware` and a `record_sha256` matching the announced public record.
+Use only immutable
 objects addressed by the returned digests. Stop on any disagreement,
 withdrawn key, failed check or unresolved review. Preserve both attempts
 and repeat the whole review if the inputs change. Customers rely on the
