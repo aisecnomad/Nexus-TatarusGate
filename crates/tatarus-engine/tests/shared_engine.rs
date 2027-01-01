@@ -1189,6 +1189,50 @@ fn restore_accounting_refuses_broken_reservation_bijections_and_corrupt_invarian
         .unwrap() = serde_json::json!(0_u64);
     assert_refused(bad_counters, "call_signatures sum exceeding total_calls");
 
+    // 9. Inconsistent TreeCounters: last_tool is None while in_flight > 0.
+    let mut ghost_in_flight = baseline.clone();
+    *ghost_in_flight
+        .pointer_mut("/behaviour/trees/0/1/counters/last_tool")
+        .unwrap() = serde_json::Value::Null;
+    *ghost_in_flight
+        .pointer_mut("/behaviour/trees/0/1/counters/last_backend")
+        .unwrap() = serde_json::Value::Null;
+    *ghost_in_flight
+        .pointer_mut("/behaviour/trees/0/1/counters/total_calls")
+        .unwrap() = serde_json::json!(0_u64);
+    *ghost_in_flight
+        .pointer_mut("/behaviour/trees/0/1/counters/call_signatures")
+        .unwrap() = serde_json::json!({});
+    *ghost_in_flight
+        .pointer_mut("/behaviour/trees/0/1/counters/recent_timestamps")
+        .unwrap() = serde_json::json!([]);
+    *ghost_in_flight
+        .pointer_mut("/behaviour/trees/0/1/counters/in_flight")
+        .unwrap() = serde_json::json!(1_u32);
+    assert_refused(ghost_in_flight, "last_tool None with nonzero in_flight");
+
+    // 10. Inconsistent TreeCounters: last_tool is None while recent_timestamps is non-empty.
+    let mut ghost_timestamps = baseline.clone();
+    *ghost_timestamps
+        .pointer_mut("/behaviour/trees/0/1/counters/last_tool")
+        .unwrap() = serde_json::Value::Null;
+    *ghost_timestamps
+        .pointer_mut("/behaviour/trees/0/1/counters/last_backend")
+        .unwrap() = serde_json::Value::Null;
+    *ghost_timestamps
+        .pointer_mut("/behaviour/trees/0/1/counters/total_calls")
+        .unwrap() = serde_json::json!(0_u64);
+    *ghost_timestamps
+        .pointer_mut("/behaviour/trees/0/1/counters/call_signatures")
+        .unwrap() = serde_json::json!({});
+    *ghost_timestamps
+        .pointer_mut("/behaviour/trees/0/1/counters/in_flight")
+        .unwrap() = serde_json::json!(0_u32);
+    assert_refused(
+        ghost_timestamps,
+        "last_tool None with nonempty recent_timestamps",
+    );
+
     // Restore unmodified baseline and confirm clean recovery still succeeds.
     let mut f = std::fs::OpenOptions::new()
         .write(true)
@@ -1204,4 +1248,78 @@ fn restore_accounting_refuses_broken_reservation_bijections_and_corrupt_invarian
         .enable_local_accounting(directory.path(), false)
         .unwrap();
     assert_eq!(used(&clean), 3 * UNITS);
+}
+
+#[cfg(unix)]
+#[test]
+fn budget_denial_persists_only_when_budget_state_mutates() {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = private_accounting_dir();
+    let policy = BudgetPolicy {
+        unit_cap: UNITS,
+        txn_call_cap: 2,
+        window_secs: 60,
+    };
+    let state_path = directory.path().join("accounting.json");
+    {
+        let shared = SharedEngine::new(engine(policy));
+        shared
+            .enable_local_accounting(directory.path(), true)
+            .unwrap();
+        let first = Call::new(1, 1);
+        assert_eq!(
+            shared
+                .evaluate_call(&first.request(), &mut NoOpAdvisor, &ManualClock::new(T0))
+                .unwrap()
+                .record
+                .outcome,
+            RecordedOutcome::Allow
+        );
+        assert!(
+            shared
+                .with(|e| e.close_operation(&first.operation, Outcome::Committed, Some(UNITS)))
+                .unwrap()
+        );
+        let ino_before = std::fs::metadata(&state_path).unwrap().ino();
+
+        // A retry before the window elapses is denied without mutating persisted state,
+        // so the stamp cache skips snapshotting and leaves accounting.json untouched.
+        let denied_same_window = Call::new(1, 2);
+        let out = shared
+            .evaluate_call(
+                &denied_same_window.request(),
+                &mut NoOpAdvisor,
+                &ManualClock::new(T0),
+            )
+            .unwrap();
+        assert!(matches!(out.decision, EngineDecision::BudgetDenied { .. }));
+        assert_eq!(std::fs::metadata(&state_path).unwrap().ino(), ino_before);
+
+        // Once the window elapses, an oversized request still denies with BudgetDenied,
+        // but rolling the elapsed window mutates persisted IdentityLedger state and
+        // MUST advance the stamp and commit the rolled snapshot to disk.
+        let oversized = Call::new(2, 3);
+        let mut oversized_req = oversized.request();
+        oversized_req.estimated_budget_units = UNITS * 2;
+        let rolled_time = T0.plus(Duration::from_secs(61));
+        let out_rolled = shared
+            .evaluate_call(
+                &oversized_req,
+                &mut NoOpAdvisor,
+                &ManualClock::new(rolled_time),
+            )
+            .unwrap();
+        assert!(matches!(
+            out_rolled.decision,
+            EngineDecision::BudgetDenied { .. }
+        ));
+        assert_ne!(std::fs::metadata(&state_path).unwrap().ino(), ino_before);
+    }
+
+    let recovered = SharedEngine::new(engine(policy));
+    recovered
+        .enable_local_accounting(directory.path(), false)
+        .unwrap();
+    assert_eq!(used(&recovered), 0);
 }

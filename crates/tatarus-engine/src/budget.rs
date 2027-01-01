@@ -488,6 +488,8 @@ pub struct BudgetLedger {
     enrolled_nodes: BTreeMap<KeyId, PublicKey>,
     revoked_nodes: BTreeSet<KeyId>,
     node_consume_windows: BTreeMap<KeyId, NodeConsumeWindow>,
+    /// Monotonic counter incremented whenever persisted `BudgetSnapshot` state changes.
+    mutation_seq: u64,
 }
 
 /// Private on-disk state; trust keys and policy remain supplied by the host.
@@ -504,6 +506,14 @@ pub(crate) struct BudgetSnapshot {
 }
 
 impl BudgetLedger {
+    pub(crate) const fn mutation_seq(&self) -> u64 {
+        self.mutation_seq
+    }
+
+    fn record_mutation(&mut self) {
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
+    }
+
     pub(crate) fn snapshot(&self) -> BudgetSnapshot {
         BudgetSnapshot {
             policy: self.default_policy,
@@ -616,6 +626,7 @@ impl BudgetLedger {
                 return Err(crate::AccountingError::Invalid);
             }
         }
+        self.record_mutation();
         Ok(())
     }
 }
@@ -643,6 +654,7 @@ impl BudgetLedger {
             enrolled_nodes: BTreeMap::new(),
             revoked_nodes: BTreeSet::new(),
             node_consume_windows: BTreeMap::new(),
+            mutation_seq: 0,
         }
     }
 
@@ -665,7 +677,9 @@ impl BudgetLedger {
 
     /// Configures a custom [`BudgetPolicy`] for a specific identity (`RMP-053`).
     pub fn set_policy(&mut self, key: BudgetKey, policy: BudgetPolicy) {
-        self.overrides.insert(key, policy);
+        if self.overrides.insert(key, policy) != Some(policy) {
+            self.record_mutation();
+        }
     }
 
     fn policy_for(&self, key: &BudgetKey) -> BudgetPolicy {
@@ -717,8 +731,9 @@ impl BudgetLedger {
                 && l.reserved_units == 0
                 && l.live_reservations == 0
                 && !l.signed_reset
-        }) {
-            self.identities.remove(key);
+        }) && self.identities.remove(key).is_some()
+        {
+            self.record_mutation();
         }
     }
 
@@ -731,6 +746,7 @@ impl BudgetLedger {
     /// an operator's periodic task. A clock that runs backwards drops nothing early: an
     /// entry is dropped only once `now` is past its end.
     pub fn sweep(&mut self, now: UnixMillis) {
+        let mut mutated = false;
         let idle: Vec<BudgetKey> = self
             .identities
             .iter()
@@ -738,16 +754,22 @@ impl BudgetLedger {
             .map(|(key, _)| key.clone())
             .collect();
         for key in idle {
-            self.identities.remove(&key);
+            mutated |= self.identities.remove(&key).is_some();
         }
+        let before_trees = self.txn_calls.len();
         self.txn_calls.retain(|_, tree| !tree.has_expired(now));
+        mutated |= self.txn_calls.len() != before_trees;
         self.identity_cursor = None;
         self.txn_cursor = None;
+        if mutated {
+            self.record_mutation();
+        }
     }
 
     /// Examines up to [`SWEEP_PER_RESERVE`] entries of each map after its cursor,
     /// wrapping at the end, and drops those [`Self::sweep`] would drop.
     fn sweep_some(&mut self, now: UnixMillis) {
+        let mut mutated = false;
         let start = self.identity_cursor.take();
         let candidates: Vec<BudgetKey> = match &start {
             Some(after) => self
@@ -773,8 +795,9 @@ impl BudgetLedger {
                 .identities
                 .get(key)
                 .is_some_and(|ledger| ledger.is_idle(now, window_secs))
+                && self.identities.remove(key).is_some()
             {
-                self.identities.remove(key);
+                mutated = true;
             }
         }
         self.identity_cursor = candidates.last().cloned();
@@ -803,11 +826,15 @@ impl BudgetLedger {
                 .txn_calls
                 .get(key)
                 .is_some_and(|tree| tree.has_expired(now))
+                && self.txn_calls.remove(key).is_some()
             {
-                self.txn_calls.remove(key);
+                mutated = true;
             }
         }
         self.txn_cursor = candidates.last().cloned();
+        if mutated {
+            self.record_mutation();
+        }
     }
 
     /// How many identity ledgers and delegation-tree counts the ledger holds.
@@ -871,7 +898,8 @@ impl BudgetLedger {
         identity_policy: BudgetPolicy,
         now: UnixMillis,
     ) -> Option<u64> {
-        let mut sum = 0_u64;
+        let mut sum = Some(0_u64);
+        let mut rolled = false;
         for (scope, ledger) in self.identities.range_mut(key.identity_scope()..) {
             if scope.tenant_id != key.tenant_id || scope.subject != key.subject {
                 break;
@@ -879,11 +907,19 @@ impl BudgetLedger {
             let policy = self.overrides.get(scope).unwrap_or(&identity_policy);
             if ledger.window_elapsed(now, policy.window_secs) {
                 ledger.start_window(now);
+                rolled = true;
             }
-            let used = ledger.settled_units.checked_add(ledger.reserved_units)?;
-            sum = sum.checked_add(used)?;
+            sum = sum.and_then(|acc| {
+                ledger
+                    .settled_units
+                    .checked_add(ledger.reserved_units)
+                    .and_then(|used| acc.checked_add(used))
+            });
         }
-        Some(sum)
+        if rolled {
+            self.record_mutation();
+        }
+        sum
     }
 
     /// A reservation handle that is not the next integer. The nonce only
@@ -1001,6 +1037,7 @@ impl BudgetLedger {
                 reserved_at: now,
             },
         );
+        self.record_mutation();
         Ok(Reservation(id))
     }
 
@@ -1025,6 +1062,7 @@ impl BudgetLedger {
         if remove_txn {
             self.txn_calls.remove(&active.txn_key);
         }
+        self.record_mutation();
         true
     }
 
@@ -1072,6 +1110,7 @@ impl BudgetLedger {
             .aggregate_identity_used(&active.key.tenant_id, &active.key.subject)
             .is_some_and(|agg| agg <= identity_policy.unit_cap);
         self.prune_if_idle(&active.key);
+        self.record_mutation();
         within_key_cap && within_identity_cap
     }
 
@@ -1225,6 +1264,7 @@ impl BudgetLedger {
             .entry(event.key.clone())
             .or_insert_with(|| IdentityLedger::new(event.recorded_at));
         ledger.record_settled(event.recorded_at, event.delta_units);
+        self.record_mutation();
         Ok(())
     }
 
@@ -1284,6 +1324,7 @@ impl BudgetLedger {
             .entry(event.key.clone())
             .or_insert_with(|| IdentityLedger::new(event.new_window_start))
             .start_signed_window(event.new_window_start);
+        self.record_mutation();
         Ok(())
     }
 }
@@ -1854,5 +1895,88 @@ mod tests {
                 .first()
                 .is_none_or(|(ts, _)| *ts > UnixMillis(T0.0.saturating_add(250)))
         );
+    }
+
+    #[test]
+    fn mutation_seq_advances_only_on_persisted_state_changes() {
+        let mut ledger = BudgetLedger::new(BudgetPolicy {
+            unit_cap: 100,
+            txn_call_cap: 1,
+            window_secs: 60,
+        });
+        let primary = key("tenant-a", "usr_0000000000000001", None);
+        let other_tree = Txn::parse("del-00000000-0000-4000-8000-000000000402").unwrap();
+        let third_tree = Txn::parse("del-00000000-0000-4000-8000-000000000403").unwrap();
+        assert_eq!(ledger.mutation_seq(), 0);
+
+        let r1 = ledger
+            .reserve(&primary, &txn(), 100, OutageShare::CONNECTED, T0)
+            .unwrap();
+        let after_reserve = ledger.mutation_seq();
+        assert_ne!(after_reserve, 0);
+
+        // Refused zero-unit settlement on a non-zero reservation changes nothing.
+        assert!(!ledger.settle(r1, 0));
+        assert_eq!(ledger.mutation_seq(), after_reserve);
+
+        assert!(ledger.settle(r1, 100));
+        let after_settle = ledger.mutation_seq();
+        assert_ne!(after_settle, after_reserve);
+
+        // Tree call cap exhausted with no expired entries (only round-robin cursors move).
+        assert!(matches!(
+            ledger.reserve(&primary, &txn(), 10, OutageShare::CONNECTED, T0),
+            Err(BudgetDenyReason::TxnCallCapExhausted { .. })
+        ));
+        assert_eq!(ledger.mutation_seq(), after_settle);
+
+        // Identity unit cap exhausted within the same window changes no persisted state.
+        assert!(matches!(
+            ledger.reserve(&primary, &other_tree, 10, OutageShare::CONNECTED, T0),
+            Err(BudgetDenyReason::IdentityBudgetExhausted { .. })
+        ));
+        assert_eq!(ledger.mutation_seq(), after_settle);
+
+        // Once the window elapses, rolling the window mutates persisted state even on denial.
+        let after_window = T0.plus(Duration::from_secs(61));
+        assert!(matches!(
+            ledger.reserve(
+                &primary,
+                &other_tree,
+                200,
+                OutageShare::CONNECTED,
+                after_window
+            ),
+            Err(BudgetDenyReason::IdentityBudgetExhausted { .. })
+        ));
+        let after_roll = ledger.mutation_seq();
+        assert_ne!(after_roll, after_settle);
+
+        // Reserve and release on a fresh tree? Release prunes a 0-call tree, so settle a 0-unit
+        // call on `third_tree` and advance past TREE_CALLS_RETENTION so `sweep_some` evicts
+        // `txn()` even while `third_tree` is denied on `TxnCallCapExhausted`.
+        let r2 = ledger
+            .reserve(
+                &primary,
+                &third_tree,
+                0,
+                OutageShare::CONNECTED,
+                after_window,
+            )
+            .unwrap();
+        assert!(ledger.settle(r2, 0));
+        let before_evicting_denial = ledger.mutation_seq();
+        let after_retention = T0.plus(TREE_CALLS_RETENTION).plus(Duration::from_secs(1));
+        assert!(matches!(
+            ledger.reserve(
+                &primary,
+                &third_tree,
+                10,
+                OutageShare::CONNECTED,
+                after_retention
+            ),
+            Err(BudgetDenyReason::TxnCallCapExhausted { .. })
+        ));
+        assert_ne!(ledger.mutation_seq(), before_evicting_denial);
     }
 }

@@ -11,7 +11,11 @@ mod directories;
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
-use std::sync::{Arc, mpsc};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -416,7 +420,35 @@ impl Receiver<'_> {
 
 enum Control {
     Request(Job),
-    ReloadEnrolments,
+    Wake,
+}
+
+/// Lock-free coalescing signal for `SIGHUP` enrolment reloads.
+///
+/// `pending` latches across a full request queue so a reload is never dropped
+/// under backpressure, while `wake_queued` bounds unread `Control::Wake` items
+/// in `jobs` to at most one so wakeups never displace admitted requests.
+#[derive(Default)]
+struct ReloadSignal {
+    pending: AtomicBool,
+    wake_queued: AtomicBool,
+}
+
+impl ReloadSignal {
+    fn request(&self, jobs: &mpsc::SyncSender<Control>) {
+        self.pending.store(true, Ordering::Release);
+        if !self.wake_queued.swap(true, Ordering::AcqRel) && jobs.try_send(Control::Wake).is_err() {
+            self.wake_queued.store(false, Ordering::Release);
+        }
+    }
+
+    fn clear_wake(&self) {
+        self.wake_queued.store(false, Ordering::Release);
+    }
+
+    fn take_pending(&self) -> bool {
+        self.pending.swap(false, Ordering::AcqRel)
+    }
 }
 
 struct Job {
@@ -610,8 +642,12 @@ async fn serve(path: std::path::PathBuf) -> Result<()> {
     };
     let socket = loaded.file.socket.clone();
     let config_path = path;
-    let (jobs, inbox) = mpsc::sync_channel::<Control>(2);
+    // Two slots cover the Semaphore(2)-admitted requests; the third holds the
+    // single coalesced Control::Wake token bounded by ReloadSignal::wake_queued.
+    let (jobs, inbox) = mpsc::sync_channel::<Control>(3);
     let reload_jobs = jobs.clone();
+    let reload_signal = Arc::new(ReloadSignal::default());
+    let writer_reload_signal = Arc::clone(&reload_signal);
     let (ready, started) = oneshot::channel::<Result<()>>();
     let thread = std::thread::Builder::new()
         .name("durable-audit-ledger".into())
@@ -656,22 +692,24 @@ async fn serve(path: std::path::PathBuf) -> Result<()> {
                 return;
             };
             loop {
+                if writer_reload_signal.take_pending() {
+                    let now = SystemClock.now();
+                    let reload = loaded
+                        .reload_enrolments(&config_path, now)
+                        .and_then(|chains| {
+                            loaded.register_chains(&mut receiver.journal, &chains, now)
+                        });
+                    if let Err(error) = reload {
+                        tracing::warn!(error = %error, "audit enrolment SIGHUP reload refused");
+                    }
+                }
                 match inbox.recv_timeout(next_retry.saturating_duration_since(Instant::now())) {
                     Ok(Control::Request(job)) => {
                         let result = receiver.apply(&job.bytes, job.deadline);
                         let _sent = job.reply.send(result);
                     }
-                    Ok(Control::ReloadEnrolments) => {
-                        let now = SystemClock.now();
-                        let reload =
-                            loaded
-                                .reload_enrolments(&config_path, now)
-                                .and_then(|chains| {
-                                    loaded.register_chains(&mut receiver.journal, &chains, now)
-                                });
-                        if let Err(error) = reload {
-                            tracing::warn!(error = %error, "audit enrolment SIGHUP reload refused");
-                        }
+                    Ok(Control::Wake) => {
+                        writer_reload_signal.clear_wake();
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -700,7 +738,7 @@ async fn serve(path: std::path::PathBuf) -> Result<()> {
     let reloader = identity.source().spawn_reloader(Duration::from_secs(1));
     let sighup_task = tokio::spawn(async move {
         while hangup.recv().await.is_some() {
-            let _sent = reload_jobs.try_send(Control::ReloadEnrolments);
+            reload_signal.request(&reload_jobs);
         }
     });
     let worker = Worker {
@@ -2003,6 +2041,7 @@ mod tests {
         )
         .unwrap()
         .0;
+        let mut prev_link = sha256(&third.envelope.payload);
         live_writer.append_receipt(third, T0).unwrap();
         let mut snapshot_bytes = Vec::new();
         snapshot_reader
@@ -2011,6 +2050,82 @@ mod tests {
         let snapshot_events: Vec<serde_json::Value> =
             serde_json::from_slice(&snapshot_bytes).unwrap();
         assert_eq!(snapshot_events.len(), 3);
+
+        // Hammer concurrent live-writer appends while a reader repeatedly opens
+        // read-only and streams verified snapshots to exercise head/length ordering.
+        let mut more_receipts = Vec::new();
+        for seq in 4..=28_u64 {
+            let next = SignedReceipt::sign(
+                sample_receipt_body(&spiffe("processor"), seq, T0, None, None),
+                Some(prev_link),
+                &signer,
+            )
+            .unwrap()
+            .0;
+            prev_link = sha256(&next.envelope.payload);
+            more_receipts.push(next);
+        }
+        let f_ref = &f;
+        let writer_done = AtomicBool::new(false);
+        let done_ref = &writer_done;
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(move || {
+                let mut exports = 0_usize;
+                while !done_ref.load(Ordering::Acquire) || exports < 8 {
+                    let ro = DurableAuditLedger::open_read_only(f_ref.config(), minimum).unwrap();
+                    let mut buf = Vec::new();
+                    ro.write_receipt_stream_bounded(&mut buf, 100, 1024 * 1024)
+                        .unwrap();
+                    let decoded: Vec<serde_json::Value> = serde_json::from_slice(&buf).unwrap();
+                    assert!(decoded.len() >= 4);
+                    exports = exports.saturating_add(1);
+                }
+            });
+            for receipt in more_receipts {
+                live_writer.append_receipt(receipt, T0).unwrap();
+            }
+            writer_done.store(true, Ordering::Release);
+            reader.join().unwrap();
+        });
         drop(live_writer);
+    }
+
+    #[test]
+    fn reload_signal_retains_and_coalesces_reloads_across_full_queue() {
+        let (jobs, inbox) = mpsc::sync_channel::<Control>(2);
+        let signal = ReloadSignal::default();
+        let make_job = || {
+            let (reply, _rx) = oneshot::channel();
+            Control::Request(Job {
+                bytes: Bytes::new(),
+                deadline: Instant::now(),
+                reply,
+            })
+        };
+
+        // Fill both slots of a 2-slot queue so `try_send(Control::Wake)` hits `Full`.
+        jobs.try_send(make_job()).unwrap();
+        jobs.try_send(make_job()).unwrap();
+
+        // Repeated SIGHUP notifications never block, roll back `wake_queued`, and
+        // retain a single coalesced pending reload for the writer loop.
+        signal.request(&jobs);
+        signal.request(&jobs);
+        signal.request(&jobs);
+        assert!(!signal.wake_queued.load(Ordering::Acquire));
+        assert!(signal.take_pending());
+        assert!(!signal.take_pending());
+
+        // With capacity available (matching the dedicated 3rd slot in `serve`),
+        // repeated requests enqueue at most one `Control::Wake` token.
+        let _first = inbox.recv().unwrap();
+        let _second = inbox.recv().unwrap();
+        signal.request(&jobs);
+        signal.request(&jobs);
+        assert!(matches!(inbox.try_recv(), Ok(Control::Wake)));
+        assert!(matches!(inbox.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        signal.clear_wake();
+        assert!(signal.take_pending());
+        assert!(!signal.take_pending());
     }
 }

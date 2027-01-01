@@ -1882,19 +1882,36 @@ impl Rules {
 }
 
 impl DecisionEngine {
+    fn reserve_budget_key(
+        &mut self,
+        key: &BudgetKey,
+        txn: &Txn,
+        estimated_units: u64,
+        outage_share: OutageShare,
+        now: UnixMillis,
+    ) -> Result<Reservation, BudgetDenyReason> {
+        let before = self.budgets.mutation_seq();
+        let outcome = self
+            .budgets
+            .reserve(key, txn, estimated_units, outage_share, now);
+        if self.budgets.mutation_seq() != before {
+            self.bump_accounting_stamp();
+        }
+        outcome
+    }
+
     // Gate 5c (RMP-053, LIFE-199, DEP-246).
     fn reserve_budget(
         &mut self,
         req: &EngineCallRequest<'_>,
         now: UnixMillis,
     ) -> ControlFlow<EngineDecision, Reservation> {
-        self.bump_accounting_stamp();
         let key = BudgetKey {
             tenant_id: req.tenant_id.to_owned(),
             subject: req.sub.clone(),
             pod: req.pod.clone(),
         };
-        match self.budgets.reserve(
+        match self.reserve_budget_key(
             &key,
             req.txn,
             req.estimated_budget_units,
@@ -1966,8 +1983,11 @@ impl DecisionEngine {
     /// Gate 8 settlement of exact call usage (`MED-167`). Closing the operation also
     /// ends its call for the behaviour detector.
     pub fn settle_call(&mut self, reservation: Reservation, actual_units: u64) -> bool {
-        self.bump_accounting_stamp();
+        let before = self.budgets.mutation_seq();
         let ok = self.budgets.settle(reservation, actual_units);
+        if self.budgets.mutation_seq() != before {
+            self.bump_accounting_stamp();
+        }
         self.forget_dead_operations(reservation);
         ok
     }
@@ -1975,9 +1995,13 @@ impl DecisionEngine {
     /// Releases a budget reservation when a call is rejected or never dispatched
     /// (`LIFE-147`), and ends its call for the behaviour detector.
     pub fn release_rejected_call(&mut self, reservation: Reservation) -> bool {
-        self.bump_accounting_stamp();
         self.forget_operations_of(reservation, true);
-        self.budgets.release(reservation)
+        let before = self.budgets.mutation_seq();
+        let released = self.budgets.release(reservation);
+        if self.budgets.mutation_seq() != before {
+            self.bump_accounting_stamp();
+        }
+        released
     }
 
     /// Drops the operation mapping of `reservation` once the ledger no longer holds it,
@@ -2046,7 +2070,7 @@ impl DecisionEngine {
         let Some(reservation) = self.open_operations.get(&key).map(|o| o.reservation) else {
             return false;
         };
-        self.bump_accounting_stamp();
+        let before = self.budgets.mutation_seq();
         let ok = match outcome {
             Outcome::NotSent | Outcome::Rejected => self.budgets.release(reservation),
             Outcome::Committed | Outcome::Unknown => {
@@ -2056,6 +2080,9 @@ impl DecisionEngine {
                 self.budgets.settle(reservation, units)
             }
         };
+        if self.budgets.mutation_seq() != before {
+            self.bump_accounting_stamp();
+        }
         if self.budgets.reserved_units(reservation).is_none()
             && let Some(closed) = self.open_operations.remove(&key)
         {
@@ -2188,5 +2215,83 @@ mod tests {
         assert!(!engine.is_finalized("churn-1", &tree_a, &op1));
         assert!(engine.is_finalized("churn-overflow", &tree_a, &op1));
         assert_eq!(engine.finalized_total, MAX_FINALIZED_TENANTS + 1);
+    }
+
+    #[test]
+    fn reserve_budget_preserves_accounting_stamp_on_non_mutating_denial() {
+        use super::{BudgetKey, BudgetLedger, DecisionEngine, PolicyStore, Txn};
+        use crate::budget::{BudgetDenyReason, BudgetPolicy, OutageShare};
+        use std::time::Duration;
+        use tatarus_core::{Subject, TrustDomain, UnixMillis};
+        use tatarus_policy::{
+            ANNOTATION_SEMANTICS, BASE_SCHEMA, BundleSource, BundleVersion, PlatformFloor,
+            PolicySchema,
+        };
+
+        let schema = PolicySchema::parse(BASE_SCHEMA).unwrap();
+        let floor = PlatformFloor::load(&BundleSource {
+            policies: "",
+            version: BundleVersion(1),
+            schema: &schema,
+            annotation_semantics: ANNOTATION_SEMANTICS,
+        })
+        .unwrap();
+        let store =
+            PolicyStore::new(TrustDomain::parse("corp.example").unwrap(), floor, []).unwrap();
+        let mut engine = DecisionEngine::new(
+            store,
+            BudgetLedger::new(BudgetPolicy {
+                unit_cap: 100,
+                txn_call_cap: 1,
+                window_secs: 60,
+            }),
+        );
+        let key = BudgetKey {
+            tenant_id: "tenant-a".to_owned(),
+            subject: Subject::parse("usr_0000000000000001").unwrap(),
+            pod: None,
+        };
+        let tree_1 = Txn::from_random([1; 16]);
+        let tree_2 = Txn::from_random([2; 16]);
+        let t0 = UnixMillis(1_800_000_000_000);
+
+        let res = engine
+            .reserve_budget_key(&key, &tree_1, 100, OutageShare::CONNECTED, t0)
+            .unwrap();
+        assert!(engine.settle_call(res, 100));
+        let stamp_settled = engine.accounting_stamp();
+
+        // Refused tree-cap retry without expired entries must NOT bump accounting_stamp.
+        assert!(matches!(
+            engine.reserve_budget_key(&key, &tree_1, 10, OutageShare::CONNECTED, t0),
+            Err(BudgetDenyReason::TxnCallCapExhausted { .. })
+        ));
+        assert_eq!(engine.accounting_stamp(), stamp_settled);
+
+        // Refused unit-cap retry within the active window must NOT bump accounting_stamp.
+        assert!(matches!(
+            engine.reserve_budget_key(&key, &tree_2, 10, OutageShare::CONNECTED, t0),
+            Err(BudgetDenyReason::IdentityBudgetExhausted { .. })
+        ));
+        assert_eq!(engine.accounting_stamp(), stamp_settled);
+
+        // Refused settlement on an unknown reservation handle must NOT bump accounting_stamp.
+        assert!(!engine.settle_call(res, 10));
+        assert!(!engine.release_rejected_call(res));
+        assert_eq!(engine.accounting_stamp(), stamp_settled);
+
+        // Rolling an elapsed window mutates persisted state even when the call still denies,
+        // so accounting_stamp MUST advance.
+        assert!(matches!(
+            engine.reserve_budget_key(
+                &key,
+                &tree_2,
+                200,
+                OutageShare::CONNECTED,
+                t0.plus(Duration::from_secs(61)),
+            ),
+            Err(BudgetDenyReason::IdentityBudgetExhausted { .. })
+        ));
+        assert_ne!(engine.accounting_stamp(), stamp_settled);
     }
 }

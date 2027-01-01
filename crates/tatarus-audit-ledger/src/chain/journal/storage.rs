@@ -173,8 +173,8 @@ impl<'a> Storage<'a> {
                 return Err(Error::Mismatch);
             }
         }
-        let final_len = self.file.metadata()?.len();
         let after = self.guard.highest()?.ok_or(Error::Mismatch)?;
+        let final_len = self.file.metadata()?.len();
         if is_exclusive {
             if final_len != expected.bytes || after != pin {
                 return Err(Error::Mismatch);

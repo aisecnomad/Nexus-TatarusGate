@@ -111,6 +111,8 @@ impl TreeCounters {
             None => {
                 if self.last_backend.is_some()
                     || self.total_calls != 0
+                    || self.in_flight != 0
+                    || !self.recent_timestamps.is_empty()
                     || !self.call_signatures.is_empty()
                 {
                     return false;
@@ -286,5 +288,19 @@ mod tests {
         assert_eq!(c.record_call_signature(&d), 2);
         assert_eq!(c.record_call_signature(&digest(2)), 1);
         assert_eq!(c.record_call_signature(&d), 3);
+    }
+
+    #[test]
+    fn is_consistent_rejects_active_counters_when_last_tool_is_none() {
+        let fresh = TreeCounters::new();
+        assert!(fresh.is_consistent());
+
+        let mut ghost_in_flight = fresh.clone();
+        ghost_in_flight.in_flight = 1;
+        assert!(!ghost_in_flight.is_consistent());
+
+        let mut ghost_timestamps = fresh;
+        ghost_timestamps.record_call(UnixMillis(1_000));
+        assert!(!ghost_timestamps.is_consistent());
     }
 }
