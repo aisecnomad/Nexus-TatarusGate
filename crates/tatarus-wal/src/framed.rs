@@ -438,6 +438,17 @@ enum Command {
         records: Vec<Vec<u8>>,
         reply: Reply<()>,
     },
+    ReplaceStream {
+        first_seq: u64,
+        records: std::sync::mpsc::Receiver<ReplaceChunk>,
+        reply: Reply<()>,
+    },
+}
+
+pub(crate) enum ReplaceChunk {
+    Record(Vec<u8>),
+    Done,
+    Abort(LogError),
 }
 
 struct Inner {
@@ -667,6 +678,27 @@ impl FramedLog {
         }
         let (reply, answer) = oneshot::channel();
         self.submit(Command::Replace {
+            first_seq,
+            records,
+            reply,
+        })?;
+        answer.await.map_err(|_| LogError::Closed)?
+    }
+
+    /// Replaces the log with records streamed from `records`.
+    ///
+    /// The sender must finish with `Ok` records and then drop, or send `Err`
+    /// to abort without publishing a partial generation.
+    pub(crate) async fn replace_starting_at_stream(
+        &self,
+        first_seq: u64,
+        records: std::sync::mpsc::Receiver<ReplaceChunk>,
+    ) -> Result<(), LogError> {
+        if first_seq == 0 {
+            return Err(LogError::InvalidOptions);
+        }
+        let (reply, answer) = oneshot::channel();
+        self.submit(Command::ReplaceStream {
             first_seq,
             records,
             reply,
@@ -1503,6 +1535,19 @@ impl Writer {
                     };
                     drop(reply.send(result));
                 }
+                Command::ReplaceStream {
+                    first_seq,
+                    records,
+                    reply,
+                } => {
+                    self.commit(&mut waiting);
+                    let result = if self.poisoned {
+                        Err(LogError::Poisoned)
+                    } else {
+                        self.replace_stream(first_seq, records)
+                    };
+                    drop(reply.send(result));
+                }
             }
         }
         self.commit(&mut waiting);
@@ -1614,6 +1659,33 @@ impl Writer {
     /// The compaction described on [`FramedLog::replace_with`] and
     /// [`FramedLog::replace_starting_at`].
     fn replace(&mut self, first_seq: u64, records: &[Vec<u8>]) -> Result<(), LogError> {
+        self.replace_records(first_seq, records.iter().cloned().map(Ok))
+    }
+
+    fn replace_stream(
+        &mut self,
+        first_seq: u64,
+        records: std::sync::mpsc::Receiver<ReplaceChunk>,
+    ) -> Result<(), LogError> {
+        self.replace_records(
+            first_seq,
+            std::iter::from_fn(move || match records.recv() {
+                Ok(ReplaceChunk::Record(record)) => Some(Ok(record)),
+                Ok(ReplaceChunk::Done) => None,
+                Ok(ReplaceChunk::Abort(error)) => Some(Err(error)),
+                Err(_) => Some(Err(LogError::Io {
+                    during: "streaming the replacement",
+                    source: io::Error::other("replacement stream ended before completion"),
+                })),
+            }),
+        )
+    }
+
+    fn replace_records(
+        &mut self,
+        first_seq: u64,
+        records: impl IntoIterator<Item = Result<Vec<u8>, LogError>>,
+    ) -> Result<(), LogError> {
         let old_generation = self.generation;
         let new_generation = self.generation.checked_add(1).ok_or(LogError::Exhausted)?;
         let base_path = (first_seq > 1).then(|| self.shared.dir.join(base_name(new_generation)));
@@ -1654,10 +1726,24 @@ impl Writer {
             }
         };
         let mut info = SegmentInfo::empty(final_path.clone(), first_seq);
-        if let Err(error) = write_replacement(file.as_mut(), records, &mut info) {
+        if let Err(error) = write_replacement(
+            file.as_mut(),
+            records,
+            &mut info,
+            self.shared.options.max_record_bytes,
+        ) {
             // The old log is untouched. A failed write or sync still poisons
-            // the log: the process cannot tell what the kernel kept.
-            self.poison();
+            // the log: the process cannot tell what the kernel kept. A stream
+            // that aborted before publication leaves the current generation.
+            if !matches!(
+                &error,
+                LogError::Io {
+                    during: "streaming the replacement",
+                    ..
+                }
+            ) {
+                self.poison();
+            }
             drop(fs::remove_file(&temporary_path));
             if let Some(base) = &base_path {
                 drop(fs::remove_file(base));
@@ -1719,18 +1805,23 @@ impl Writer {
 
 fn write_replacement(
     file: &mut dyn SegmentWriter,
-    records: &[Vec<u8>],
+    records: impl IntoIterator<Item = Result<Vec<u8>, LogError>>,
     info: &mut SegmentInfo,
+    max: usize,
 ) -> Result<(), LogError> {
     for record in records {
+        let record = record?;
+        if record.len() > max {
+            return Err(LogError::RecordTooLarge { max });
+        }
         let frame_len = FramedLogOptions::frame_len(record.len()).ok_or(LogError::Exhausted)?;
         let length = u32::try_from(record.len()).map_err(|_| LogError::Exhausted)?;
         let length_bytes = length.to_le_bytes();
-        let crc = crc32(&[length_bytes.as_slice(), record]);
+        let crc = crc32(&[length_bytes.as_slice(), &record]);
         let mut frame = Vec::with_capacity(usize::try_from(frame_len).unwrap_or(0));
         frame.extend_from_slice(&length_bytes);
         frame.extend_from_slice(&crc.to_le_bytes());
-        frame.extend_from_slice(record);
+        frame.extend_from_slice(&record);
         file.write_all(&frame)
             .map_err(io_error("writing the replacement"))?;
         info.note_frame(frame_len).ok_or(LogError::Exhausted)?;

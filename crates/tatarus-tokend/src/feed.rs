@@ -16,6 +16,7 @@ use tatarus_revocation_api::{DistributionClient, ReadError};
 use tatarus_revocation_state::revocation::{StreamEvent, unix_ms};
 use tatarus_token_service::IntentFeed;
 use tatarus_wal::reconcile::VerifiedRecords;
+use tatarus_wal::record::Writer;
 use tatarus_wal::{MtlsTransport, ReplicaSpec, WalAccess, WalRecord};
 use tokio::time::sleep;
 
@@ -118,16 +119,19 @@ enum PageObservation {
         position: u64,
         operation: OperationId,
         deadline: UnixMillis,
+        writer: Writer,
     },
     Outcome {
         position: u64,
         operation: OperationId,
+        writer: Writer,
+        persons_decision: bool,
     },
 }
 
 #[derive(Default)]
 struct LiveIntentWindow {
-    live_intents: BTreeMap<OperationId, (u64, UnixMillis)>,
+    live_intents: BTreeMap<OperationId, (u64, UnixMillis, Writer)>,
     overflow_floor: Option<u64>,
     overflow_until: Option<UnixMillis>,
 }
@@ -149,14 +153,17 @@ impl LiveIntentWindow {
                     position,
                     operation,
                     deadline,
+                    writer,
                 } if *position <= new_cursor => {
                     if deadline.0.saturating_add(INTENT_RETENTION_MS) > now.0 {
                         if self.live_intents.contains_key(operation)
                             || self.live_intents.len() < MAX_TRACKED_LIVE_INTENTS
                         {
-                            self.live_intents
-                                .entry(operation.clone())
-                                .or_insert((*position, *deadline));
+                            self.live_intents.entry(operation.clone()).or_insert((
+                                *position,
+                                *deadline,
+                                writer.clone(),
+                            ));
                         } else {
                             self.overflow_floor = Some(match self.overflow_floor {
                                 Some(current) => current.min(*position),
@@ -172,14 +179,24 @@ impl LiveIntentWindow {
                 PageObservation::Outcome {
                     position,
                     operation,
+                    writer,
+                    persons_decision,
                 } if *position <= new_cursor => {
-                    self.live_intents.remove(operation);
+                    if self
+                        .live_intents
+                        .get(operation)
+                        .is_some_and(|(_, _, intent_writer)| {
+                            *persons_decision || intent_writer == writer
+                        })
+                    {
+                        self.live_intents.remove(operation);
+                    }
                 }
                 PageObservation::Intent { .. } | PageObservation::Outcome { .. } => {}
             }
         }
         self.live_intents
-            .retain(|_, (_, deadline)| deadline.0.saturating_add(INTENT_RETENTION_MS) > now.0);
+            .retain(|_, (_, deadline, _)| deadline.0.saturating_add(INTENT_RETENTION_MS) > now.0);
         if self
             .overflow_until
             .is_some_and(|deadline| deadline.0.saturating_add(INTENT_RETENTION_MS) <= now.0)
@@ -187,7 +204,7 @@ impl LiveIntentWindow {
             self.overflow_floor = None;
             self.overflow_until = None;
         }
-        let min_live = self.live_intents.values().map(|(pos, _)| *pos).min();
+        let min_live = self.live_intents.values().map(|(pos, _, _)| *pos).min();
         match (min_live, self.overflow_floor) {
             (Some(a), Some(b)) => new_cursor.min(a.min(b).saturating_sub(1)),
             (Some(a), None) | (None, Some(a)) => new_cursor.min(a.saturating_sub(1)),
@@ -376,6 +393,7 @@ fn cursor_observation(
             position,
             operation: intent.statement().operation_id.clone(),
             deadline: intent.statement().call_deadline,
+            writer: intent.writer().clone(),
         });
     }
     if let Some(outcome) = sorted.outcomes.first()
@@ -384,6 +402,8 @@ fn cursor_observation(
         return Some(PageObservation::Outcome {
             position,
             operation: outcome.statement().operation_id.clone(),
+            writer: outcome.writer().clone(),
+            persons_decision: outcome.statement().is_persons_decision(),
         });
     }
     None
@@ -428,6 +448,15 @@ mod tests {
         cursor_observation, valid_page,
     };
     use crate::cursor::IntentCursorStore;
+    use tatarus_wal::record::Writer;
+
+    fn test_writer(fixture: &WalFixture, node: &SpiffeId) -> Writer {
+        let intent = fixture.intent(node, 1);
+        fixture
+            .verified(node, &tatarus_wal::Statement::Intent(intent))
+            .writer()
+            .clone()
+    }
 
     #[test]
     fn only_contiguous_bounded_pages_advance_a_replica_cursor() {
@@ -472,6 +501,8 @@ mod tests {
         let op_old = OperationId::from_random([1; 16]);
         let op_live_a = OperationId::from_random([2; 16]);
         let op_live_b = OperationId::from_random([3; 16]);
+        let fixture = WalFixture::new();
+        let writer = test_writer(&fixture, &fixture.engine);
 
         let mut window = LiveIntentWindow::default();
         // Page 1..=52: pos 10 expired intent, pos 50 live intent A, pos 52 live intent B.
@@ -481,16 +512,19 @@ mod tests {
                     position: 10,
                     operation: op_old,
                     deadline: expired_deadline,
+                    writer: writer.clone(),
                 },
                 PageObservation::Intent {
                     position: 50,
                     operation: op_live_a.clone(),
                     deadline: live_deadline,
+                    writer: writer.clone(),
                 },
                 PageObservation::Intent {
                     position: 52,
                     operation: op_live_b,
                     deadline: live_deadline,
+                    writer: writer.clone(),
                 },
             ],
             52,
@@ -505,6 +539,8 @@ mod tests {
             &[PageObservation::Outcome {
                 position: 55,
                 operation: op_live_a,
+                writer: writer.clone(),
+                persons_decision: false,
             }],
             55,
             now,
@@ -528,6 +564,8 @@ mod tests {
     fn overflow_floor_releases_after_untracked_intents_expire() {
         let now = UnixMillis(1_800_000_000_000);
         let live_deadline = UnixMillis(now.0 + 60_000);
+        let fixture = WalFixture::new();
+        let writer = test_writer(&fixture, &fixture.engine);
         let mut window = LiveIntentWindow::default();
         let mut observations = Vec::new();
         for n in 0..MAX_TRACKED_LIVE_INTENTS {
@@ -538,6 +576,7 @@ mod tests {
                 position: (n as u64) + 100,
                 operation: OperationId::from_random(bytes),
                 deadline: live_deadline,
+                writer: writer.clone(),
             });
         }
         let mut overflow_bytes = [0xffu8; 16];
@@ -546,6 +585,7 @@ mod tests {
             position: 50,
             operation: OperationId::from_random(overflow_bytes),
             deadline: live_deadline,
+            writer,
         });
         let head = (MAX_TRACKED_LIVE_INTENTS as u64) + 100;
         let pinned = window.observe_and_safe_cursor(&observations, head, now);
@@ -598,6 +638,39 @@ mod tests {
             PageObservation::Outcome { position, .. } => assert_eq!(position, 12),
             PageObservation::Intent { .. } => panic!("outcome classified as intent"),
         }
+    }
+
+    #[test]
+    fn foreign_writer_outcomes_do_not_unpin_live_intents() {
+        let now = UnixMillis(1_800_000_000_000);
+        let live_deadline = UnixMillis(now.0 + 60_000);
+        let fixture = WalFixture::new();
+        let intent_writer = test_writer(&fixture, &fixture.engine);
+        let foreign_writer = test_writer(&fixture, &fixture.stranger);
+        let operation = OperationId::from_random([9; 16]);
+        let mut window = LiveIntentWindow::default();
+        let pinned = window.observe_and_safe_cursor(
+            &[PageObservation::Intent {
+                position: 10,
+                operation: operation.clone(),
+                deadline: live_deadline,
+                writer: intent_writer,
+            }],
+            10,
+            now,
+        );
+        assert_eq!(pinned, 9);
+        let still_pinned = window.observe_and_safe_cursor(
+            &[PageObservation::Outcome {
+                position: 11,
+                operation,
+                writer: foreign_writer,
+                persons_decision: false,
+            }],
+            11,
+            now,
+        );
+        assert_eq!(still_pinned, 9);
     }
 
     struct WalFixture {

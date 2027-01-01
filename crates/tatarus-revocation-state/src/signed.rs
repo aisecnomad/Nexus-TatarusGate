@@ -286,10 +286,10 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
             !next_path.exists(),
             "compacted revocation journal already exists"
         );
+        let nonce = clock_gettime(ClockId::Realtime);
         let mut temporary = next_path.as_os_str().to_os_string();
-        temporary.push(".tmp");
+        temporary.push(format!(".tmp.{}.{}", std::process::id(), nonce.tv_nsec));
         let temporary = PathBuf::from(temporary);
-        drop(fs::remove_file(&temporary));
 
         let mut published = false;
         let build = (|| -> Result<(File, Head, Vec<Record<T>>)> {
@@ -345,7 +345,15 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
             next_file
                 .sync_all()
                 .context("sync compacted revocation journal")?;
-            fs::rename(&temporary, next_path).context("publish compacted revocation journal")?;
+            // NOREPLACE refuses to overwrite a journal another rollover published.
+            rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                &temporary,
+                rustix::fs::CWD,
+                next_path,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )
+            .context("publish compacted revocation journal")?;
             published = true;
             local_file::sync_parent(next_path)?;
             Ok((next_file, next_head, next_records))
@@ -359,11 +367,9 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
             }
             Err(error) => {
                 drop(fs::remove_file(&temporary));
-                // After rename the generation is published. Deleting it would
-                // destroy a complete journal that recovery may already select.
-                if !published {
-                    drop(fs::remove_file(next_path));
-                }
+                // After publication the generation is durable. Deleting it
+                // would destroy a complete journal that recovery may select.
+                let _ = published;
                 Err(error)
             }
         }

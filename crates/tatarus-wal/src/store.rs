@@ -725,12 +725,13 @@ impl WalStore {
         &self,
         checkpoint_position: u64,
     ) -> Result<CompactionReport, StoreError> {
-        #[derive(Clone, Copy)]
+        #[derive(Clone)]
         struct OpLifecycle {
             earliest: u64,
             latest: u64,
             has_open_work: bool,
             has_terminal_outcome: bool,
+            outcomes: Vec<(Option<Resolution>, Outcome)>,
         }
 
         let _compact_guard = self.compaction.write().await;
@@ -790,22 +791,31 @@ impl WalStore {
                 if let Some(op_id) = statement.operation_id() {
                     let is_open =
                         matches!(statement, Statement::Intent(_) | Statement::TaskGrant(_));
-                    let is_terminal = matches!(
-                        statement,
-                        Statement::Outcome(ref outcome) if outcome.outcome != Outcome::Unknown
-                    );
+                    let outcome = match &statement {
+                        Statement::Outcome(outcome) => Some((outcome.resolved_by, outcome.outcome)),
+                        Statement::TaskGrant(_)
+                        | Statement::Intent(_)
+                        | Statement::Mint(_)
+                        | Statement::ApprovalUse(_)
+                        | Statement::RevocationAccepted(_) => None,
+                    };
+                    let is_terminal = outcome.is_some_and(|(_, result)| result != Outcome::Unknown);
                     ops.entry(op_id.clone())
                         .and_modify(|life| {
                             life.earliest = life.earliest.min(entry.seq);
                             life.latest = life.latest.max(entry.seq);
                             life.has_open_work |= is_open;
                             life.has_terminal_outcome |= is_terminal;
+                            if let Some(outcome) = outcome {
+                                life.outcomes.push(outcome);
+                            }
                         })
                         .or_insert(OpLifecycle {
                             earliest: entry.seq,
                             latest: entry.seq,
                             has_open_work: is_open,
                             has_terminal_outcome: is_terminal,
+                            outcomes: outcome.into_iter().collect(),
                         });
                 }
                 cursor = cursor
@@ -842,7 +852,7 @@ impl WalStore {
             for life in ops.values() {
                 let unresolved = life.has_open_work && !life.has_terminal_outcome;
                 let spans_boundary = life.earliest <= prefix && life.latest > prefix;
-                if unresolved || spans_boundary {
+                if unresolved || spans_boundary || terminal_outcomes_conflict(&life.outcomes) {
                     protect(life.earliest);
                 }
             }
@@ -869,8 +879,8 @@ impl WalStore {
         let new_first = safe_prefix
             .checked_add(1)
             .ok_or(StoreError::Log(LogError::Exhausted))?;
-        let mut retained_raw: Vec<Vec<u8>> = Vec::new();
         let mut next_index = Index::default();
+        let mut records_retained = 0_u64;
         let mut retained_cursor = new_first;
         while retained_cursor <= last_position {
             let batch = self
@@ -889,17 +899,60 @@ impl WalStore {
                     position: entry.seq,
                 })?;
                 next_index.index_existing(entry.seq, record.digest(), &statement, &writer);
-                retained_raw.push(entry.bytes);
+                records_retained = records_retained
+                    .checked_add(1)
+                    .ok_or(StoreError::Log(LogError::Exhausted))?;
                 retained_cursor = retained_cursor
                     .checked_add(1)
                     .ok_or(StoreError::Log(LogError::Exhausted))?;
             }
         }
-        let records_retained =
-            u64::try_from(retained_raw.len()).map_err(|_| StoreError::Log(LogError::Exhausted))?;
-        self.log
-            .replace_starting_at(new_first, retained_raw)
-            .await?;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(MAX_PAGE_RECORDS);
+        let log = self.log.clone();
+        let replace =
+            tokio::spawn(async move { log.replace_starting_at_stream(new_first, receiver).await });
+        let mut stream_cursor = new_first;
+        let stream_result = async {
+            while stream_cursor <= last_position {
+                let batch = self
+                    .log
+                    .read(stream_cursor, MAX_PAGE_RECORDS, MAX_PAGE_BYTES)
+                    .await?;
+                if batch.is_empty() {
+                    return Err(StoreError::Log(LogError::Gap));
+                }
+                for entry in batch {
+                    if entry.seq != stream_cursor {
+                        return Err(StoreError::Log(LogError::Gap));
+                    }
+                    sender
+                        .send(crate::framed::ReplaceChunk::Record(entry.bytes))
+                        .map_err(|_| StoreError::Log(LogError::Closed))?;
+                    stream_cursor = stream_cursor
+                        .checked_add(1)
+                        .ok_or(StoreError::Log(LogError::Exhausted))?;
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = stream_result {
+            drop(
+                sender.send(crate::framed::ReplaceChunk::Abort(LogError::Io {
+                    during: "streaming the replacement",
+                    source: std::io::Error::other("compaction stream aborted"),
+                })),
+            );
+            drop(replace.await);
+            return Err(error);
+        }
+        sender
+            .send(crate::framed::ReplaceChunk::Done)
+            .map_err(|_| StoreError::Log(LogError::Closed))?;
+        drop(sender);
+        replace
+            .await
+            .map_err(|_| StoreError::Log(LogError::Closed))??;
         *lock(&self.index) = next_index;
 
         Ok(CompactionReport {
@@ -974,4 +1027,22 @@ impl WalStore {
         }
         Ok(records)
     }
+}
+
+/// Whether the outcomes of one operation contradict each other.
+///
+/// This matches reconciliation: two statements of the same resolution way, or
+/// two settled resolutions that disagree, are conflict evidence that
+/// compaction must keep.
+fn terminal_outcomes_conflict(outcomes: &[(Option<Resolution>, Outcome)]) -> bool {
+    let mut ways = HashSet::new();
+    let repeated_way = outcomes.iter().any(|(way, _)| !ways.insert(*way));
+    let mut settled = outcomes
+        .iter()
+        .filter(|(way, outcome)| way.is_some() && *outcome != Outcome::Unknown)
+        .map(|(_, outcome)| *outcome);
+    let settled_differently = settled
+        .next()
+        .is_some_and(|first| settled.any(|other| other != first));
+    repeated_way || settled_differently
 }

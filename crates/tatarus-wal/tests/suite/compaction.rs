@@ -51,8 +51,12 @@ impl World {
     }
 
     fn resolved_outcome(&self, n: u8, result: Outcome) -> VerifiedRecord {
+        self.resolution(n, result, Resolution::StatusLookup)
+    }
+
+    fn resolution(&self, n: u8, result: Outcome, way: Resolution) -> VerifiedRecord {
         let mut out = outcome(&engine(), n, NOW, result);
-        out.resolved_by = Some(Resolution::StatusLookup);
+        out.resolved_by = Some(way);
         self.pki
             .verified(&self.engine, &Statement::Outcome(DispatchOutcome { ..out }))
     }
@@ -184,6 +188,44 @@ async fn compact_through_rechecks_spans_after_protecting_an_interleaved_operatio
     assert_eq!(report.records_removed, 0);
     assert_eq!(store.positions_for_operation(&op(1)), vec![1, 3]);
     assert_eq!(store.positions_for_operation(&op(2)), vec![2]);
+}
+
+#[tokio::test]
+async fn compact_through_keeps_conflicting_terminal_resolutions() {
+    let w = world();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("wal");
+    let store = open(&path);
+
+    assert_eq!(store.append(&w.intent(1)).await.unwrap().position, 1);
+    assert_eq!(
+        store
+            .append(&w.outcome(1, Outcome::Unknown))
+            .await
+            .unwrap()
+            .position,
+        2
+    );
+    assert_eq!(
+        store
+            .append(&w.resolution(1, Outcome::Committed, Resolution::StatusLookup))
+            .await
+            .unwrap()
+            .position,
+        3
+    );
+    assert_eq!(
+        store
+            .append(&w.resolution(1, Outcome::NotSent, Resolution::Resend))
+            .await
+            .unwrap()
+            .position,
+        4
+    );
+
+    let report = store.compact_through(4).await.unwrap();
+    assert_eq!(report.records_removed, 0);
+    assert_eq!(store.positions_for_operation(&op(1)), vec![1, 2, 3, 4]);
 }
 
 #[tokio::test]
