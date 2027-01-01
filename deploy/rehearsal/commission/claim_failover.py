@@ -108,9 +108,13 @@ def _target(ns, nodes, uids, role, *, restarts=0):
     if component == "tokend":
         # With the checked Pod UID these Kubernetes volume bindings are immutable.
         state, = [v for v in pod["spec"]["volumes"] if v["name"] == "state"]
-        mount, = [m for m in spec["volumeMounts"] if m["mountPath"] == "/var/lib/tatarus"]
-        _require(state["persistentVolumeClaim"]["claimName"] and mount["name"] == "state"
-                 and not mount.get("readOnly") and not state["persistentVolumeClaim"].get("readOnly"))
+        mount, = [m for m in spec["volumeMounts"] if m["name"] == "state"]
+        # The serving container mounts only the private subdirectory, so the
+        # volume root stays outside the process after Kubernetes applies fsGroup.
+        _require(state["persistentVolumeClaim"]["claimName"]
+                 and mount == {"name": "state", "mountPath": "/var/lib/tatarus/private",
+                               "subPath": "private"}
+                 and not state["persistentVolumeClaim"].get("readOnly"))
     node = nodes[pod["spec"]["nodeName"]]
     container, = pod["status"]["containerStatuses"]
     match = re.fullmatch("containerd://([0-9a-f]{64})", container["containerID"])

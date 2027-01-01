@@ -819,6 +819,7 @@ async fn exchange(
                 Fault::Timeout
             }
             ClientError::InvalidRequest(_)
+            | ClientError::AddressDenied { .. }
             | ClientError::Connect(_)
             | ClientError::Handshake(_)
             | ClientError::IdentityMismatch(_)

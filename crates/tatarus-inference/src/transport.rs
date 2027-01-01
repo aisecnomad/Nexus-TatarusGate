@@ -84,7 +84,9 @@ fn classify(error: ClientError) -> ExchangeFault {
     tracing::debug!(error = %error, "inference endpoint exchange failed");
     match error {
         ClientError::InvalidRequest(_) => ExchangeFault::Transport(TransportFault::InvalidRequest),
-        ClientError::Connect(_) => ExchangeFault::Transport(TransportFault::Connect),
+        ClientError::AddressDenied { .. } | ClientError::Connect(_) => {
+            ExchangeFault::Transport(TransportFault::Connect)
+        }
         ClientError::Handshake(_) => ExchangeFault::Transport(TransportFault::Handshake),
         ClientError::IdentityMismatch(_) => {
             ExchangeFault::Transport(TransportFault::IdentityMismatch)
