@@ -204,7 +204,7 @@ class SignatureKeyCustody(unittest.TestCase):
                                         capture_output=True, check=True)
                 self.assertIn(b"ED25519-SK", parsed.stdout)
                 for hardware in (False, True):
-                    self.assertEqual(release_rebuild.trusted_ed25519(
+                    self.assertEqual(release_rebuild.canonical_ed25519(
                         self.pub.read_bytes(), hardware), key)
                     # The fixture has no private key. Real OpenSSH must still
                     # reject the placeholder signature after the key check.

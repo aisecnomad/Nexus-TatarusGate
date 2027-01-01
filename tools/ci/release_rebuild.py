@@ -96,7 +96,7 @@ def snapshot(source, target, limit=None):
 FIDO_ED25519 = b"sk-ssh-ed25519@openssh.com"
 
 
-def trusted_ed25519(line, hardware):
+def canonical_ed25519(line, hardware):
     """Read one canonical public key, excluding comments and allowed-signers syntax."""
     error = "expected one trusted Ed25519 signature key"
     match = re.fullmatch(rb"([^ ]+) ([A-Za-z0-9+/]+={0,2})(?: [ -~]*)?\n?", line)
@@ -140,7 +140,7 @@ def verify_detached(signer_pub, detached_signature, workspace, record, namespace
     verifier_file, signature = workspace / "verifier", workspace / "signature"
     snapshot(signer_pub, verifier_file, 4096)
     snapshot(detached_signature, signature, 4096)
-    entry = trusted_ed25519(verifier_file.read_bytes(), hardware)
+    entry = canonical_ed25519(verifier_file.read_bytes(), hardware)
     allowed = workspace / "allowed"
     # ssh-keygen needs the validated public signer in an allowed-signers file.
     # The bytes are the public key only; the private half is never read here.
