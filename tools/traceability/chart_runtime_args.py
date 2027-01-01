@@ -154,11 +154,19 @@ def expected(role: str, container: str, values: dict, release: str) -> list[str]
     identities = _object(values.get("identities"), "identities")
     if role == "processor":
         access = _object(values.get("walAccess"), "walAccess")
+        processor_values = _object(values.get("processor", {}), "processor")
+        keyless_egress = _flag(processor_values.get("keylessEgressBinding", False),
+                               "processor.keylessEgressBinding")
         args = [
             "serve", "--listen", "0.0.0.0:9443",
             "--certificate-chain", f"{identity}/tls.crt", "--private-key", f"{identity}/tls.key",
             "--envoy-client-certificate-chain", "/run/tatarus/envoy-client/tls.crt",
-            "--envoy-client-private-key", "/run/tatarus/envoy-client/tls.key",
+        ]
+        if keyless_egress:
+            args.append("--keyless-egress-binding")
+        else:
+            args += ["--envoy-client-private-key", "/run/tatarus/envoy-client/tls.key"]
+        args += [
             "--trust-bundle", f"{identity}/ca.crt",
             "--trust-domain", _text(values.get("trustDomain"), "trustDomain"),
             "--envoy", _text(identities.get("gateway"), "identities.gateway"),

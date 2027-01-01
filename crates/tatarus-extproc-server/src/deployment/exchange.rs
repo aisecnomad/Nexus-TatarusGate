@@ -53,6 +53,7 @@ use tatarus_token_api::TokenServiceClient;
 use tokio::runtime::Handle;
 
 use super::TrustState;
+use super::egress_cert::EgressCertificateSource;
 use crate::peer::PresentedPeer;
 
 /// What a call's exchange port is made from.
@@ -97,6 +98,7 @@ pub trait ExchangeSource: Send + Sync + 'static {
 pub struct TokenServiceExchange {
     annotation: Option<Arc<tatarus_token_service::annotation::AnnotationGrant>>,
     reversible_writes: bool,
+    egress: Option<Arc<EgressCertificateSource>>,
     client: TokenServiceClient,
     identity: Arc<IdentitySource>,
     runtime: Handle,
@@ -109,6 +111,7 @@ impl fmt::Debug for TokenServiceExchange {
         f.debug_struct("TokenServiceExchange")
             .field("deadline", &self.deadline)
             .field("reversible_writes", &self.reversible_writes)
+            .field("keyless_egress_binding", &self.egress.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -133,12 +136,27 @@ impl TokenServiceExchange {
         self
     }
 
+    /// Bind exchanged tokens (`cnf.x5t#S256`) to a distinct egress gateway's
+    /// **public** X.509-SVID certificate chain without mounting its private key
+    /// inside this processor.
+    ///
+    /// This server still authenticates to the Token Service under its own
+    /// `identity`; the Token Service independently verifies both workload
+    /// identities (the connecting processor and the presented egress chain)
+    /// against its trust bundle, entry catalog, and revocation replica.
+    #[must_use]
+    pub fn with_egress_certificate(mut self, egress: Arc<EgressCertificateSource>) -> Self {
+        self.egress = Some(egress);
+        self
+    }
+
     /// The Token Service at `address`, which must prove `service`, asked as
     /// `identity` with `deadline` for each call.
     ///
-    /// The client is made here from `identity`, so the certificate the
-    /// Token Service binds a token to is the one [`ExchangeSource::sender_key`]
-    /// names: no caller can pair a client with another identity's key.
+    /// The client is made here from `identity`, so when no separate public
+    /// egress certificate is configured the certificate the Token Service binds
+    /// a token to is the one [`ExchangeSource::sender_key`] names: no caller
+    /// can pair a client with another identity's key.
     /// `runtime` runs the call while the request path's thread waits.
     #[must_use]
     pub fn new(
@@ -153,6 +171,7 @@ impl TokenServiceExchange {
         Self {
             annotation: None,
             reversible_writes: false,
+            egress: None,
             client,
             identity,
             runtime,
@@ -166,7 +185,11 @@ impl ExchangeSource for TokenServiceExchange {
     type Port = ServicePort;
 
     fn sender_key(&self) -> Sha256Digest {
-        *self.identity.current().certificate_thumbprint()
+        if let Some(egress) = &self.egress {
+            *egress.current().thumbprint()
+        } else {
+            *self.identity.current().certificate_thumbprint()
+        }
     }
 
     fn port(&self, call: CallExchange<'_>) -> ServicePort {
@@ -186,14 +209,18 @@ impl ExchangeSource for TokenServiceExchange {
         if let Some(grant) = &self.annotation {
             routes = routes.with_annotation(grant.clone());
         }
-        ServicePort::Ask(Box::new(TokenServicePort::new(
+        let mut port = TokenServicePort::new(
             self.client.clone(),
             routes,
             self.runtime.clone(),
             self.deadline,
             call.facts.clone(),
             actor,
-        )))
+        );
+        if let Some(egress) = &self.egress {
+            port = port.with_egress_binding(egress.current().as_forwarded_actor());
+        }
+        ServicePort::Ask(Box::new(port))
     }
 }
 

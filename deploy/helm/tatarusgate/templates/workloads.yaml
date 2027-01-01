@@ -517,10 +517,15 @@ spec:
             secretName: {{ get $root.Values.identitySecrets $suffix | default (printf "%s-identity" $name) | quote }}
             defaultMode: 0400
         {{- if $processor }}
+        {{- $keylessEgress := ($root.Values.processor | default dict).keylessEgressBinding | default false }}
         - name: envoy-client-source
           secret:
             secretName: {{ $root.Values.envoyClientSecret | default (printf "%s-envoy-client-identity" $root.Release.Name) | quote }}
+            {{- if $keylessEgress }}
+            items: [{key: tls.crt, path: tls.crt}]
+            {{- else }}
             items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
+            {{- end }}
             defaultMode: 0400
         {{- end }}
         - name: config-source

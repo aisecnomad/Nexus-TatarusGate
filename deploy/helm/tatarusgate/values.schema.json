@@ -198,6 +198,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "keylessEgressBinding": {"type": "boolean"},
         "writeAuthority": {
           "type": "object",
           "additionalProperties": false,

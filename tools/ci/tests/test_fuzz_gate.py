@@ -21,6 +21,12 @@ TARGET_LIMITS = {
     "fuzz_mcp_sse": 1052672,
     "fuzz_mcp_request": 1052672,
     "fuzz_mcp_response": 4198400,
+    "fuzz_extproc_peer_cert": 131072,
+    "fuzz_extproc_proto": 1052672,
+    "fuzz_token_verify": 131072,
+    "fuzz_wal_record": 131072,
+    "fuzz_inspection_fast_path": 131072,
+    "fuzz_registry_envelope": 1052672,
 }
 
 
@@ -39,7 +45,7 @@ class RequiredFuzzSmoke(unittest.TestCase):
     def test_the_required_lane_calls_the_shared_workflow_with_a_fixed_budget(self):
         code = code_lines((WORKFLOWS / "verified-ci.yml").read_text(encoding="utf-8"))
         self.assertEqual(job_lines(code, "fuzz-smoke"), [
-            "    name: Fuzz smoke (six parser targets)",
+            "    name: Fuzz smoke (twelve parser targets)",
             "    needs: inventory",
             "    if: needs.inventory.outputs.has_fuzz == 'true'",
             "    uses: $/.github/workflows/fuzz.yml",
@@ -54,12 +60,16 @@ class RequiredFuzzSmoke(unittest.TestCase):
         code = code_lines((WORKFLOWS / "fuzz.yml").read_text(encoding="utf-8"))
         header, steps = job_parts(code, "fuzz")
         self.assertEqual(header, [
-            "    name: cargo-fuzz (canon, schema, mcp)",
+            "    name: cargo-fuzz (twelve parser targets)",
             "    runs-on: ubuntu-24.04",
-            "    timeout-minutes: 60",
+            "    timeout-minutes: 90",
             "    env:",
             "      SECONDS_PER_TARGET: ${{ inputs.seconds }}",
         ])
+        timeout_minutes = int(next(line for line in header if "timeout-minutes:" in line).split(":", 1)[1].strip())
+        # Weekly schedule runs each target for 300s sequentially; keep >=15 min
+        # headroom for toolchain installation, fuzz build, and per-target startup.
+        self.assertGreaterEqual(timeout_minutes * 60, len(TARGET_LIMITS) * 300 + 900)
         self.assertIn("  workflow_call:", code)
         self.assertIn("        required: true", code)
         self.assertIn("  group: fuzz-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}", code)

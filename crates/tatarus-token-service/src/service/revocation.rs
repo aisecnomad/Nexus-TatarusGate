@@ -111,13 +111,18 @@ impl RevocationSet {
         peer: &PeerIdentity,
         pod: &PodUid,
     ) -> Result<(), MintError> {
-        let namespace = peer
-            .spiffe_id()
-            .namespace()
-            .ok_or(MintError::InvalidParameter(
-                "authenticated peer has no platform namespace",
-            ))?;
-        let kind = if self.workloads.contains(peer.spiffe_id()) {
+        self.check_transport_identity(peer.spiffe_id(), pod)
+    }
+
+    pub(super) fn check_transport_identity(
+        &self,
+        spiffe_id: &SpiffeId,
+        pod: &PodUid,
+    ) -> Result<(), MintError> {
+        let namespace = spiffe_id.namespace().ok_or(MintError::InvalidParameter(
+            "authenticated peer has no platform namespace",
+        ))?;
+        let kind = if self.workloads.contains(spiffe_id) {
             "spiffe_id"
         } else if self.pods.contains(pod) {
             "pod_uid"
