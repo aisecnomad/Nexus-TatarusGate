@@ -1400,5 +1400,31 @@ mod tests {
                 prop_assert_eq!(rebuilt, token);
             }
         }
+
+        #[test]
+        fn arbitrary_compact_jws_verification_never_panics_and_refuses_forgeries(
+            raw_token in "\\PC{0,180}",
+            header in proptest::collection::vec(any::<u8>(), 1..96),
+            payload in proptest::collection::vec(any::<u8>(), 1..128),
+            sig in proptest::collection::vec(any::<u8>(), 1..80),
+            ed in any::<bool>(),
+        ) {
+            let key = if ed { ed25519() } else { es256() };
+            let pub_key = key.public_key();
+            if let Ok(parts) = split_compact(&raw_token, 512) {
+                prop_assert!(verify_compact_pinned(&parts, &pub_key).is_err());
+                prop_assert!(verify_compact_pinned_low_s(&parts, &pub_key).is_err());
+            }
+
+            let forged = format!(
+                "{}.{}.{}",
+                b64url_encode(&header),
+                b64url_encode(&payload),
+                b64url_encode(&sig),
+            );
+            let parts = split_compact(&forged, forged.len()).unwrap();
+            prop_assert!(verify_compact_pinned(&parts, &pub_key).is_err());
+            prop_assert!(verify_compact_pinned_low_s(&parts, &pub_key).is_err());
+        }
     }
 }

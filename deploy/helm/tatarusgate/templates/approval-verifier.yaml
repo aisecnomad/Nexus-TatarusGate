@@ -127,6 +127,10 @@ spec:
           resources: {{ $root.Values.resources | toJson }}
           volumeMounts:
             - {name: runtime-private, mountPath: /run/tatarus, readOnly: true}
+            {{- $spiffeCsi := $root.Values.spiffeCsi | default dict }}
+            {{- if ($spiffeCsi.enabled | default false) }}
+            - {name: spiffe-workload-api, mountPath: {{ $spiffeCsi.mountPath | quote }}, readOnly: true}
+            {{- end }}
       volumes:
         - name: identity-source
           secret:
@@ -141,6 +145,12 @@ spec:
               - {key: tls.key, path: tls.key}
         - name: runtime-private
           emptyDir: {medium: Memory, sizeLimit: 4Mi}
+        {{- if ($spiffeCsi.enabled | default false) }}
+        - name: spiffe-workload-api
+          csi:
+            driver: {{ $spiffeCsi.driver | quote }}
+            readOnly: true
+        {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

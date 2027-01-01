@@ -303,3 +303,118 @@ async fn concurrent_readers_see_only_whole_consecutive_records_while_writers_rot
         assert_eq!(mine, (0..per_writer).collect::<Vec<_>>());
     }
 }
+
+#[tokio::test]
+async fn framed_log_refuses_parent_traversal_and_writable_parent_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let outer = TempDir::new().unwrap();
+    let options = FramedLogOptions::default();
+
+    let traversal = outer.path().join("sub").join("..").join("log");
+    assert!(matches!(
+        FramedLog::open(&traversal, options, &mut |_, _| {}),
+        Err(LogError::NotPlain)
+    ));
+
+    let writable_parent = outer.path().join("shared");
+    std::fs::create_dir(&writable_parent).unwrap();
+    std::fs::set_permissions(&writable_parent, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(matches!(
+        FramedLog::open(&writable_parent.join("log"), options, &mut |_, _| {}),
+        Err(LogError::InsecurePermissions)
+    ));
+
+    let symlink_parent = outer.path().join("sym");
+    std::os::unix::fs::symlink(&writable_parent, &symlink_parent).unwrap();
+    assert!(matches!(
+        FramedLog::open(&symlink_parent.join("log"), options, &mut |_, _| {}),
+        Err(LogError::NotPlain)
+    ));
+
+    std::fs::set_permissions(&writable_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let real_log = writable_parent.join("log");
+    let (log, _) = FramedLog::open(&real_log, options, &mut |_, _| {}).unwrap();
+    drop(log);
+    let log_alias = outer.path().join("log-alias");
+    std::os::unix::fs::symlink(&real_log, &log_alias).unwrap();
+    let trailing = std::path::PathBuf::from(format!("{}/", log_alias.display()));
+    let dotted = log_alias.join(".");
+    assert!(matches!(
+        FramedLog::open(&trailing, options, &mut |_, _| {}),
+        Err(LogError::NotPlain)
+    ));
+    assert!(matches!(
+        FramedLog::open(&dotted, options, &mut |_, _| {}),
+        Err(LogError::NotPlain)
+    ));
+
+    // Renaming or replacing the WAL directory away from its configured path must
+    // fence replacement/compaction rather than silently writing to an unreachable inode.
+    let (fenced_log, _) = FramedLog::open(&real_log, options, &mut |_, _| {}).unwrap();
+    let moved_log = writable_parent.join("log-moved");
+    std::fs::rename(&real_log, &moved_log).unwrap();
+    assert!(matches!(
+        fenced_log.replace_with(vec![b"after-move".to_vec()]).await,
+        Err(LogError::Io { .. })
+    ));
+    std::fs::create_dir(&real_log).unwrap();
+    std::fs::set_permissions(&real_log, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(
+        fenced_log.replace_with(vec![b"after-swap".to_vec()]).await,
+        Err(LogError::NotPlain)
+    ));
+    drop(fenced_log);
+}
+
+#[tokio::test]
+async fn wal_store_max_records_fails_closed_before_oom_while_allowing_duplicate_retries() {
+    let w = world();
+    let dir = TempDir::new().unwrap();
+    let wal_dir = dir.path().join("wal");
+    let (store, _) = WalStore::open(&wal_dir, default_log_options()).unwrap();
+    let store = store.with_max_records(2);
+    assert_eq!(store.max_records(), Some(2));
+    assert_eq!(store.indexed_records(), 0);
+
+    let r1 = w.intent(1);
+    let r2 = w.intent(2);
+    let r3 = w.intent(3);
+
+    assert_eq!(store.append(&r1).await.unwrap().position, 1);
+    assert_eq!(store.append(&r2).await.unwrap().position, 2);
+    assert_eq!(store.indexed_records(), 2);
+
+    // Distinct 3rd record is refused deterministically with Exhausted.
+    assert!(matches!(
+        store.append(&r3).await,
+        Err(tatarus_wal::StoreError::Log(LogError::Exhausted))
+    ));
+    assert_eq!(store.indexed_records(), 2);
+
+    // Idempotent retry of already-committed record 1 still succeeds as duplicate.
+    let dup = store.append(&r1).await.unwrap();
+    assert!(dup.duplicate);
+    assert_eq!(dup.position, 1);
+    drop(store);
+
+    // Reopening an existing 2-record log with cap 1 must fail closed during recovery.
+    assert!(matches!(
+        WalStore::open_for_with_max_records(
+            &wal_dir,
+            default_log_options(),
+            tatarus_wal::WalProfile::PRODUCTION,
+            Some(1),
+        ),
+        Err(tatarus_wal::StoreError::Log(LogError::Exhausted))
+    ));
+    // Reopening with cap 2 succeeds with both records indexed.
+    let (reopened, _) = WalStore::open_for_with_max_records(
+        &wal_dir,
+        default_log_options(),
+        tatarus_wal::WalProfile::PRODUCTION,
+        Some(2),
+    )
+    .unwrap();
+    assert_eq!(reopened.indexed_records(), 2);
+}

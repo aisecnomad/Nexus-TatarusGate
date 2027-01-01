@@ -173,6 +173,10 @@ struct ServeArgs {
     /// How long a backend call may take, in milliseconds.
     #[arg(long, default_value_t = 5_000)]
     backend_timeout_ms: u64,
+    /// Optional canonical JSON array of JWK public keys required to verify
+    /// DSSE-signed `x-tatarus-operation-envelope` headers on writes (`#244`).
+    #[arg(long)]
+    operation_envelope_signers: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -492,19 +496,24 @@ async fn run_connector(args: ServeArgs) -> Result<()> {
     } else {
         authorizer
     };
-    let connector = Arc::new(
-        Connector::new(authorizer, Arc::new(backend), clock.clone())
-            .context("connector")?
-            .with_annotation_task(
-                args.annotation_task
-                    .as_deref()
-                    .map(|dir| {
-                        tatarus_token_service::annotation::AnnotationGrant::load(dir, clock.now())
-                    })
-                    .transpose()?
-                    .map(Arc::new),
-            ),
-    );
+    let mut connector = Connector::new(authorizer, Arc::new(backend), clock.clone())
+        .context("connector")?
+        .with_annotation_task(
+            args.annotation_task
+                .as_deref()
+                .map(|dir| {
+                    tatarus_token_service::annotation::AnnotationGrant::load(dir, clock.now())
+                })
+                .transpose()?
+                .map(Arc::new),
+        );
+    if let Some(signers_path) = args.operation_envelope_signers.as_deref() {
+        let signers = load_operation_envelope_signers(signers_path)
+            .context("--operation-envelope-signers")?;
+        connector = connector
+            .with_commit_guard(Arc::new(tatarus_connector::CommitGuard::new(signers, true)));
+    }
+    let connector = Arc::new(connector);
 
     let listener = TcpListener::bind(args.listen)
         .await
@@ -1077,6 +1086,32 @@ fn read_rest_zeroizing(file: File, path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     Ok(contents)
 }
 
+const MAX_OPERATION_ENVELOPE_SIGNERS: usize = 32;
+
+fn load_operation_envelope_signers(path: &Path) -> Result<Vec<tatarus_crypto::PublicKey>> {
+    let bytes = read_bounded(path)?;
+    let signers: Vec<tatarus_crypto::PublicKey> =
+        tatarus_canon::parse_as(&bytes, &tatarus_canon::Limits::DEFAULT)
+            .context("operation envelope signers JSON")?;
+    ensure!(
+        !signers.is_empty(),
+        "operation envelope signers list must not be empty"
+    );
+    ensure!(
+        signers.len() <= MAX_OPERATION_ENVELOPE_SIGNERS,
+        "operation envelope signers list exceeds maximum of {MAX_OPERATION_ENVELOPE_SIGNERS} keys"
+    );
+    let mut seen = BTreeSet::new();
+    for key in &signers {
+        ensure!(
+            seen.insert(key.key_id()),
+            "duplicate key ID {} in operation envelope signers",
+            key.key_id()
+        );
+    }
+    Ok(signers)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1179,5 +1214,36 @@ mod tests {
             .is_err()
         );
         assert!(!state_dir.exists());
+    }
+
+    #[test]
+    fn operation_envelope_signers_loader_validates_jwk_array_and_rejects_empty_or_duplicates() {
+        use std::os::unix::fs::PermissionsExt;
+        use tatarus_crypto::{SignatureAlgorithm, SigningKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let write_private = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            path
+        };
+
+        let k1 = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+        let k2 = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+
+        let empty_path = write_private("empty.json", b"[]");
+        assert!(load_operation_envelope_signers(&empty_path).is_err());
+
+        let dup_bytes =
+            tatarus_canon::canonical_bytes_of(&vec![k1.public_key(), k1.public_key()]).unwrap();
+        let dup_path = write_private("dup.json", &dup_bytes);
+        assert!(load_operation_envelope_signers(&dup_path).is_err());
+
+        let valid_bytes =
+            tatarus_canon::canonical_bytes_of(&vec![k1.public_key(), k2.public_key()]).unwrap();
+        let valid_path = write_private("valid.json", &valid_bytes);
+        let loaded = load_operation_envelope_signers(&valid_path).unwrap();
+        assert_eq!(loaded, vec![k1.public_key(), k2.public_key()]);
     }
 }

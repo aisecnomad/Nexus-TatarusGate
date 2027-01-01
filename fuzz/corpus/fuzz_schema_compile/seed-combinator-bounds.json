@@ -1,0 +1,1 @@
+{"type":"array","items":{"type":"object","properties":{"k":{"type":"string"},"v":{"type":"number"}},"required":["k","v"],"maxProperties":2},"maxItems":16}

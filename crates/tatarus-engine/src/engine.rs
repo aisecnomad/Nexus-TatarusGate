@@ -402,6 +402,32 @@ struct PermittedCall {
     if_spent: Option<Judgement>,
 }
 
+pub(crate) type CommitStep = ControlFlow<EvaluationOutput, Box<PendingGrantDebit>>;
+
+pub(crate) struct PendingGrantDebit {
+    counter: Arc<dyn GrantCounter>,
+    grant_digest: Sha256Digest,
+    charges: Vec<GrantDebit>,
+    debit_now: UnixMillis,
+    reservation: Reservation,
+    rules: Arc<Rules>,
+    call: ValidatedCall,
+    permit: Permit,
+    facts: EvaluationFacts,
+    if_spent: Option<Judgement>,
+}
+
+impl PendingGrantDebit {
+    pub(crate) fn execute_debit(&self, operation_id: &OperationId) -> bool {
+        self.counter.debit(
+            self.grant_digest,
+            operation_id,
+            &self.charges,
+            self.debit_now,
+        )
+    }
+}
+
 /// Maximum finalized `OperationId` tombstones retained per tenant by
 /// [`DecisionEngine`] so one tenant cannot evict another tenant's replay tombstones.
 const MAX_FINALIZED_OPERATIONS_PER_TENANT: usize = 4_096;
@@ -459,6 +485,7 @@ struct OpenOperation {
     reservation: Reservation,
     tree: Txn,
     task_grant: Option<TaskGrantReservation>,
+    pending_debit: bool,
 }
 
 static NEXT_ACCOUNTING_STAMP: AtomicU64 = AtomicU64::new(1);
@@ -606,6 +633,7 @@ impl DecisionEngine {
                             reservation: Reservation(id),
                             tree,
                             task_grant: None,
+                            pending_debit: false,
                         },
                     )
                 })
@@ -673,6 +701,17 @@ impl DecisionEngine {
         }
         self.finalized_seq = state.finalized_seq;
         Ok(())
+    }
+
+    pub(crate) fn copy_pending_debits_to(&self, replacement: &mut Self) {
+        for (key, prev) in &self.open_operations {
+            if prev.pending_debit
+                && let Some(open) = replacement.open_operations.get_mut(key)
+                && open.reservation == prev.reservation
+            {
+                open.pending_debit = true;
+            }
+        }
     }
 }
 
@@ -1017,18 +1056,36 @@ impl DecisionEngine {
         judgement: Judgement,
         now: UnixMillis,
     ) -> EvaluationOutput {
-        self.commit_attempt(req, judgement, now, false)
+        match self.prepare_commit(req, judgement, now) {
+            Break(output) => output,
+            Continue(pending) => {
+                let debited = pending.execute_debit(&req.operation_id);
+                self.finish_grant_debit(req, *pending, debited, now)
+            }
+        }
+    }
+
+    /// First locked phase of commit: reserves budget, checks behaviour and
+    /// tree limits, and fences the `(tenant_id, OperationId)` slot before any
+    /// external [`GrantCounter::debit`] I/O runs outside the shared mutex.
+    pub(crate) fn prepare_commit(
+        &mut self,
+        req: &EngineCallRequest<'_>,
+        judgement: Judgement,
+        now: UnixMillis,
+    ) -> CommitStep {
+        self.prepare_commit_attempt(req, judgement, now, false)
     }
 
     /// The gateway has no narrower authenticated dependency graph. Treat a
     /// write as dependent on every preceding open call in this tenant's tree.
     /// An unknown outcome leaves the operation open, including across restore.
-    pub(crate) fn commit_gateway(
+    pub(crate) fn prepare_commit_gateway(
         &mut self,
         req: &EngineCallRequest<'_>,
         judgement: Judgement,
         now: UnixMillis,
-    ) -> EvaluationOutput {
+    ) -> ControlFlow<EvaluationOutput, Box<PendingGrantDebit>> {
         if judgement.ruling.is_continue()
             && req.tool.effect.is_write()
             && self
@@ -1038,9 +1095,9 @@ impl DecisionEngine {
             // This new operation never left the gateway. Do not imply it
             // dispatched, or suggest retrying the unresolved predecessor.
             let blocked = req.deny(Reason::PolicyDenied, Stage::Authorize);
-            return judgement.facts.finish(req, blocked);
+            return Break(judgement.facts.finish(req, blocked));
         }
-        self.commit(req, judgement, now)
+        self.prepare_commit(req, judgement, now)
     }
 
     /// `counted` is true for the second pass of a call whose debit was lost:
@@ -1052,6 +1109,22 @@ impl DecisionEngine {
         now: UnixMillis,
         counted: bool,
     ) -> EvaluationOutput {
+        match self.prepare_commit_attempt(req, judgement, now, counted) {
+            Break(output) => output,
+            Continue(pending) => {
+                let debited = pending.execute_debit(&req.operation_id);
+                self.finish_grant_debit(req, *pending, debited, now)
+            }
+        }
+    }
+
+    fn prepare_commit_attempt(
+        &mut self,
+        req: &EngineCallRequest<'_>,
+        judgement: Judgement,
+        now: UnixMillis,
+        counted: bool,
+    ) -> CommitStep {
         let Judgement {
             rules,
             mut facts,
@@ -1063,19 +1136,19 @@ impl DecisionEngine {
             if_spent,
         } = match ruling {
             Continue(permitted) => *permitted,
-            Break(decision) => return facts.finish(req, decision),
+            Break(decision) => return Break(facts.finish(req, decision)),
         };
         if let Break(decision) = self.recheck(req, &rules, &call, now) {
-            return facts.finish(req, decision);
+            return Break(facts.finish(req, decision));
         }
         let reservation = match self.reserve_budget(req, now) {
             Continue(reservation) => reservation,
-            Break(decision) => return facts.finish(req, decision),
+            Break(decision) => return Break(facts.finish(req, decision)),
         };
 
         if !call.covered_by(&permit) {
-            let _ = self.budgets.release(reservation);
-            return facts.finish(req, req.deny(Reason::PolicyError, Stage::Authorize));
+            self.release_budget_tracked(reservation);
+            return Break(facts.finish(req, req.deny(Reason::PolicyError, Stage::Authorize)));
         }
 
         let tree_key = (req.tenant_id.to_owned(), req.txn.clone());
@@ -1086,8 +1159,8 @@ impl DecisionEngine {
             .unwrap_or_default();
         if !counted && let Break(decision) = self.check_behaviour(req, &call, now, open, &mut facts)
         {
-            let _ = self.budgets.release(reservation);
-            return facts.finish(req, decision);
+            self.release_budget_tracked(reservation);
+            return Break(facts.finish(req, decision));
         }
 
         // Gate 5e (#238, RC-4). The detector counted this call as in flight.
@@ -1104,39 +1177,64 @@ impl DecisionEngine {
         ) {
             Ok(grant) => grant,
             Err(_) => {
-                let _ = self.budgets.release(reservation);
+                self.release_budget_tracked(reservation);
                 // On a second pass the first closes the single in-flight call.
                 if !counted {
                     self.behaviour.complete_for_tenant(req.tenant_id, req.txn);
+                    self.bump_accounting_stamp();
                 }
-                return facts.finish(req, req.deny(Reason::PolicyDenied, Stage::Authorize));
+                return Break(facts.finish(req, req.deny(Reason::PolicyDenied, Stage::Authorize)));
             }
         };
-        // Charge only a fully permitted operation. If another call or Engine
-        // spent the allowance first, release the reservation and take the
-        // ruling made with that bound unsatisfied. The first permit is never
-        // released.
-        if call.spends_grant()
-            && !rules
-                .grant_counter
-                .as_ref()
-                .zip(facts.task_grant_digest)
-                .is_some_and(|(counter, h)| counter.debit(h, &req.operation_id, &call.charges, now))
-        {
+
+        // Charge only a fully permitted operation. When an external GrantCounter
+        // is configured, record the fenced pending reservation so concurrent
+        // calls cannot overspend budgets, concurrency, or OperationIds while
+        // `counter.debit` executes outside `SharedEngine`'s global lock.
+        if call.spends_grant() {
+            if let Some((counter, grant_digest)) =
+                rules.grant_counter.as_ref().zip(facts.task_grant_digest)
+            {
+                self.bump_accounting_stamp();
+                self.open_by_tree.insert(tree_key, open.saturating_add(1));
+                self.open_operations.insert(
+                    (req.tenant_id.to_owned(), req.operation_id.clone()),
+                    OpenOperation {
+                        reservation,
+                        tree: req.txn.clone(),
+                        task_grant,
+                        pending_debit: true,
+                    },
+                );
+                return Continue(Box::new(PendingGrantDebit {
+                    counter: Arc::clone(counter),
+                    grant_digest,
+                    charges: call.charges.clone(),
+                    debit_now: now,
+                    reservation,
+                    rules,
+                    call,
+                    permit,
+                    facts,
+                    if_spent,
+                }));
+            }
             if let Some(hold) = task_grant {
                 self.task_grants.release(hold);
             }
-            let _ = self.budgets.release(reservation);
+            self.release_budget_tracked(reservation);
             let retry = match if_spent {
                 Some(judgement) => self.commit_attempt(req, judgement, now, true),
                 None => facts.finish(req, req.deny(Reason::PolicyError, Stage::Authorize)),
             };
             if !matches!(retry.decision, EngineDecision::Allow(_)) {
                 self.behaviour.complete_for_tenant(req.tenant_id, req.txn);
+                self.bump_accounting_stamp();
             }
-            return retry;
+            return Break(retry);
         }
 
+        self.bump_accounting_stamp();
         self.open_by_tree.insert(tree_key, open.saturating_add(1));
         self.open_operations.insert(
             (req.tenant_id.to_owned(), req.operation_id.clone()),
@@ -1144,9 +1242,129 @@ impl DecisionEngine {
                 reservation,
                 tree: req.txn.clone(),
                 task_grant,
+                pending_debit: false,
             },
         );
-        let allowed = EngineAllowed {
+        let allowed = self.build_allowed(req, permit, call, reservation, &facts);
+        Break(facts.finish(req, EngineDecision::Allow(Box::new(allowed))))
+    }
+
+    /// Second locked phase of commit after [`PendingGrantDebit::execute_debit`]
+    /// completes outside `SharedEngine`'s global lock.
+    pub(crate) fn finish_grant_debit(
+        &mut self,
+        req: &EngineCallRequest<'_>,
+        pending: PendingGrantDebit,
+        debited: bool,
+        now: UnixMillis,
+    ) -> EvaluationOutput {
+        let PendingGrantDebit {
+            reservation,
+            rules,
+            call,
+            permit,
+            facts,
+            if_spent,
+            ..
+        } = pending;
+        let op_key = (req.tenant_id.to_owned(), req.operation_id.clone());
+        let matches_pending = self
+            .open_operations
+            .get(&op_key)
+            .is_some_and(|open| open.pending_debit && open.reservation == reservation);
+        if !matches_pending {
+            return facts.finish(
+                req,
+                EngineDecision::Deny {
+                    refusal: req
+                        .refusal(Reason::StaleBundle, Stage::Authorize)
+                        .with_retry_after_secs(1),
+                    policy_denial: None,
+                },
+            );
+        }
+        if !Arc::ptr_eq(&self.rules, &rules) {
+            if let Some(closed) = self.open_operations.remove(&op_key)
+                && let Some(hold) = closed.task_grant
+            {
+                self.task_grants.release(hold);
+            }
+            self.release_budget_tracked(reservation);
+            self.end_call(req.tenant_id, req.txn);
+            return facts.finish(
+                req,
+                EngineDecision::Deny {
+                    refusal: req
+                        .refusal(Reason::StaleBundle, Stage::Authorize)
+                        .with_retry_after_secs(1),
+                    policy_denial: None,
+                },
+            );
+        }
+        // Recheck grant validity before taking either the paid path or the
+        // pre-computed `if_spent` fallback so an expired grant never survives an
+        // unlocked debit RPC.
+        if call.input.context.task_grant.digest.is_some()
+            && !req
+                .task_grant
+                .as_ref()
+                .is_some_and(|grant| grant.applies_to(req.txn, &req.sub, &req.principal.id, now))
+        {
+            if let Some(closed) = self.open_operations.remove(&op_key)
+                && let Some(hold) = closed.task_grant
+            {
+                self.task_grants.release(hold);
+            }
+            self.release_budget_tracked(reservation);
+            self.end_call(req.tenant_id, req.txn);
+            return facts.finish(req, req.deny(Reason::PolicyDenied, Stage::Authorize));
+        }
+        if debited {
+            if let Some(open) = self.open_operations.get_mut(&op_key) {
+                open.pending_debit = false;
+            }
+            let allowed = self.build_allowed(req, permit, call, reservation, &facts);
+            return facts.finish(req, EngineDecision::Allow(Box::new(allowed)));
+        }
+
+        // Debit declined or unavailable: release the pending reservation and
+        // evaluate the pre-computed `if_spent` ruling while keeping the single
+        // behaviour-detector in-flight count for the second pass.
+        if let Some(closed) = self.open_operations.remove(&op_key)
+            && let Some(hold) = closed.task_grant
+        {
+            self.task_grants.release(hold);
+        }
+        let tree_key = (req.tenant_id.to_owned(), req.txn.clone());
+        if let Some(count) = self.open_by_tree.get_mut(&tree_key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.open_by_tree.remove(&tree_key);
+            }
+        }
+        self.release_budget_tracked(reservation);
+        self.bump_accounting_stamp();
+
+        let retry = match if_spent {
+            Some(judgement) => self.commit_attempt(req, judgement, now, true),
+            None => facts.finish(req, req.deny(Reason::PolicyError, Stage::Authorize)),
+        };
+        if !matches!(retry.decision, EngineDecision::Allow(_)) {
+            self.behaviour.complete_for_tenant(req.tenant_id, req.txn);
+            self.bump_accounting_stamp();
+        }
+        retry
+    }
+
+    fn build_allowed(
+        &self,
+        req: &EngineCallRequest<'_>,
+        permit: Permit,
+        call: ValidatedCall,
+        reservation: Reservation,
+        facts: &EvaluationFacts,
+    ) -> EngineAllowed {
+        EngineAllowed {
             permit,
             decision_input: call.input,
             reservation,
@@ -1159,8 +1377,15 @@ impl DecisionEngine {
                 .as_ref()
                 .filter(|grant| Some(grant.digest()) == facts.task_grant_digest)
                 .map(VerifiedAuthority::expires_at),
-        };
-        facts.finish(req, EngineDecision::Allow(Box::new(allowed)))
+        }
+    }
+
+    fn release_budget_tracked(&mut self, reservation: Reservation) {
+        let before = self.budgets.mutation_seq();
+        let _ = self.budgets.release(reservation);
+        if self.budgets.mutation_seq() != before {
+            self.bump_accounting_stamp();
+        }
     }
 
     /// Whether a permit still counts, when time has passed and other calls
@@ -1642,7 +1867,7 @@ impl DecisionEngine {
     fn forget_operations_of(&mut self, reservation: Reservation, release_task_grant: bool) {
         let mut ended: Vec<(String, OperationId, Txn, Option<TaskGrantReservation>)> = Vec::new();
         self.open_operations.retain(|(tenant_id, op_id), open| {
-            if open.reservation == reservation {
+            if !open.pending_debit && open.reservation == reservation {
                 ended.push((
                     tenant_id.clone(),
                     op_id.clone(),
@@ -1675,6 +1900,13 @@ impl DecisionEngine {
         actual_units: Option<u64>,
     ) -> bool {
         let key = (tenant_id.to_owned(), operation.clone());
+        if self
+            .open_operations
+            .get(&key)
+            .is_some_and(|o| o.pending_debit)
+        {
+            return false;
+        }
         if matches!((outcome, actual_units), (Outcome::Unknown, None)) {
             return self.open_operations.contains_key(&key);
         }

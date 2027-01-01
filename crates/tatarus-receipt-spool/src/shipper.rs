@@ -142,7 +142,7 @@ impl Shipper {
             return Err(Halt::Diverged(held));
         }
         let oldest = oldest.ok_or(Halt::Spool(SpoolError::Gap))?;
-        let mut reader = SegmentReader::open(&oldest).map_err(Halt::Spool)?;
+        let mut reader = SegmentReader::open(&self.dir, &oldest).map_err(Halt::Spool)?;
         // The oldest segment starts where the ledger's copy must already
         // reach: the spool no longer has what came before it.
         let header = reader
@@ -208,7 +208,7 @@ impl Shipper {
                 // means this one is finished.
                 match following {
                     Some(newer) => {
-                        cursor.reader = SegmentReader::open(&newer)?;
+                        cursor.reader = SegmentReader::open(&self.dir, &newer)?;
                         continue;
                     }
                     None => break,

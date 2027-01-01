@@ -360,6 +360,7 @@ pub struct WalStore {
     index: Arc<Mutex<Index>>,
     compaction: Arc<RwLock<()>>,
     conflicts_refused: Arc<AtomicU64>,
+    max_records: Option<u64>,
 }
 
 impl std::fmt::Debug for WalStore {
@@ -367,6 +368,7 @@ impl std::fmt::Debug for WalStore {
         f.debug_struct("WalStore")
             .field("first_position", &self.log.first_seq())
             .field("last_position", &self.log.last_seq())
+            .field("max_records", &self.max_records)
             .finish_non_exhaustive()
     }
 }
@@ -448,15 +450,29 @@ impl WalStore {
         options: FramedLogOptions,
         profile: WalProfile,
     ) -> Result<(Self, StoreOpenReport), StoreError> {
+        Self::open_for_with_max_records(dir, options, profile, None)
+    }
+
+    /// Opens a replica under its configured custody policy and enforces an
+    /// optional fail-closed distinct-record cap during recovery as well as on
+    /// subsequent appends.
+    ///
+    /// # Errors
+    /// In addition to [`Self::open_for`] errors, returns
+    /// [`StoreError::Log`] with [`LogError::Exhausted`] as soon as recovery
+    /// encounters more distinct records than `max_records`.
+    pub fn open_for_with_max_records(
+        dir: &Path,
+        options: FramedLogOptions,
+        profile: WalProfile,
+        max_records: Option<u64>,
+    ) -> Result<(Self, StoreOpenReport), StoreError> {
         let mut index = Index::default();
         let mut repeated = 0_u64;
         let mut conflicting = 0_u64;
-        let mut failure: Option<StoreError> = None;
-        let (log, report) = FramedLog::open(dir, options, &mut |position, bytes| {
-            if failure.is_some() {
-                return;
-            }
-            let entry = decode_entry(position, bytes).and_then(|(record, statement)| {
+        let (log, report) =
+            FramedLog::open_checked::<StoreError, _>(dir, options, |position, bytes| {
+                let (record, statement) = decode_entry(position, bytes)?;
                 if !record.matches_profile(&statement, profile) {
                     return Err(StoreError::ProfileMismatch);
                 }
@@ -466,25 +482,24 @@ impl WalStore {
                 let writer = record
                     .stored_writer()
                     .ok_or(StoreError::Damaged { position })?;
-                Ok((record, statement, writer))
-            });
-            match entry {
-                Ok((record, statement, writer)) => {
-                    let (is_repeat, is_conflict) =
-                        index.index_existing(position, record.digest(), &statement, &writer);
-                    if is_repeat {
-                        repeated = repeated.saturating_add(1);
-                    }
-                    if is_conflict {
-                        conflicting = conflicting.saturating_add(1);
-                    }
+                let digest = record.digest();
+                if !index.slots.contains_key(&digest)
+                    && max_records.is_some_and(|cap| {
+                        u64::try_from(index.slots.len()).unwrap_or(u64::MAX) >= cap
+                    })
+                {
+                    return Err(StoreError::Log(LogError::Exhausted));
                 }
-                Err(error) => failure = Some(error),
-            }
-        })?;
-        if let Some(error) = failure {
-            return Err(error);
-        }
+                let (is_repeat, is_conflict) =
+                    index.index_existing(position, digest, &statement, &writer);
+                if is_repeat {
+                    repeated = repeated.saturating_add(1);
+                }
+                if is_conflict {
+                    conflicting = conflicting.saturating_add(1);
+                }
+                Ok(())
+            })?;
         Ok((
             Self {
                 log,
@@ -492,6 +507,7 @@ impl WalStore {
                 index: Arc::new(Mutex::new(index)),
                 compaction: Arc::new(RwLock::new(())),
                 conflicts_refused: Arc::new(AtomicU64::new(0)),
+                max_records,
             },
             StoreOpenReport {
                 log: report,
@@ -499,6 +515,32 @@ impl WalStore {
                 conflicting_entries: conflicting,
             },
         ))
+    }
+
+    /// Configures a deterministic fail-closed ceiling on distinct indexed WAL
+    /// records so a replica refuses new records with [`LogError::Exhausted`]
+    /// (`503`) before exhausting process memory. Idempotent retries of records
+    /// already present in the store continue to succeed.
+    ///
+    /// To enforce the limit during startup recovery as well, prefer
+    /// [`Self::open_for_with_max_records`].
+    #[must_use]
+    pub const fn with_max_records(mut self, max_records: u64) -> Self {
+        self.max_records = Some(max_records);
+        self
+    }
+
+    /// Returns the configured distinct-record capacity bound, if set.
+    #[must_use]
+    pub const fn max_records(&self) -> Option<u64> {
+        self.max_records
+    }
+
+    /// Returns the current number of distinct record digests held in the
+    /// in-memory replica index.
+    #[must_use]
+    pub fn indexed_records(&self) -> usize {
+        lock(&self.index).slots.len()
     }
 
     /// Stores a verified record and returns its position once it is on disk.
@@ -550,6 +592,13 @@ impl WalStore {
         let key = record.statement().key();
         let cell = {
             let mut index = lock(&self.index);
+            if !index.slots.contains_key(&digest)
+                && self
+                    .max_records
+                    .is_some_and(|cap| u64::try_from(index.slots.len()).unwrap_or(u64::MAX) >= cap)
+            {
+                return Err(StoreError::Log(LogError::Exhausted));
+            }
             // The claim is made before the write so that two different
             // statements for one subject cannot both be in flight. It is
             // released below if the write fails.
