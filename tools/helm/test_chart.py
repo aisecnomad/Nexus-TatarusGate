@@ -2542,6 +2542,14 @@ class CompositeChartTests(unittest.TestCase):
             {m["name"] for m in ledger["volumeMounts"]},
             {"receipt-ledger-config", "receipt-ledger-socket", "receipt-ledger-state"},
         )
+        self.assertIn(
+            {
+                "name": "receipt-ledger-state",
+                "mountPath": "/var/lib/tatarus/receipt-ledger/private",
+                "subPath": "private",
+            },
+            ledger["volumeMounts"],
+        )
         self.assertEqual(
             ledger["readinessProbe"]["exec"]["command"],
             ["/usr/local/bin/tatarusctl", "check-socket", "--path", "/run/receipt-ledger/private/ledger.sock"],
