@@ -38,6 +38,14 @@ have different Registries. These engineering controls leave RC-2, RC-3 and RC-8 
 
 For each installation the runner follows the same commissioning procedure. It verifies the package hashes, imports the service image into each node and selects the Linux amd64 manifests from the pinned Envoy and Python image indexes. It obtains ten distinct Pod UIDs from Kubernetes (eight service Pods, the smoke client and the auditor) before issuing SVIDs, stages the signed inputs, and queries the running Token Service over mTLS. The gateway and connector start with its published working certificates. The smoke client checks authenticated revocation health before minting one root for its agent and requesting the randomly seeded record.
 
+The runner creates the smoke client's NetworkPolicy before its Pod. The policy
+denies ingress and limits egress to cluster DNS and the selected gateway and
+Token Service endpoints. The opt-in write check also needs the processor's
+approval endpoint. Keep this namespace dedicated to the rehearsal. Kubernetes
+combines grants from every matching policy, so another grant may widen egress.
+The rehearsal does not qualify an operator's agent namespace. Retain independent
+evidence for RC-1 at that boundary, including backend isolation and credentials.
+
 Before network checks and again after the read, the runner verifies each of the eight ClusterIP Services selects only its intended Pod and routes to the correct named TLS container port. Service selectors and port checks complement the live Calico checks. The positive control requires HTTP 200 from both root mint and gateway, the exact record ID and body hash, an empty notes list, the expected ready containers and image IDs, three distinct WAL nodes, and the audit reader's listing described below. The receipt records the actual read attempt. Any unexpected refusal fails the check. The private working directory and cluster are removed when the runner exits. Only the sanitized JSON receipt is intended for upload. A single kind host supplies all three nodes. The test measures application behavior under the installed CNI. Independent fault domains and NetworkPolicy enforcement require separate evidence.
 
 After the read succeeds, the runner reads the deployed receipt log as an audit reader. A second Pod beside the smoke client, the auditor, exists before identities are issued, so its SVID names its Pod UID. Its identity is `spiffe://drill.example/ns/audit/sa/wal-reader`. The signed WAL access document enrols that identity as a reader and gives it no write grant. The Pod carries its own label, and the chart's `walReader` selectors open TCP 8443 on the three WAL replicas to that label. Until the read is done the Pod waits in an init container. From there the runner checks that each WAL replica accepts a connection and that the gateway, processor, connector, Token Service and revocation authority do not. The smoke client still reaches no WAL replica.

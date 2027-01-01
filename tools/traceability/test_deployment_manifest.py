@@ -473,7 +473,9 @@ class CommandLine(unittest.TestCase):
             "inputRevision": "2",
         })
         for item in self.inputs["pods"]["items"]:
-            item["metadata"]["name"] += "-replacement"
+            item["metadata"]["uid"] += "-replacement"
+            if item["metadata"]["labels"]["app.kubernetes.io/component"] == "gateway":
+                item["metadata"]["name"] += "-replacement"
         self.assertEqual(self.run_cli("--expected-manifest", str(self.root / "deployment")), (0, pinned, ""))
 
         self.inputs["values"]["trustRootsSha256"] = "a" * 64

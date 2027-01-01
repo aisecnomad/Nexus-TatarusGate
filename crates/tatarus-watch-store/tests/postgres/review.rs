@@ -563,3 +563,146 @@ pub(super) async fn exercise() {
         "2"
     );
 }
+
+// Verify the signed configuration before any connection to PostgreSQL.
+#[test]
+fn a_review_covers_the_exact_schedule_and_expires_at_its_deadline() {
+    use tatarus_watch_store::review::roster_commitment;
+
+    let now = UnixMillis::from_secs(1_000);
+    let clock = ManualClock::new(now);
+    let first = Period {
+        id: ScopeName::parse("one").unwrap(),
+        key: KeyId::parse("period-one").unwrap(),
+        starts_at: now.minus(Duration::from_secs(60)),
+        ends_at: now,
+        destroy_at: now.plus(Duration::from_secs(120)),
+    };
+    let second = Period {
+        id: ScopeName::parse("two").unwrap(),
+        key: KeyId::parse("period-two").unwrap(),
+        starts_at: now,
+        ends_at: now.plus(Duration::from_secs(60)),
+        destroy_at: now.plus(Duration::from_secs(180)),
+    };
+    let schedule = |periods| Schedule::new(tenant(), jurisdiction(), periods).unwrap();
+    let ordered = schedule(vec![first.clone(), second.clone()]);
+    let reversed = || schedule(vec![second.clone(), first.clone()]);
+    let commitment = ordered.commitment().unwrap();
+    assert_eq!(commitment, reversed().commitment().unwrap());
+
+    let a = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let b = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let mut roster = [
+        Approver {
+            person: PersonId::parse("person:alice").unwrap(),
+            key: a.public_key(),
+        },
+        Approver {
+            person: PersonId::parse("person:bob").unwrap(),
+            key: b.public_key(),
+        },
+    ];
+    let search_roster = roster_commitment(&roster).unwrap();
+    roster.reverse();
+    assert_eq!(search_roster, roster_commitment(&roster).unwrap());
+    let [audit, compliance] = roster;
+    let pins = ReviewPins {
+        deployment: ScopeName::parse("primary").unwrap(),
+        owner: PersonId::parse("person:owner").unwrap(),
+        minimum_generation: 1,
+        compliance,
+        audit,
+    };
+    let review = AccessReview {
+        deployment: pins.deployment.clone(),
+        owner: pins.owner.clone(),
+        tenant: tenant(),
+        jurisdiction: jurisdiction(),
+        generation: 1,
+        collector: WRITER.into(),
+        reader: "elevated".into(),
+        obligation: sha256(b"legal"),
+        notice: sha256(b"notice"),
+        assessment: sha256(b"assessment"),
+        schedule: commitment,
+        copy_route: sha256(b"reviewed route"),
+        search_roster,
+        documented_at: now.minus(Duration::from_secs(5)),
+        reviewed_at: now,
+        expires_at: now.plus(Duration::from_secs(100)),
+    };
+    let payload = canonical_bytes_of(&review).unwrap();
+    let envelope = dsse::sign(REVIEW_TYPE, &payload, &[&a, &b]).unwrap();
+    let signed = canonical_bytes_of(&envelope).unwrap();
+    assert!(ordered.with_review(&pins, &signed, &clock).is_ok());
+
+    let mut revised = second.clone();
+    revised.destroy_at = revised.destroy_at.plus(Duration::from_secs(1));
+    let changed = schedule(vec![first.clone(), revised]);
+    assert!(matches!(
+        changed.with_review(&pins, &signed, &clock),
+        Err(WatchError::Denied)
+    ));
+    clock.set(review.expires_at.minus(Duration::from_millis(1)));
+    assert!(reversed().with_review(&pins, &signed, &clock).is_ok());
+    clock.set(review.expires_at);
+    assert!(matches!(
+        reversed().with_review(&pins, &signed, &clock),
+        Err(WatchError::Denied)
+    ));
+}
+
+#[tokio::test]
+async fn copy_delivery_uses_the_original_bytes_and_ends_at_grant_expiry() {
+    let now = SystemClock.now();
+    let clock = ManualClock::new(now);
+    let ca = DevCa::generate(&domain()).unwrap();
+    let receiver = authenticate(&ca, &id("room"), now).await;
+    let authority = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let domain = ProcessingDomain {
+        id: "private-room".into(),
+        jurisdiction: "gb".into(),
+        isolation_tier: IsolationTier::Confidential,
+        provider_class: ProviderClass::SelfHosted,
+        retention_policy: RetentionPolicy::ZeroRetention,
+    };
+    let mut matrix = DomainMatrix::new();
+    matrix.register_domain(domain.clone());
+    assert!(matrix.allow(DataClass::Internal, &domain.id));
+    let route = CopyRoute {
+        tenant: tenant(),
+        sender: id("collector"),
+        receiver: id("room"),
+        domain: domain.clone(),
+        authority: authority.public_key(),
+    };
+    let text = "Review note\r\nSecond line.";
+    let grant = CopyGrant {
+        tenant: tenant(),
+        sender: id("collector"),
+        receiver: id("room"),
+        domain,
+        classes: BTreeSet::from([DataClass::Internal]),
+        copy_id: sha256(b"copy"),
+        subject: sha256(b"subject"),
+        content: sha256(text.as_bytes()),
+        issued_at: now,
+        expires_at: now.plus(Duration::from_secs(20)),
+    };
+    let payload = canonical_bytes_of(&grant).unwrap();
+    let envelope = dsse::sign(COPY_TYPE, &payload, &[&authority]).unwrap();
+    let proof = canonical_bytes_of(&envelope).unwrap();
+    let policy = (&matrix, &grant.classes);
+    let mut out = Delivery::new(&receiver);
+    let sent = route.forward(&mut out, &clock, policy, &proof, text);
+    assert_eq!(sent, Ok(()));
+    let (signed, delivered) = out.message.take().unwrap();
+    assert_eq!(delivered, text);
+    assert_eq!(signed, proof);
+
+    clock.set(grant.expires_at);
+    let expired = route.forward(&mut out, &clock, policy, &proof, text);
+    assert_eq!(expired, Err(WatchError::Denied));
+    assert!(out.message.is_none());
+}

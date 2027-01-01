@@ -665,15 +665,36 @@ class CompositeChartTests(unittest.TestCase):
             "/run/tatarus/envoy-client/tls.key",
         )
 
+    def test_only_processor_ordinal_zero_can_stage_and_receive_service_traffic(self):
+        for overrides in ({}, {"evaluationAdapters": False, "securityAdaptersConfig": "adapters.json"}):
+            with self.subTest(overrides=overrides):
+                docs = render(overrides)
+                workload, = (d for d in by_kind(docs, "StatefulSet") if d["metadata"]["name"] == "r1a-processor")
+                service, = (d for d in by_kind(docs, "Service") if d["metadata"]["name"] == "r1a-processor")
+                template = workload["spec"]["template"]
+                stage = template["spec"]["initContainers"][0]
+                self.assertEqual(stage["name"], "stage-inputs")
+                self.assertEqual(stage["env"], cluster_record.STAGE_POD_ENV)
+                self.assertNotIn("envFrom", stage)
+                self.assertEqual(stage["args"][:3], ["stage-runtime", "--require-pod-name", "r1a-processor-0"])
+                labels = template["metadata"]["labels"]
+                selector = service["spec"]["selector"]
+                self.assertFalse(selector.items() <= labels.items())
+                for ordinal in range(3):
+                    pod = {**labels, "statefulset.kubernetes.io/pod-name": f"r1a-processor-{ordinal}"}
+                    self.assertEqual(selector.items() <= pod.items(), ordinal == 0)
+
     def test_services_resolve_to_single_named_listeners_and_envoy_upstreams(self):
         services = by_kind(self.documents, "Service")
         pods = {}
         gateway = "r1a-gateway-generated-name"
         for workload in self.workloads:
             name = workload["metadata"]["name"]
-            pod = workload["spec"]["template"]
+            pod = copy.deepcopy(workload["spec"]["template"])
             pods[gateway if workload["kind"] == "Deployment" else name + "-0"] = pod
 
+        # StatefulSet adds this label when it creates the Pod.
+        pods["r1a-processor-0"]["metadata"]["labels"]["statefulset.kubernetes.io/pod-name"] = "r1a-processor-0"
         ports = verify_services(services, pods, gateway, "r1a")
         bootstrap, = by_kind(self.documents, "ConfigMap")
         resources = yaml.safe_load(bootstrap["data"]["envoy.yaml"])["static_resources"]
@@ -697,6 +718,7 @@ class CompositeChartTests(unittest.TestCase):
         for broken in (
             services[:-1],
             altered("r1a-wal-0", lambda s: s["selector"].pop("tatarusgate.io/replica")),
+            altered("r1a-processor", lambda s: s["selector"].pop("statefulset.kubernetes.io/pod-name")),
             altered("r1a-processor", lambda s: s["ports"][0].update(port=8443)),
             altered("r1a-connector", lambda s: s["ports"][0].update(targetPort="backend")),
             altered("r1a-gateway", lambda s: s.update(type="LoadBalancer")),
@@ -841,6 +863,7 @@ class CompositeChartTests(unittest.TestCase):
         gateway = "r1a-gateway-generated-name"
         pods = {gateway if w["kind"] == "Deployment" else w["metadata"]["name"] + "-0": w["spec"]["template"]
                 for w in by_kind(documents, "Deployment") + by_kind(documents, "StatefulSet")}
+        pods["r1a-processor-0"]["metadata"]["labels"]["statefulset.kubernetes.io/pod-name"] = "r1a-processor-0"
         ports = verify_services(services, pods, gateway, "r1a", authority=True)
         self.assertEqual((ports["processor"], ports["tokend"]), (9443, 8443))
         with self.assertRaises(RuntimeError):
@@ -890,6 +913,28 @@ class CompositeChartTests(unittest.TestCase):
         self.assertEqual(values["identities"]["tokenService"], kind_read.TOKEN_SERVICE_IDENTITY)
         self.assertEqual(values["identities"]["wal"], list(kind_read.WAL_IDENTITIES))
         self.assertEqual(values["revocationCluster"], kind_read.WAL_DEPLOYMENT)
+
+    def test_smoke_client_defaults_to_restricted_egress_before_credentials(self) -> None:
+        checker = kind_read.checker("client")
+        client_ns = kind_read.OBSERVERS_NAMESPACE
+        client = (client_ns, {"kubernetes.io/metadata.name": client_ns}, checker["metadata"]["labels"])
+        namespace = (kind_read.NAMESPACE, {"kubernetes.io/metadata.name": kind_read.NAMESPACE})
+        dns = ("kube-system", {"kubernetes.io/metadata.name": "kube-system"}, {"k8s-app": "kube-dns"})
+        for authority in (False, True):
+            policy = kind_read.checker_policy(authority=authority)
+            policy["metadata"]["namespace"] = client_ns
+            self.assertEqual(policy["spec"]["ingress"], [])
+            self.assertTrue(permits([policy], client, dns, 53))
+            self.assertFalse(permits([policy], client, dns, 443))
+            self.assertFalse(permits([policy], client, (*namespace, {}), 8443))
+            for role in ("processor", "tokend", "connector", "gateway", "wal", "revocation"):
+                target = (*namespace, self.pod(role)[2])
+                for port in (8443, 8444, 9443, 9444):
+                    allowed = ((role in ("gateway", "tokend") and port == 8443)
+                               or (authority and role == "processor" and port == 9444))
+                    self.assertEqual(permits([policy], client, target, port), allowed, (role, port))
+            other = (*namespace, {**self.pod("gateway")[2], "app.kubernetes.io/instance": "other"})
+            self.assertFalse(permits([policy], client, other, 8443))
 
     def test_the_audit_pod_has_only_wal_and_cluster_dns_egress(self) -> None:
         policy = kind_read.auditor_policy()

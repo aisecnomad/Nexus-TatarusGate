@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
 
 use tatarus_audit_ledger::chain::RUNTIME_RECEIPT_SCHEMA;
 use tatarus_audit_ledger::{NodeInstanceId, ReceiptBody, ReceiptDecision};
@@ -245,6 +246,19 @@ impl ReceiptSpoolGate {
         outcome: Outcome,
         timestamp: UnixMillis,
     ) -> Result<(), SpoolFault> {
+        self.record_tracked(operation, outcome, timestamp, false)
+            .map(|_| ())
+    }
+
+    /// A missing pending entry is harmless for orphan cleanup, but cannot
+    /// prove a receipt was accepted for a write awaiting settlement.
+    pub(crate) fn record_tracked(
+        &self,
+        operation: &OperationId,
+        outcome: Outcome,
+        timestamp: UnixMillis,
+        confirm: bool,
+    ) -> Result<Option<Receiver<()>>, SpoolFault> {
         let receipt = {
             let mut pending = self.pending.lock().map_err(|_| {
                 self.note(SpoolFault::Poisoned);
@@ -253,9 +267,9 @@ impl ReceiptSpoolGate {
             pending.remove(operation)
         };
         let Some(receipt) = receipt else {
-            return Ok(());
+            return Ok(None);
         };
-        self.record(&SpoolRecordInput {
+        let input = SpoolRecordInput {
             timestamp,
             trace_id: &receipt.trace_id,
             txn: &receipt.txn,
@@ -270,7 +284,8 @@ impl ReceiptSpoolGate {
             refusal_reason: None,
             operation_id: Some(operation.clone()),
             dispatch_outcome: Some(outcome),
-        })
+        };
+        self.enqueue(&input, confirm)
     }
 
     /// Enqueues a chained [`ReceiptBody`] with strictly increasing `seq`.
@@ -283,6 +298,14 @@ impl ReceiptSpoolGate {
     /// [`SpoolFault::Poisoned`] when the sequence lock is poisoned, or
     /// [`SpoolFault::Rejected`] when the spool does not accept the receipt.
     pub(crate) fn record(&self, input: &SpoolRecordInput<'_>) -> Result<(), SpoolFault> {
+        self.enqueue(input, false).map(|_| ())
+    }
+
+    fn enqueue(
+        &self,
+        input: &SpoolRecordInput<'_>,
+        confirm: bool,
+    ) -> Result<Option<Receiver<()>>, SpoolFault> {
         let mut guard = self.writer.lock().map_err(|_| {
             self.note(SpoolFault::Poisoned);
             SpoolFault::Poisoned
@@ -315,10 +338,15 @@ impl ReceiptSpoolGate {
             minted_jti: None,
             partition_mode: false,
         };
-        match recorder.record(body) {
-            Ok(()) => {
+        let result = if confirm {
+            recorder.record_with_ack(body).map(Some)
+        } else {
+            recorder.record(body).map(|()| None)
+        };
+        match result {
+            Ok(ack) => {
                 *next_seq = next_seq.saturating_add(1);
-                Ok(())
+                Ok(ack)
             }
             Err(error) => {
                 self.note(SpoolFault::Rejected);
@@ -428,6 +456,20 @@ mod tests {
     }
 
     #[test]
+    fn a_write_confirmation_follows_durable_publication() {
+        let (gate, spool) = open_gate();
+        let op = operation(55);
+        gate.track_pending(op.clone(), context()).expect("tracked");
+        let ack = gate
+            .record_tracked(&op, Outcome::Committed, SystemClock.now(), true)
+            .expect("accepted")
+            .expect("confirmation channel");
+        ack.recv_timeout(std::time::Duration::from_secs(3))
+            .expect("durable");
+        assert_eq!(spool.status().receipts, 1);
+    }
+
+    #[test]
     fn a_full_pending_table_refuses_the_new_receipt_and_keeps_the_oldest() {
         let gate = gate();
         let oldest = operation(1);
@@ -494,6 +536,12 @@ mod tests {
         );
         assert!(!gate.contains_pending(&settled));
         assert!(gate.contains_pending(&waiting));
+        // A missing entry must never be treated as a recorded write.
+        assert!(
+            gate.record_tracked(&settled, Outcome::Committed, SystemClock.now(), true)
+                .expect("already settled")
+                .is_none()
+        );
         // Cleanup after a response must not attempt the same recording twice.
         gate.record_settled(&settled, Outcome::Committed, SystemClock.now())
             .expect("already settled");

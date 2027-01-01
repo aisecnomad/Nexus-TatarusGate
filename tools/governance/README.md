@@ -1,23 +1,20 @@
 # Governance tooling
 
-Owner-operated scripts for repository settings that live outside Git. The
-state they manage is described in [docs/governance](../../docs/governance/branch-protection.md);
-GitHub applies it, and no workflow can change it.
+The repository owner manages [branch protection](../../docs/governance/branch-protection.md)
+in GitHub. CI checks the proposed settings and exercises the tooling with
+fixtures. The [About description](../../docs/governance/branch-protection.md#repository-description)
+is a separate owner action.
 
 - `apply-review-gate.sh` defaults to a read-only preview (`--plan`).
   [review_plan.py](review_plan.py) checks the target identity and proposed
-  settings and reports the exact changes. A preview cannot satisfy a live
-  gate. Use `--check` to test current enforcement.
-- `apply-review-gate.sh --apply` turns on the independent-review gate in the `main`
-  ruleset once a second maintainer holds write access, or restore a snapshot.
-  As [branch protection](../../docs/governance/branch-protection.md#enabling-independent-review)
-  requires, it patches only the two review settings onto the live ruleset
-  (no static replacement, no weakened setting), then re-reads the live
-  ruleset and runs both checkers: `verify_review_gate.py` against the
-  committed baseline and `tools/ci/check_main_ruleset.py`. Refuses to apply
-  while the repository has a single maintainer (direct collaborators who can
-  push, counted through the API; that count is the only machine check, and a
-  second account's 2FA or hardware key is not one). Procedure:
+  settings and reports the exact changes. A preview reads only the ruleset.
+- `apply-review-gate.sh --check` reads all pages of direct collaborators
+  and checks the live ruleset. Both `--check` and `--apply` require at least
+  two distinct GitHub `User` IDs with push access. The owner must separately
+  confirm who controls each account and whether they can independently review.
+- `apply-review-gate.sh --apply` saves a rollback snapshot, raises only the
+  two independent-review settings and verifies the resulting ruleset. For
+  activation, verification and emergency restore, follow
   [How to add the second maintainer](../../docs/how-to/add-a-maintainer.md).
 - `verify_review_gate.py` — compare a live ruleset export against a committed
   baseline ([recommended-ruleset.json](../../docs/governance/recommended-ruleset.json))

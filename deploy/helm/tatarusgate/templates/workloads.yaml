@@ -147,6 +147,9 @@ metadata:
 spec:
   type: ClusterIP
   selector: {{ include "tg.labels" $ctx | nindent 4 }}
+    {{- if $processor }}
+    statefulset.kubernetes.io/pod-name: {{ printf "%s-0" $name | quote }}
+    {{- end }}
   ports:
     - {name: tls, port: {{ $role.port }}, targetPort: tls, protocol: TCP}
     {{- if $tokendDesk }}
@@ -210,8 +213,18 @@ spec:
           securityContext: {{ include "tg.lockdown" $ctx | nindent 12 }}
           resources: {{ $root.Values.resources | toJson }}
           command: ["/usr/local/bin/tatarusctl"]
+          {{- if $processor }}
+          env:
+            - name: TATARUS_STAGE_POD_NAME
+              valueFrom:
+                fieldRef: {apiVersion: v1, fieldPath: metadata.name}
+          {{- end }}
           args:
             - stage-runtime
+            {{- if $processor }}
+            - --require-pod-name
+            - {{ printf "%s-0" $name | quote }}
+            {{- end }}
             - --copy-dir
             - /source/identity:/work/identity
             - --copy-dir

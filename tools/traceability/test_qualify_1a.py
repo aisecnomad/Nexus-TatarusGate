@@ -319,6 +319,10 @@ def pod(workload, on, *, armed=False):
                                   "--ledger-identity", "spiffe://drill.example/ns/audit/sa/receipt-ledger",
                               ],
                               "backend": ["backend", "--require-attribution"]}.get(name, ["serve"]))
+        if workload == "processor" and name == "stage-inputs":
+            container["env"] = [{"name": "TATARUS_STAGE_POD_NAME",
+                                 "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.name"}}}]
+            container["args"] += ["--require-pod-name", "gateway-processor-0"]
         if name == "tokend":
             container["args"] += ["--expected-token-port", "8443"]
         if container["name"] in ("processor", "connector"):
@@ -377,6 +381,7 @@ def stage(root, dashboard, *, armed=False):
     operations = {name: {step: {"operation": name, "body_sha256": "4" * 64, "audience": "connector"}
                          for step in ("decision", "intent", "mint", "dispatch", "backend")}
                   for name in ("read", "annotation")}
+    operations["annotation"]["verified_approval"] = dict(operations["annotation"]["decision"])
     records = {k: ["read", "annotation", "retry"] for k in ("intent", "mint", "outcome", "receipt")}
     records["approval"] = ["annotation", "retry"]
     hop = {"parent_audience": "gateway", "parent_scopes": ["lookup"],
@@ -394,13 +399,16 @@ def stage(root, dashboard, *, armed=False):
                                                      "later_expiry", "wrong_key"])},
         "RC-4": counts(["granted"], ["outside_task", "benign_override"]),
         "RC-5": {"operations": operations,
-                 "checks": counts(no=["changed_body", "changed_destination", "changed_operation"])},
+                 "checks": counts(no=["changed_body", "changed_destination", "changed_operation",
+                                       "without_approval", "wrong_approval_origin"])},
         "RC-6": {"start_ms": 60_000, "deadline_ns": 200, "profile": "production",
                  "boundary_receipt": boundary_receipt(candidate, 60_000),
                  "days": [write(root / "RC-6.00", day(candidate, 60_000, 2))],
                  "renewals_sha256": write_renewals(root / "RC-6.renewals", renewal_bundle(
                      candidate, 60_000, 2, armed=armed))},
-        "RC-7": {"checks": counts(["caller_notified", "restart_reconciled"], ["without_intent_quorum"]),
+        "RC-7": {"checks": counts(["caller_notified", "restart_reconciled"],
+                                   ["without_intent_quorum", "dependent_while_unknown",
+                                    "dependent_after_restart", "duplicate_effect"]),
                  "operation": "retry", "pending": "a" * 64, "recovered": "a" * 64,
                  "missing_before": 1, "missing_after": 0, "backend_effects": 1},
         "RC-8": {"floor_sha256": floor, "checks": counts(["unchanged"],
@@ -516,11 +524,11 @@ class Review(unittest.TestCase):
                                 "wal-0": "wal-0-identity-v2"},
             "inputRevision": "2",
         }
-        # Replacement Pod identities and names are visible to the cluster
-        # checker, while the reviewed candidate's program and authority pins
-        # remain fixed across the capture series.
+        # StatefulSet Pod names survive replacement. Every UID changes and
+        # the Deployment creates an Envoy Pod with a new generated name.
         for index, item in enumerate(pods["items"]):
-            item["metadata"]["name"] += "-replacement"
+            if item["metadata"]["labels"]["app.kubernetes.io/component"] == "gateway":
+                item["metadata"]["name"] += "-replacement"
             item["metadata"]["uid"] = f"replacement-{index}"
         set_sources(pods, renewed)
         after = deployment_manifest.describe(images, renewed, nodes, "gateway", "gateway")
@@ -1115,6 +1123,27 @@ class Review(unittest.TestCase):
             self.change("RC-6", lambda row: row.update(boundary_receipt=replacement))
             with self.subTest(receipt=replacement), self.assertRaisesRegex(ValueError, "RC-6"):
                 self.check()
+
+    def test_annotation_requires_an_independent_approval_binding(self):
+        for key in ("operation", "audience", "body_sha256"):
+            with self.subTest(key=key):
+                self.stage()
+                self.change("RC-5", lambda x: x["operations"]["annotation"]["verified_approval"].update(
+                    {key: "d" * 64}))
+                with self.assertRaisesRegex(ValueError, "RC-5"):
+                    self.check()
+
+    def test_missing_or_failed_approval_and_recovery_controls_are_inconclusive(self):
+        for claim, name in (("RC-5", "without_approval"), ("RC-5", "wrong_approval_origin"),
+                            ("RC-7", "dependent_while_unknown"), ("RC-7", "dependent_after_restart"),
+                            ("RC-7", "duplicate_effect")):
+            for missing in (True, False):
+                with self.subTest(claim=claim, name=name, missing=missing):
+                    self.stage()
+                    self.change(claim, lambda x: x["checks"].pop(name) if missing
+                                else x["checks"][name].update(accepted=1))
+                    with self.assertRaisesRegex(ValueError, claim):
+                        self.check()
 
     def test_evidence_must_join_across_exercises(self):
         self.change("RC-7", lambda x: x.update(operation="unrelated"))

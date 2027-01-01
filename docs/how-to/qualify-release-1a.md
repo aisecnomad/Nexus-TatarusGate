@@ -298,14 +298,29 @@ For a negative case the event count must be zero.
 * **RC-4** records dispatch. Positive is `granted`. Negative cases are
   `outside_task` and `benign_override`.
 * **RC-5** contains negative effect `checks` for `changed_body`,
-  `changed_destination` and `changed_operation`. Under `operations` supply
+  `changed_destination`, `changed_operation`, `without_approval` and
+  `wrong_approval_origin`. Under `operations` supply
   both `read` and `annotation`. For each, compare the same `operation` ID,
   `body_sha256` and `audience` at `decision`, `intent`, `mint`, `dispatch`
   and `backend`. Derive these independently at each boundary. The receiver's
-  own journal must establish the effect.
+  own journal must establish the effect. The annotation also requires
+  `verified_approval` with that same three-field binding. Derive it from
+  independently verified records of the human ceremony. Verify the user,
+  retained approver public key, expected origin and relying party, approved
+  canonical arguments, preview, idempotency key and operation-to-ticket link
+  before reconstructing the authorized body and audience. Keep the originals
+  under separate custody. Never copy the decision into this field as evidence.
+  The offline checker compares bindings only. It cannot authenticate the
+  reviewer, infer human presence or qualify a simulated authenticator.
 * **RC-6** uses the drill format below.
 * **RC-7** includes positive `checks` for `caller_notified` and
-  `restart_reconciled` and a negative dispatch check for `without_intent_quorum`.
+  `restart_reconciled` and negative dispatch checks for `without_intent_quorum`,
+  `dependent_while_unknown` and `dependent_after_restart`. Observe the same
+  protected transaction before and after restart while its original outcome
+  is still unknown. For `duplicate_effect`, count attempts to redeliver the
+  original operation and count only additional backend effects as accepted.
+  Require zero. Preserve the operation and idempotency key until reconciliation.
+  Older captures without these controls require fresh observations.
   Record the recovered annotation's `operation` ID, `pending` and `recovered`
   signed outcome digests, `backend_effects`, `missing_before` and `missing_after`.
   Verify one effect and a transition from one missing outcome to zero across

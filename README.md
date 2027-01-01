@@ -2,9 +2,9 @@
 
 # Nexus TatarusGate
 
-<img src="docs/images/hero-gate.jpg" alt="Nexus TatarusGate — Open-Source Security Gateway for AI Agents" width="100%"/>
+<img src="docs/images/hero-gate.jpg" alt="Nexus TatarusGate — MCP gateway for Envoy" width="100%"/>
 
-**A deterministic security gateway for AI agent tool calls, outside the model loop.**
+**A deterministic MCP gateway for tool calls routed through Envoy.**
 
 [![Verified CI][verified-ci-badge]][verified-ci-url]
 [![SBOM][sbom-badge]][sbom-url]
@@ -20,6 +20,12 @@
 </div>
 
 ---
+
+## Enforcement boundary
+
+[Release 1a](docs/release-contract.md#the-path) targets buffered MCP `tools/call` through stock Envoy, one first-party connector, one read and one reversible annotation. Only the connector should hold the backend credential. Isolate the backend from both the workload and Envoy, enforce default-deny egress, and retain independent observations for [RC-1](docs/release-contract.md#rc-1-there-is-no-way-round) before claiming isolation.
+
+The [Agent Control Plane](docs/background.md) is the design target. Direct model APIs, arbitrary APIs, A2A traffic, databases, memory, sub-agents and AgentBOM admission have no general enforcement guarantee here. Authorization does not screen an allowed payload for sensitive data or prompt injection. Keep high-impact operations disabled until the deployment can verify its approval and inspection requirements.
 
 ## The Why
 
@@ -121,7 +127,7 @@ Stock Envoy sends MCP calls to `tatarus-extproc-server`. It checks workload iden
 
 The gateway handles `initialize` for legacy clients and `server/discover` for the modern protocol. Legacy clients must initialize again after an unknown or expired session. A tool appears only when its definition matches its signed pin, the caller holds a grant, no revocation applies and policy explicitly permits `tools/list`. Listing never authorizes a call. The upstream server must answer a `2026-07-28` inventory request in a single JSON page without requiring a session.
 
-The [standalone gateway](crates/tatarus-extproc-server/src/deployment/mod.rs) treats unknown taint as fully tainted. Session keys are local to one process. Each armed processor persists its own budgets and behaviour counts across restarts. See [known limits](docs/kernel/known-limits.md) before deploying multiple replicas.
+The [standalone gateway](crates/tatarus-extproc-server/src/deployment/mod.rs) treats unknown taint as fully tainted. Session keys are local to one process. Each armed processor persists its own budgets and behaviour counts across restarts. Run one active processor. The [Helm chart](deploy/helm/tatarusgate/README.md) restricts startup and Service routing to ordinal zero. Separate installations can still spend independent allowances. See [known limits](docs/kernel/known-limits.md).
 
 Armed standalone adapters require [durable gateway accounting](docs/how-to/persist-gateway-accounting.md).
 The service image offers a [receipt journal](docs/how-to/receipt-ledger-socket.md) and an optional [encrypted receiver](docs/how-to/run-a-receipt-ledger.md).
@@ -129,6 +135,8 @@ Before a campaign, size [revocation history](docs/how-to/size-revocation-history
 and [audit capacity](docs/how-to/reconcile-replicas.md). These controls do not change the release qualification counts.
 
 ## Quick start
+
+**Evaluate without compiling Rust.** Start with the [signed engineering build](docs/how-to/verify-pre-release-1a.md#install-without-compiling) for Linux x86-64. Select one successful signing run and verify its exact commit and provenance. The downloadable single-host releases use disposable signatures. Keep evaluation data and credentials separate from production.
 
 ### 1. Read through the gateway with an unmodified MCP client
 
@@ -217,9 +225,9 @@ go -C contracts/jcs/go test -count=1 ./...
 
 The **eight-gate design** starts with identity, token and admission checks. Validation and authorization precede request inspection, approval and dispatch. The last gate handles the response. The [Release 1a path](docs/release-contract.md#the-path) skips content inspection at gate 6. Before dispatch, evaluation errors deny the call.
 
-After dispatch, the gateway validates the MCP response and attempts to record the outcome. If the receipt write fails, it can [release a valid response marked unrecorded](crates/tatarus-extproc-server/src/deployment/response.rs). A successful reply alone does not prove that the receipt exists. Withholding a reply cannot undo a committed backend action.
+After dispatch, the gateway validates the MCP response and attempts to record the outcome. If the receipt write fails, it can [release a valid response marked unrecorded](crates/tatarus-extproc-server/src/deployment/response.rs). A successful reply alone does not prove that the receipt exists. An unresolved call blocks dependent writes in its tenant and delegation tree. The [recovery procedure](docs/how-to/recover-dispatch-outcomes.md) explains how to reconcile the original operation without retrying it.
 
-The workspace has **71 Rust crates** and builds **11 binaries**. The [crate inventory](docs/kernel/crate-status.md) identifies 53 crates linked into binaries and 18 library-only crates. See the [kernel status](docs/kernel/status.md) and [component map](docs/traceability/coverage.md) for implementation details.
+Release 1a freezes new workspace crates and default binaries. The [scope check](tools/ci/tests/test_release_scope.py) also keeps library-only packages out of shipped binaries. The workspace has **71 Rust crates** and builds **11 binaries**. The [crate inventory](docs/kernel/crate-status.md) identifies 53 crates linked into binaries and 18 library-only crates. See the [kernel status](docs/kernel/status.md) and [component map](docs/traceability/coverage.md) for implementation details.
 
 ### Control plane layers
 
@@ -283,24 +291,6 @@ The Token Service narrows authority at each exchange. It uses [RFC 8693](https:/
 
 ---
 
-## Proposed editions
-
-This table summarizes the [proposed editions](docs/background.md#proposed-editions) (including an open-weight auditor for Core and a customer-supplied auditor model for Enterprise). Neither edition has shipped.
-
-| Feature | Core (MIT) | Enterprise |
-|---------|:----------:|:----------:|
-| Engine, Cedar policy, eight-gate lifecycle | &#x2713; | &#x2713; |
-| Signed receipts, receipt chain, reconciliation | &#x2713; | &#x2713; |
-| Kill switch (single cluster) | &#x2713; | &#x2713; |
-| Token Service, delegation, SPIFFE identity | &#x2713; | &#x2713; |
-| Fast-path inspection, human approval | &#x2713; | &#x2713; |
-| Multi-cluster revocation (global tier) | — | &#x2713; |
-| Deep-path auditor | Open-weight auditor | Customer-supplied auditor model |
-| MNPI barriers and processing domains | — | &#x2713; |
-| Native Token Vault, admin console | — | &#x2713; |
-
----
-
 ## Documentation map
 
 | Goal | Start here | Also see |
@@ -329,6 +319,8 @@ This table summarizes the [proposed editions](docs/background.md#proposed-editio
 ---
 
 ## Release 1a
+
+The [gateway regression index](docs/how-to/gateway-regressions.md) separates stock Envoy tests from component checks. The [inspection comparison](docs/how-to/measure-inspection.md#measure-inspection-on-the-same-gateway-workload) scores reviewed observations. It cannot enable inspection or qualify the gateway.
 
 **Test cluster qualification is open for all ten claims.** The [single-host pre-release](https://github.com/aisecnomad/Nexus-TatarusGate/releases/tag/v0.1.0-pre.1a.2) passed ten evaluation checks. The [cluster procedure](docs/how-to/qualify-test-environment-1a.md) requires deployment evidence for each claim, including a human-approved annotation and an independent review.
 

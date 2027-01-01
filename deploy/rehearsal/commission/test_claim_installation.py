@@ -42,6 +42,8 @@ class InstalledChart(unittest.TestCase):
                         uid=self.uids[key])
             pod["status"]["conditions"] = [{"type": "Ready", "status": "True"}]
             if role == "processor":
+                staging = pod["spec"]["initContainers"][0]["args"]
+                staging[staging.index("--require-pod-name") + 1] = key
                 args = pod["spec"]["containers"][0]["args"]
                 args[args.index("--wal-access-version") + 1] = str(settings["walAccess"]["version"])
             if role == "revocation":
