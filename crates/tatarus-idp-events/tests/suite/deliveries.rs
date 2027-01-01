@@ -526,7 +526,7 @@ fn zero_negative_and_ancient_caep_event_timestamps_are_rejected() {
 #[test]
 fn tg_aud_034_scim_not_enrolled_is_terminal_without_budget_refund_while_outage_retries() {
     use std::sync::atomic::Ordering;
-    use tatarus_idp_events::push::{MEDIA_TYPE, PATH, handle};
+    use tatarus_idp_events::push::{MEDIA_TYPE, PATH};
     use tatarus_idp_events::{
         DeferReason, Deferral, Dependency, MemoryReplayStore, Receiver, ReceiverConfig, Rejection,
     };

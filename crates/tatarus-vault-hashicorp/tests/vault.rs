@@ -613,16 +613,31 @@ fn the_deadline_holds_and_a_late_answer_is_not_used() {
     assert_eq!(fake.reads(), reads);
 
     // Vault issues a value and answers after the deadline. The answer is
-    // dropped: the read is a timeout, and the next read gets another value.
+    // not used: the read is a timeout, the lease is revoked, and the next
+    // read gets another value.
     let issued = fake.issued().len();
+    let revokes_before = fake
+        .seen()
+        .iter()
+        .filter(|seen| seen.method == Method::PUT && seen.path == "/v1/sys/leases/revoke")
+        .count();
     fake.next(Script::Late(Duration::from_millis(400)));
     assert_eq!(refusal(fetch(&mut vault)), VaultError::Timeout);
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(800));
     let late = fake.issued();
     assert_eq!(
         late.len().checked_sub(issued),
         Some(1),
         "the late value was not issued"
+    );
+    let revokes_after = fake
+        .seen()
+        .iter()
+        .filter(|seen| seen.method == Method::PUT && seen.path == "/v1/sys/leases/revoke")
+        .count();
+    assert!(
+        revokes_after > revokes_before,
+        "a credential issued after the deadline must be revoked"
     );
     let reply = settled(&mut vault).unwrap();
     assert!(&reply.secret != late.last().unwrap());

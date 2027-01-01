@@ -87,7 +87,7 @@ proptest! {
             }
             match ceiling {
                 Ok(Ceiling::Unbounded) => {
-                    prop_assert_eq!(signals, Signals::PushOnly);
+                    prop_assert!(false, "the expiry rule applies to every provider kind");
                 }
                 Ok(Ceiling::Until { at, .. }) => {
                     prop_assert!(at > now, "a ceiling in the past: {:?} at {:?}", at, now);

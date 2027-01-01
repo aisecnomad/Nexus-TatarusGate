@@ -112,7 +112,7 @@ fn an_ended_session_stays_ended() {
         Err(Refusal::SessionEnded { at: at(5) })
     );
     assert!(s.live_trees().is_empty());
-    // Even a provider kind that sets no bound refuses an ended session.
+    // A later kind, push-only included, still refuses an ended session.
     assert_eq!(
         s.ceiling(at(10), &SessionPolicy::with_defaults(Signals::PushOnly)),
         Err(Refusal::SessionEnded { at: at(5) })

@@ -568,6 +568,9 @@ async fn answer(
             ),
         );
     }
+    if method == Method::PUT && path == "/v1/sys/leases/revoke" {
+        return json(204, "");
+    }
     if method != Method::GET {
         return json(405, r#"{"errors":[]}"#);
     }

@@ -41,7 +41,44 @@ pub const MEDIA_TYPE: &str = "application/secevent+jwt";
 /// Seconds a transmitter is asked to wait after a `503`.
 pub const RETRY_AFTER_SECS: u32 = 5;
 
+/// The peer the listener authenticated before this function sees the body.
+///
+/// An empty id is not a peer. The id is the SPIFFE ID from the TLS stack,
+/// not a value read from the request.
+#[derive(Clone, Copy, Debug)]
+pub struct TransportPrincipal<'a> {
+    id: &'a str,
+}
+
+impl<'a> TransportPrincipal<'a> {
+    /// `id` is the SPIFFE ID the listener authenticated for this connection.
+    #[must_use]
+    pub const fn authenticated(id: &'a str) -> Self {
+        Self { id }
+    }
+
+    /// Whether this peer is exactly `allowed`, compared in constant time
+    /// for equal lengths. An empty id or an empty allow-list never admits.
+    #[must_use]
+    pub fn admits(self, allowed: &str) -> bool {
+        let presented = self.id.as_bytes();
+        let expected = allowed.as_bytes();
+        if presented.is_empty() || expected.is_empty() || presented.len() != expected.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (left, right) in presented.iter().zip(expected.iter()) {
+            diff |= left ^ right;
+        }
+        diff == 0
+    }
+}
+
 /// Handles one request at time `now`.
+///
+/// `principal` must be the peer the listener authenticated, and `allowed_peer`
+/// the relay configured for this receiver. A miss is `403` and the body is
+/// not read as a token: no signature check runs.
 ///
 /// Returns the response and, when the request was a delivery the receiver
 /// looked at, what became of it, for the receipt and the log.
@@ -49,12 +86,17 @@ pub fn handle<R, S, P>(
     receiver: &Receiver<R, S, P>,
     request: &Request<Bytes>,
     now: UnixMillis,
+    principal: TransportPrincipal<'_>,
+    allowed_peer: &str,
 ) -> (Response<Bytes>, Option<Delivery>)
 where
     R: EventResolver,
     S: RevocationSink,
     P: ReplayStore,
 {
+    if !principal.admits(allowed_peer) {
+        return (status(StatusCode::FORBIDDEN), None);
+    }
     if request.method() != Method::POST {
         let mut response = status(StatusCode::METHOD_NOT_ALLOWED);
         response

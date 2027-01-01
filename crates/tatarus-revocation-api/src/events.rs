@@ -204,6 +204,7 @@ pub async fn serve_events(
         expires_at: policy.expires_at,
     };
     let receiver = Receiver::new(policy.config, remote, journal, MemoryReplayStore::default());
+    let relay = policy.relay.clone();
     let route = Route {
         peer: policy.relay,
         clock: writer.clock,
@@ -215,7 +216,16 @@ pub async fn serve_events(
         .serve(
             listener,
             tls,
-            move |request, now| push::handle(&receiver, &request, now).0,
+            move |peer, request, now| {
+                push::handle(
+                    &receiver,
+                    &request,
+                    now,
+                    push::TransportPrincipal::authenticated(peer.as_str()),
+                    relay.as_str(),
+                )
+                .0
+            },
             shutdown,
         )
         .await
@@ -243,7 +253,7 @@ pub async fn serve_event_mapper(
         .serve(
             listener,
             tls,
-            move |request, now| {
+            move |_peer, request, now| {
                 if !is_json(request.headers()) {
                     return empty(StatusCode::BAD_REQUEST);
                 }
@@ -308,7 +318,7 @@ impl Route {
         shutdown: impl Future<Output = ()>,
     ) -> ShutdownReport
     where
-        F: Fn(Request<Bytes>, UnixMillis) -> Response<Bytes> + Send + Sync + 'static,
+        F: Fn(&SpiffeId, Request<Bytes>, UnixMillis) -> Response<Bytes> + Send + Sync + 'static,
     {
         let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
         let process = Arc::new(process);
@@ -351,7 +361,7 @@ impl Route {
                         if now >= route.expires_at || Instant::now() >= deadline {
                             return retry();
                         }
-                        process(Request::from_parts(parts, body), now)
+                        process(peer.spiffe_id(), Request::from_parts(parts, body), now)
                     });
                     match timeout_at(deadline, work).await {
                         Ok(Ok(reply)) => reply,

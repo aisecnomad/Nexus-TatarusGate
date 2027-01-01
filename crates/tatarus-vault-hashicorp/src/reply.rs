@@ -31,6 +31,18 @@ const MAX_LEASE_ID_BYTES: usize = 1024;
 pub(crate) struct Lease {
     pub(crate) value: Zeroizing<String>,
     pub(crate) duration: Duration,
+    /// Vault's `lease_id`, kept so a credential that is not delivered can be revoked.
+    pub(crate) id: Zeroizing<String>,
+}
+
+/// Whether `id` can be placed in a revoke body without escaping.
+/// Visible ASCII, except quotation marks and backslashes.
+pub(crate) fn lease_id_is_revocable(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_LEASE_ID_BYTES
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, 0x21..=0x7e) && byte != b'"' && byte != b'\\')
 }
 
 /// A Vault token and how long it lives. A duration of zero is a token with
@@ -193,9 +205,11 @@ pub(crate) fn read_lease(body: &[u8], field: &str, engine: &str) -> Result<Lease
     if lease_id.is_empty() || seconds == 0 {
         return Err(forbidden());
     }
-    if lease_id.len() > MAX_LEASE_ID_BYTES || !has_data(&reply) {
+    if lease_id.len() > MAX_LEASE_ID_BYTES || !has_data(&reply) || !lease_id_is_revocable(lease_id)
+    {
         return Err(unusable());
     }
+    let lease_id = Zeroizing::new(lease_id.to_owned());
     let value = take_string(&mut reply, "data", field).ok_or_else(unusable)?;
     let value = Zeroizing::new(value);
     if value.is_empty() || value.len() > MAX_SECRET_BYTES {
@@ -204,6 +218,7 @@ pub(crate) fn read_lease(body: &[u8], field: &str, engine: &str) -> Result<Lease
     Ok(Lease {
         value,
         duration: Duration::from_secs(seconds),
+        id: lease_id,
     })
 }
 
