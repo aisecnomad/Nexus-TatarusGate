@@ -127,15 +127,16 @@ impl Address {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             })
-            // Require the final label to start with an ASCII letter (all IANA
-            // TLDs including `xn--` punycode and single-label service names do).
-            // Rejects non-canonical `inet_aton`/`getaddrinfo` IPv4 disguises
-            // such as `0177.0.0.1`, `0x7f.0x1`, `127.1` and `2130706433`.
+            // Reject a numeric final label (decimal/octal digits or 0x/0X hex),
+            // matching `tatarus-registry::rules::is_dns_name`. This blocks
+            // non-canonical `inet_aton`/`getaddrinfo` IPv4 disguises such as
+            // `0177.0.0.1`, `0x7f.0x1`, `127.1`, `2130706433` and `0x7f000001`
+            // while still accepting legitimate RFC 1123 digit-leading hostnames
+            // such as `3backend`.
             && host
                 .rsplit('.')
                 .next()
-                .and_then(|tld| tld.as_bytes().first())
-                .is_some_and(u8::is_ascii_alphabetic);
+                .is_some_and(|tld| !is_numeric_label(tld.as_bytes()));
         if !well_formed {
             return Err(AddressError::InvalidHost);
         }
@@ -155,6 +156,20 @@ impl Address {
     #[must_use]
     pub fn port(&self) -> u16 {
         self.port
+    }
+}
+
+/// Whether a DNS label is a number as `inet_aton`/`getaddrinfo` reads an IPv4
+/// literal part: decimal/octal digits only, or `0x`/`0X` followed by zero or
+/// more ASCII hex digits.
+fn is_numeric_label(label: &[u8]) -> bool {
+    if let Some(digits) = label
+        .strip_prefix(b"0x")
+        .or_else(|| label.strip_prefix(b"0X"))
+    {
+        digits.iter().all(u8::is_ascii_hexdigit)
+    } else {
+        label.iter().all(u8::is_ascii_digit)
     }
 }
 
@@ -1123,6 +1138,14 @@ mod tests {
             Address::new("Backend.Internal", 8443).unwrap().host(),
             "backend.internal"
         );
+        assert_eq!(Address::new("3backend", 8443).unwrap().host(), "3backend");
+        assert_eq!(
+            Address::new("3backend.svc.cluster.local", 8443)
+                .unwrap()
+                .host(),
+            "3backend.svc.cluster.local"
+        );
+        assert_eq!(Address::new("0xfoo", 443).unwrap().host(), "0xfoo");
         let socket: SocketAddr = "[::1]:9".parse().unwrap();
         assert_eq!(Address::from(socket).to_string(), "[::1]:9");
     }
@@ -1140,9 +1163,13 @@ mod tests {
             "bad-.internal",
             "0177.0.0.1",
             "0x7f.0x1",
+            "0X7F.0X1",
             "127.1",
             "2130706433",
             "169.254.0xa9fe",
+            "0x7f000001",
+            "0X7F000001",
+            "0x",
             "host name",
             "host/path",
             "user@host",

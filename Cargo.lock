@@ -3436,6 +3436,7 @@ dependencies = [
  "http",
  "http-body-util",
  "hyper",
+ "rustix",
  "rustls-pki-types",
  "serde",
  "serde_json",
