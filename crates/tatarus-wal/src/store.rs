@@ -497,7 +497,8 @@ impl WalStore {
                     }
                     let (is_repeat, is_conflict) =
                         index.index_existing(position, digest, &statement, &writer);
-                    if is_repeat {                        repeated = repeated.saturating_add(1);
+                    if is_repeat {
+                        repeated = repeated.saturating_add(1);
                     }
                     if is_conflict {
                         conflicting = conflicting.saturating_add(1);
