@@ -21,6 +21,8 @@
 
 ---
 
+**[Enforcement boundary](#enforcement-boundary)** — Only the connector should hold the backend credential. Enforce default-deny egress. Authorization does not screen payloads for sensitive data or prompt injection.
+
 ## The Why
 
 Agentic AI has crossed an inflection point: production systems are no longer text-in, text-out chatbots. Modern agents maintain persistent state, call tools, execute shell commands, read and write production databases, and delegate work to sub-agents with real credentials.

@@ -35,6 +35,10 @@ class PublishedStatements(unittest.TestCase):
         readme = read("README.md")
         headline = readme.split("## The Why", 1)[0]
         self.assertIn("A deterministic MCP gateway for tool calls routed through Envoy.", headline)
+        self.assertIn("[Enforcement boundary](#enforcement-boundary)", headline)
+        self.assertIn("default-deny egress", headline)
+        self.assertIn("Only the connector should hold the backend credential", headline)
+        self.assertIn("Authorization does not screen", headline)
         self.assertEqual(readme.count("\n## Enforcement boundary\n"), 1)
         before, boundary = readme.split("\n## Enforcement boundary\n")
         self.assertIn("\n## Release 1a\n", before)
