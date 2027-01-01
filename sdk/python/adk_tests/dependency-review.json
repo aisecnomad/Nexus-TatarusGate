@@ -1,12 +1,12 @@
 {
   "scope": "Isolated native compatibility tests only; no runtime distribution",
-  "review_date": "2026-12-10",
+  "review_date": "2027-01-01",
   "direct_dependencies": [
     "google-adk==2.16.0"
   ],
   "python": "3.12",
   "platform": "Linux x86_64",
-  "provenance": "Resolver wheel SHA-256 and PyPI version metadata/advisories; no signature or provenance attestation verified",
+  "provenance": "Checked PyPI version metadata and published advisories. Verified the SHA-256 of each CPython 3.12 Linux x86_64 wheel with pip download --only-binary=:all: --require-hashes. No signature or provenance attestation verified.",
   "packages": [
     {
       "name": "aiosqlite",
@@ -50,10 +50,10 @@
     },
     {
       "name": "Authlib",
-      "version": "1.9.11",
+      "version": "1.10.0",
       "license": "BSD-3-Clause",
-      "sha256": "d1948a155562ffe4090ff68f3475d1708f141fc3774ae7d45ccfb3fdaa8fa5b0",
-      "advisory_source": "https://pypi.org/pypi/Authlib/1.9.11/json",
+      "sha256": "6bd720624b7c8ff9ac2bf31ef88d7e957be6f2f0feccea5062a0aae713abe701",
+      "advisory_source": "https://pypi.org/pypi/Authlib/1.10.0/json",
       "published_advisories": []
     },
     {
@@ -106,10 +106,10 @@
     },
     {
       "name": "fastapi",
-      "version": "0.166.0",
+      "version": "0.168.5",
       "license": "MIT",
-      "sha256": "1fe7c83e328de6931066ac4c46eb442a5591ea4aa7232373d61cc61e606b0011",
-      "advisory_source": "https://pypi.org/pypi/fastapi/0.166.0/json",
+      "sha256": "2abdef5085a70245d5e87ba742ef791abf14417879a9cd4471192712b967df64",
+      "advisory_source": "https://pypi.org/pypi/fastapi/0.168.5/json",
       "published_advisories": []
     },
     {
@@ -122,18 +122,18 @@
     },
     {
       "name": "google-auth",
-      "version": "2.63.4",
+      "version": "2.63.7",
       "license": "Apache 2.0",
-      "sha256": "9d8b9b1601b836645c6a98d64a04bfff435025753574f83d4bce9f228a8c0a62",
-      "advisory_source": "https://pypi.org/pypi/google-auth/2.63.4/json",
+      "sha256": "f16b9bebc3ce358cbc1196d2ce052c8aad0742a0ab869ec07f85de586abb6058",
+      "advisory_source": "https://pypi.org/pypi/google-auth/2.63.7/json",
       "published_advisories": []
     },
     {
       "name": "google-genai",
-      "version": "3.9.0",
+      "version": "3.12.0",
       "license": "Apache-2.0",
-      "sha256": "d5366ff26f7849b3c3eaa65b3f2bc9ae8c0c81fee23ed4c1d1dc9e3e5cb9fae9",
-      "advisory_source": "https://pypi.org/pypi/google-genai/3.9.0/json",
+      "sha256": "5e4568139b26829212b5925462a3d3d17d76f68958289b44575a9c80fb01103c",
+      "advisory_source": "https://pypi.org/pypi/google-genai/3.12.0/json",
       "published_advisories": []
     },
     {
@@ -162,10 +162,10 @@
     },
     {
       "name": "httpcore2",
-      "version": "2.18.1",
+      "version": "2.18.2",
       "license": "BSD-3-Clause",
-      "sha256": "7efa2a2bb6ee1c499859276252e65083b7ac434f9781a96c9a6d7178b9eec252",
-      "advisory_source": "https://pypi.org/pypi/httpcore2/2.18.1/json",
+      "sha256": "cd1679a427a9ae15145b8c5489d38f1a2e3eaf800c6172ad5047c4eb0fececf9",
+      "advisory_source": "https://pypi.org/pypi/httpcore2/2.18.2/json",
       "published_advisories": []
     },
     {
@@ -178,18 +178,18 @@
     },
     {
       "name": "httpx2",
-      "version": "2.18.1",
+      "version": "2.18.2",
       "license": "BSD-3-Clause",
-      "sha256": "72412b3d2491b60287ed0d261b197e3b1b884212a2054925cc486a8f3d878372",
-      "advisory_source": "https://pypi.org/pypi/httpx2/2.18.1/json",
+      "sha256": "fd5a5442460e9ee9ca8c20cb8a804353a6405b53ede0deb63eecc530e357acc9",
+      "advisory_source": "https://pypi.org/pypi/httpx2/2.18.2/json",
       "published_advisories": []
     },
     {
       "name": "idna",
-      "version": "3.21",
+      "version": "3.22",
       "license": "BSD-3-Clause",
-      "sha256": "387ab0bbea1ee7a196ea5b24eb007bad0242cc3127fe96713939942bc9e720d7",
-      "advisory_source": "https://pypi.org/pypi/idna/3.21/json",
+      "sha256": "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4",
+      "advisory_source": "https://pypi.org/pypi/idna/3.22/json",
       "published_advisories": []
     },
     {
@@ -298,18 +298,18 @@
     },
     {
       "name": "python-multipart",
-      "version": "0.0.34",
+      "version": "0.0.37",
       "license": "Apache-2.0",
-      "sha256": "ebacd224bd686eee2f9aa1066a657affe07435a185834e05e5235e2e59173e91",
-      "advisory_source": "https://pypi.org/pypi/python-multipart/0.0.34/json",
+      "sha256": "d5b93904aa435d764f9fe8136daf870671aeaba51655be8c1112131bfe8369cd",
+      "advisory_source": "https://pypi.org/pypi/python-multipart/0.0.37/json",
       "published_advisories": []
     },
     {
       "name": "PyYAML",
-      "version": "6.0.4",
+      "version": "6.0.5",
       "license": "MIT",
-      "sha256": "93bfb2459195406a518e2f487a9bbf01df240175f31e06f5a252ac6734c7bbf0",
-      "advisory_source": "https://pypi.org/pypi/PyYAML/6.0.4/json",
+      "sha256": "16aa9de7f6e3f71936a4bd131b00fe968a35c5964ae7a2af6395c69686860426",
+      "advisory_source": "https://pypi.org/pypi/PyYAML/6.0.5/json",
       "published_advisories": []
     },
     {
@@ -330,10 +330,10 @@
     },
     {
       "name": "rpds-py",
-      "version": "2026.9.1",
+      "version": "2026.12.2",
       "license": "MIT",
-      "sha256": "addeda51556dac7c1a2f14cda62db8b621cd12afba3091d03a96c72932387eab",
-      "advisory_source": "https://pypi.org/pypi/rpds-py/2026.9.1/json",
+      "sha256": "766949b55603920e450a9f38025af80cedd35d0af0237162067d929efa82aa9f",
+      "advisory_source": "https://pypi.org/pypi/rpds-py/2026.12.2/json",
       "published_advisories": []
     },
     {
@@ -346,10 +346,10 @@
     },
     {
       "name": "starlette",
-      "version": "1.10.0",
+      "version": "1.11.2",
       "license": "BSD-3-Clause",
-      "sha256": "478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4",
-      "advisory_source": "https://pypi.org/pypi/starlette/1.10.0/json",
+      "sha256": "90b90d0111f9dee1411d613b4a57efb31e6cd8c3f506efddd5f7b15dd32e1aa1",
+      "advisory_source": "https://pypi.org/pypi/starlette/1.11.2/json",
       "published_advisories": []
     },
     {
@@ -386,18 +386,18 @@
     },
     {
       "name": "urllib3",
-      "version": "2.8.0",
+      "version": "2.8.1",
       "license": "MIT",
-      "sha256": "0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3",
-      "advisory_source": "https://pypi.org/pypi/urllib3/2.8.0/json",
+      "sha256": "12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435",
+      "advisory_source": "https://pypi.org/pypi/urllib3/2.8.1/json",
       "published_advisories": []
     },
     {
       "name": "uvicorn",
-      "version": "0.56.0",
+      "version": "0.58.0",
       "license": "BSD-3-Clause",
-      "sha256": "978b4f27e7959078085df9213cc290aa1e3eb03de47dbee9dc3522dbd861827d",
-      "advisory_source": "https://pypi.org/pypi/uvicorn/0.56.0/json",
+      "sha256": "438461e63406d4d7688c70cfe5b83ac9bbb3dae0554e653fe4d154c64665603e",
+      "advisory_source": "https://pypi.org/pypi/uvicorn/0.58.0/json",
       "published_advisories": []
     },
     {
