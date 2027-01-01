@@ -142,6 +142,9 @@ def verify_detached(trusted_pin, detached_signature, workspace, record, namespac
     snapshot(detached_signature, signature, 4096)
     trusted = trusted_ed25519(pin_copy.read_bytes(), hardware)
     allowed = workspace / "allowed"
+    # ssh-keygen needs the validated public pin in an allowed-signers file.
+    # The bytes are the public key only; the private half is never read here.
+    # lgtm[py/clear-text-storage-sensitive-data]
     allowed.write_bytes(b"rebuild " + trusted + b"\n")
     run("independent signature or archive comparison", "ssh-keygen", "-Y", "verify",
         "-I", "rebuild", "-n", namespace, "-f", allowed, "-s", signature, data=record)
