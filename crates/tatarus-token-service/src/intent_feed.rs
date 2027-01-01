@@ -177,6 +177,18 @@ impl IntentFeed {
         self.member.as_ref().map(|(peer, _)| peer)
     }
 
+    /// Trust roots this feed uses to verify record chains.
+    #[must_use]
+    pub const fn roots(&self) -> &TrustRoots {
+        &self.roots
+    }
+
+    /// Custody profile this feed requires of verified records.
+    #[must_use]
+    pub const fn profile(&self) -> WalProfile {
+        self.profile
+    }
+
     /// Require the configured WAL custody profile on this feed alone.
     #[must_use]
     pub fn with_profile(mut self, profile: WalProfile) -> Self {

@@ -229,7 +229,11 @@ where
                 let result = async {
                     let now = clock.now();
                     if let Some(client) = &key_client {
-                        let mut reload = inputs.reload_trust_and_policy_staged(now, false)?;
+                        let installed = deployment
+                            .try_with_engine(|engine| engine.policy_store().floor_version())
+                            .context("engine unavailable during policy reload")?;
+                        let mut reload =
+                            inputs.reload_trust_and_policy_staged(now, false, installed)?;
                         deployment.check_trust(&reload.trust)?;
                         let version = reload.trust.registry.version();
                         let next_roots = reload.trust.roots.clone();
@@ -274,7 +278,10 @@ where
                         reload_journal.replace_roots(next_roots);
                         Ok::<_, anyhow::Error>((version, swap))
                     } else {
-                        let reload = inputs.reload_trust_and_policy_staged(now, true)?;
+                        let installed = deployment
+                            .try_with_engine(|engine| engine.policy_store().floor_version())
+                            .context("engine unavailable during policy reload")?;
+                        let reload = inputs.reload_trust_and_policy_staged(now, true, installed)?;
                         let version = reload.trust.registry.version();
                         let next_roots = reload.trust.roots.clone();
                         let swap = deployment

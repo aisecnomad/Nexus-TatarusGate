@@ -715,6 +715,16 @@ impl WalStore {
         &self,
         checkpoint_position: u64,
     ) -> Result<CompactionReport, StoreError> {
+        let store = self.clone();
+        tokio::spawn(async move { store.compact_through_once(checkpoint_position).await })
+            .await
+            .map_err(|_| StoreError::Log(LogError::Closed))?
+    }
+
+    async fn compact_through_once(
+        &self,
+        checkpoint_position: u64,
+    ) -> Result<CompactionReport, StoreError> {
         #[derive(Clone, Copy)]
         struct OpLifecycle {
             earliest: u64,
@@ -748,7 +758,6 @@ impl WalStore {
 
         struct DecodedEntry {
             seq: u64,
-            raw: Vec<u8>,
             digest: Sha256Digest,
             statement: Statement,
             writer: Writer,
@@ -756,6 +765,7 @@ impl WalStore {
 
         let mut all_entries: Vec<DecodedEntry> = Vec::new();
         let mut ops: HashMap<OperationId, OpLifecycle> = HashMap::new();
+        let mut earliest_by_key: HashMap<StatementKey, u64> = HashMap::new();
         let mut cursor = first_position;
         while cursor <= last_position {
             let batch = self
@@ -773,6 +783,10 @@ impl WalStore {
                 let writer = record.stored_writer().ok_or(StoreError::Damaged {
                     position: entry.seq,
                 })?;
+                earliest_by_key
+                    .entry(statement.key())
+                    .and_modify(|pos| *pos = (*pos).min(entry.seq))
+                    .or_insert(entry.seq);
                 if let Some(op_id) = statement.operation_id() {
                     let is_open =
                         matches!(statement, Statement::Intent(_) | Statement::TaskGrant(_));
@@ -796,7 +810,6 @@ impl WalStore {
                 }
                 all_entries.push(DecodedEntry {
                     seq: entry.seq,
-                    raw: entry.bytes,
                     digest: record.digest(),
                     statement,
                     writer,
@@ -807,38 +820,49 @@ impl WalStore {
             }
         }
 
-        let mut earliest_protected: Option<u64> = None;
-        let mut protect = |pos: u64| {
-            earliest_protected = Some(match earliest_protected {
-                Some(current) => current.min(pos),
-                None => pos,
-            });
-        };
+        let mut prefix = target_prefix;
+        let safe_prefix = loop {
+            let mut earliest_protected: Option<u64> = None;
+            let mut protect = |pos: u64| {
+                earliest_protected = Some(match earliest_protected {
+                    Some(current) => current.min(pos),
+                    None => pos,
+                });
+            };
 
-        for &pos in &conflicting_positions {
-            if pos >= first_position {
-                protect(pos);
+            for &pos in &conflicting_positions {
+                if pos >= first_position {
+                    protect(pos);
+                }
             }
-        }
-        for entry in &all_entries {
-            if conflicting_positions.contains(&entry.seq)
-                && let Some(op_id) = entry.statement.operation_id()
-                && let Some(life) = ops.get(op_id)
-            {
-                protect(life.earliest);
+            for entry in &all_entries {
+                if conflicting_positions.contains(&entry.seq) {
+                    if let Some(&earliest) = earliest_by_key.get(&entry.statement.key()) {
+                        protect(earliest);
+                    }
+                    if let Some(op_id) = entry.statement.operation_id()
+                        && let Some(life) = ops.get(op_id)
+                    {
+                        protect(life.earliest);
+                    }
+                }
             }
-        }
-        for life in ops.values() {
-            let unresolved = life.has_open_work && !life.has_terminal_outcome;
-            let spans_boundary = life.earliest <= target_prefix && life.latest > target_prefix;
-            if unresolved || spans_boundary {
-                protect(life.earliest);
+            for life in ops.values() {
+                let unresolved = life.has_open_work && !life.has_terminal_outcome;
+                let spans_boundary = life.earliest <= prefix && life.latest > prefix;
+                if unresolved || spans_boundary {
+                    protect(life.earliest);
+                }
             }
-        }
 
-        let safe_prefix = match earliest_protected {
-            Some(pos) => target_prefix.min(pos.saturating_sub(1)),
-            None => target_prefix,
+            let next = match earliest_protected {
+                Some(pos) => prefix.min(pos.saturating_sub(1)),
+                None => prefix,
+            };
+            if next == prefix {
+                break prefix;
+            }
+            prefix = next;
         };
         if safe_prefix < first_position {
             return Ok(CompactionReport {
@@ -855,12 +879,36 @@ impl WalStore {
             .ok_or(StoreError::Log(LogError::Exhausted))?;
         let mut retained_raw: Vec<Vec<u8>> = Vec::new();
         let mut next_index = Index::default();
-        for entry in all_entries {
-            if entry.seq < new_first {
-                continue;
+        let mut retained_cursor = new_first;
+        while retained_cursor <= last_position {
+            let batch = self
+                .log
+                .read(retained_cursor, MAX_PAGE_RECORDS, MAX_PAGE_BYTES)
+                .await?;
+            if batch.is_empty() {
+                return Err(StoreError::Log(LogError::Gap));
             }
-            next_index.index_existing(entry.seq, entry.digest, &entry.statement, &entry.writer);
-            retained_raw.push(entry.raw);
+            for entry in batch {
+                if entry.seq != retained_cursor {
+                    return Err(StoreError::Log(LogError::Gap));
+                }
+                let decoded = all_entries
+                    .iter()
+                    .find(|decoded| decoded.seq == entry.seq)
+                    .ok_or(StoreError::Damaged {
+                        position: entry.seq,
+                    })?;
+                next_index.index_existing(
+                    decoded.seq,
+                    decoded.digest,
+                    &decoded.statement,
+                    &decoded.writer,
+                );
+                retained_raw.push(entry.bytes);
+                retained_cursor = retained_cursor
+                    .checked_add(1)
+                    .ok_or(StoreError::Log(LogError::Exhausted))?;
+            }
         }
         let records_retained =
             u64::try_from(retained_raw.len()).map_err(|_| StoreError::Log(LogError::Exhausted))?;

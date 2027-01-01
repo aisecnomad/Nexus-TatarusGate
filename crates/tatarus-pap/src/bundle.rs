@@ -1212,6 +1212,15 @@ impl EngineBundleLoader {
         self.rejected_attempts
     }
 
+    /// Replaces the verification roots used for later candidate bundles.
+    ///
+    /// Version-guard and floor-record state stay in place so a trust-root
+    /// rotation can admit a bundle signed by the new keys without dropping
+    /// rollback protection.
+    pub fn replace_roots(&mut self, roots: TrustRoots) {
+        self.roots = roots;
+    }
+
     /// Parses, verifies, loads, and activates a DSSE policy bundle from raw JSON bytes.
     ///
     /// On ANY error (tampered signature, single signer, unknown `annotationSemantics`,

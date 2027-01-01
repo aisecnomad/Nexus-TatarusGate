@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use rustix::time::{ClockId, clock_gettime};
@@ -282,20 +282,26 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
             retained_payloads.len() <= self.limit,
             "retained records exceed journal capacity"
         );
-        // Create exclusively (O_CREAT | O_EXCL, 0600) so we never follow a
-        // symlink or clobber an existing journal file.
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(next_path)
-            .context("create compacted revocation journal")?
-            .sync_all()
-            .context("sync empty compacted revocation journal")?;
-        local_file::sync_parent(next_path)?;
+        ensure!(
+            !next_path.exists(),
+            "compacted revocation journal already exists"
+        );
+        let mut temporary = next_path.as_os_str().to_os_string();
+        temporary.push(".tmp");
+        let temporary = PathBuf::from(temporary);
+        drop(fs::remove_file(&temporary));
 
         let build = (|| -> Result<(File, Head, Vec<Record<T>>)> {
-            let mut next_file = local_file::open_journal(next_path, false)?;
+            // Write the complete generation to a sibling temporary file, then
+            // publish it with rename so a crash cannot leave a partial journal
+            // at the final path.
+            let mut next_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temporary)
+                .context("create compacted revocation journal")?;
             next_file
                 .try_lock()
                 .context("compacted journal already in use")?;
@@ -338,6 +344,7 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
             next_file
                 .sync_all()
                 .context("sync compacted revocation journal")?;
+            fs::rename(&temporary, next_path).context("publish compacted revocation journal")?;
             local_file::sync_parent(next_path)?;
             Ok((next_file, next_head, next_records))
         })();
@@ -349,6 +356,7 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
                 Ok((previous_head, next_records))
             }
             Err(error) => {
+                drop(fs::remove_file(&temporary));
                 drop(fs::remove_file(next_path));
                 Err(error)
             }

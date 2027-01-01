@@ -161,6 +161,32 @@ async fn compact_through_reclaims_resolved_prefix_and_preserves_monotonic_positi
 }
 
 #[tokio::test]
+async fn compact_through_rechecks_spans_after_protecting_an_interleaved_operation() {
+    let w = world();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("wal");
+    let store = open(&path);
+
+    // A intent, unresolved B, then A's committed outcome. Compacting through 3
+    // must not drop A's intent while retaining A's outcome.
+    assert_eq!(store.append(&w.intent(1)).await.unwrap().position, 1);
+    assert_eq!(store.append(&w.intent(2)).await.unwrap().position, 2);
+    assert_eq!(
+        store
+            .append(&w.outcome(1, Outcome::Committed))
+            .await
+            .unwrap()
+            .position,
+        3
+    );
+
+    let report = store.compact_through(3).await.unwrap();
+    assert_eq!(report.records_removed, 0);
+    assert_eq!(store.positions_for_operation(&op(1)), vec![1, 3]);
+    assert_eq!(store.positions_for_operation(&op(2)), vec![2]);
+}
+
+#[tokio::test]
 async fn compact_through_never_splits_an_operation_across_the_checkpoint_boundary() {
     let w = world();
     let dir = TempDir::new().unwrap();

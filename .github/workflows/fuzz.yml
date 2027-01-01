@@ -69,7 +69,7 @@ jobs:
   fuzz:
     name: cargo-fuzz (twelve parser targets)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
       # The reusable caller and manual dispatch provide this value; a direct
       # PR or scheduled run uses the campaign defaults below. Keep it out of

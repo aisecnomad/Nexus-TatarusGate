@@ -718,7 +718,7 @@ impl<X: ExchangeSource> Deployment<X> {
         let next = Arc::new(trust);
         if let Some(staged_policy) = &policy {
             inputs
-                .commit_policy(staged_policy, now)
+                .commit_policy(staged_policy, &next.roots, now)
                 .map_err(|err| DeploymentError::PolicyCommit(Box::new(err)))?;
         }
         inputs

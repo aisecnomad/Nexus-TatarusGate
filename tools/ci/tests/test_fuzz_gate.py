@@ -62,7 +62,7 @@ class RequiredFuzzSmoke(unittest.TestCase):
         self.assertEqual(header, [
             "    name: cargo-fuzz (twelve parser targets)",
             "    runs-on: ubuntu-24.04",
-            "    timeout-minutes: 60",
+            "    timeout-minutes: 120",
             "    env:",
             "      SECONDS_PER_TARGET: ${{ inputs.seconds }}",
         ])

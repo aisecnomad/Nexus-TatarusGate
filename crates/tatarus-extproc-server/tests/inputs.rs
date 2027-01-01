@@ -399,7 +399,7 @@ async fn staged_trust_and_policy_reload_upgrades_schema_and_policy_live_and_refu
     let v2_more = world.registry_file_with_more_tools(2);
     disk.write_registry(&world.signed_registry(&v2_more));
     let mismatch = inputs
-        .reload_trust_and_policy_staged(NOW, true)
+        .reload_trust_and_policy_staged(NOW, true, tatarus_policy::BundleVersion(1))
         .unwrap_err();
     assert!(
         matches!(
@@ -416,7 +416,9 @@ async fn staged_trust_and_policy_reload_upgrades_schema_and_policy_live_and_refu
     //    atomic live reload of BOTH Registry and PolicyStore without restarting!
     let b2 = world.policy_bundle(&world.schema_of(&v2_more), 2);
     disk.write_bundle(&b2);
-    let staged = inputs.reload_trust_and_policy_staged(NOW, true).unwrap();
+    let staged = inputs
+        .reload_trust_and_policy_staged(NOW, true, tatarus_policy::BundleVersion(1))
+        .unwrap();
     assert!(staged.policy.is_some());
     let (_keys, swap) = deployment
         .replace_trust_and_policy_persisted(staged, WorkingKeyPolicy::Supplied, &inputs, NOW)
@@ -432,13 +434,17 @@ async fn staged_trust_and_policy_reload_upgrades_schema_and_policy_live_and_refu
     );
 
     // 3. Re-running reload with unchanged v2 files is a clean no-op for the policy store.
-    let noop = inputs.reload_trust_and_policy_staged(NOW, true).unwrap();
+    let noop = inputs
+        .reload_trust_and_policy_staged(NOW, true, tatarus_policy::BundleVersion(2))
+        .unwrap();
     assert!(noop.policy.is_none());
 
     // 4. Rolling policy bundle back to v1 (even with matching schema) is refused before any swap.
     let b1_for_v2 = world.policy_bundle(&world.schema_of(&v2_more), 1);
     disk.write_bundle(&b1_for_v2);
-    let staged_rollback = inputs.reload_trust_and_policy_staged(NOW, true).unwrap();
+    let staged_rollback = inputs
+        .reload_trust_and_policy_staged(NOW, true, tatarus_policy::BundleVersion(2))
+        .unwrap();
     let err = deployment
         .replace_trust_and_policy_persisted(
             staged_rollback,

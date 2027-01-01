@@ -164,6 +164,27 @@ fn tenant_floor_rejects_oversubscribed_or_invalid_configurations() -> Result<()>
 }
 
 #[test]
+fn tenant_floors_refuse_installation_when_remaining_pool_cannot_cover_unmet_reservations()
+-> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("revocations.ndjson");
+    Authority::initialize(&path)?;
+
+    let cap = AuthorityCapacity::new(40, 10, 25)?; // automated pool = 30
+    let (mut auth, _, _) = open_authority(&path, cap)?;
+    for n in 0..25 {
+        auth.kill(Kill::automated(
+            user_selector("tenant-a", n),
+            "idp",
+            "account_disabled",
+        ))?;
+    }
+    let policy = TenantFloorPolicy::new(vec!["tenant-a".to_owned(), "tenant-b".to_owned()], 10)?;
+    assert!(auth.with_tenant_floor(policy).is_err());
+    Ok(())
+}
+
+#[test]
 fn compact_generation_reclaims_superseded_and_expired_cutoffs_while_preserving_live_kills_and_signing_lineage()
 -> Result<()> {
     let dir = tempdir()?;

@@ -777,6 +777,7 @@ impl Inputs {
         &self,
         now: UnixMillis,
         require_working_certs: bool,
+        installed_floor: tatarus_policy::BundleVersion,
     ) -> Result<StagedReload, LoadError> {
         let roots = load_roots(&self.paths, &self.trust_domain)?;
         let trust = if require_working_certs {
@@ -812,7 +813,8 @@ impl Inputs {
             .active()
             .map(tatarus_pap::ActiveBundle::payload_digest)
             == Some(digest)
-            && policy_guard.schema == schema.text();
+            && policy_guard.schema == schema.text()
+            && installed_floor == store.floor_version();
         if unchanged {
             return Ok(StagedReload {
                 trust,
@@ -838,11 +840,17 @@ impl Inputs {
     /// # Errors
     /// Returns [`LoadError`] if the policy loader's version guard or floor
     /// anchor rejects or cannot persist the bundle.
-    pub fn commit_policy(&self, staged: &StagedPolicy, now: UnixMillis) -> Result<(), LoadError> {
+    pub fn commit_policy(
+        &self,
+        staged: &StagedPolicy,
+        roots: &TrustRoots,
+        now: UnixMillis,
+    ) -> Result<(), LoadError> {
         let mut policy = self
             .policy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        policy.loader.replace_roots(roots.clone());
         policy.loader.apply_envelope(&staged.envelope, now)?;
         if policy
             .loader

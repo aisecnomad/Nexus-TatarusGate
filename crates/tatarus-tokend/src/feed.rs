@@ -128,6 +128,7 @@ enum PageObservation {
 struct LiveIntentWindow {
     live_intents: BTreeMap<OperationId, (u64, UnixMillis)>,
     overflow_floor: Option<u64>,
+    overflow_until: Option<UnixMillis>,
 }
 
 impl LiveIntentWindow {
@@ -160,6 +161,10 @@ impl LiveIntentWindow {
                                 Some(current) => current.min(*position),
                                 None => *position,
                             });
+                            self.overflow_until = Some(match self.overflow_until {
+                                Some(current) if current.0 >= deadline.0 => current,
+                                _ => *deadline,
+                            });
                         }
                     }
                 }
@@ -174,6 +179,13 @@ impl LiveIntentWindow {
         }
         self.live_intents
             .retain(|_, (_, deadline)| deadline.0.saturating_add(INTENT_RETENTION_MS) > now.0);
+        if self
+            .overflow_until
+            .is_some_and(|deadline| deadline.0.saturating_add(INTENT_RETENTION_MS) <= now.0)
+        {
+            self.overflow_floor = None;
+            self.overflow_until = None;
+        }
         let min_live = self.live_intents.values().map(|(pos, _)| *pos).min();
         match (min_live, self.overflow_floor) {
             (Some(a), Some(b)) => new_cursor.min(a.min(b).saturating_sub(1)),
@@ -294,24 +306,36 @@ impl IntentPump {
             "invalid receipt WAL page"
         );
 
+        let now = self.clock.now();
         let observations: Vec<PageObservation> = if self.cursor_store.is_some() {
             page.records
                 .iter()
                 .filter_map(|wire| {
                     let record = WalRecord::from_envelope(wire.envelope.clone()).ok()?;
-                    let statement =
-                        Statement::parse(record.kind(), &record.envelope().payload).ok()?;
-                    match statement {
+                    let verified = record
+                        .verify_with_chain_for(
+                            &wire.node_chain,
+                            self.feed.roots(),
+                            now,
+                            self.feed.profile(),
+                        )
+                        .ok()?;
+                    match verified.statement().clone() {
                         Statement::Intent(intent) => Some(PageObservation::Intent {
                             position: wire.position,
                             operation: intent.operation_id,
                             deadline: intent.call_deadline,
                         }),
-                        Statement::Outcome(outcome) => Some(PageObservation::Outcome {
-                            position: wire.position,
-                            operation: outcome.operation_id,
-                        }),
-                        Statement::TaskGrant(_)
+                        Statement::Outcome(outcome)
+                            if outcome.outcome != tatarus_core::Outcome::Unknown =>
+                        {
+                            Some(PageObservation::Outcome {
+                                position: wire.position,
+                                operation: outcome.operation_id,
+                            })
+                        }
+                        Statement::Outcome(_)
+                        | Statement::TaskGrant(_)
                         | Statement::Mint(_)
                         | Statement::ApprovalUse(_)
                         | Statement::RevocationAccepted(_) => None,
@@ -322,7 +346,6 @@ impl IntentPump {
             Vec::new()
         };
 
-        let now = self.clock.now();
         let report = self
             .endpoint
             .apply_intent_page(&mut self.feed, page, now)
