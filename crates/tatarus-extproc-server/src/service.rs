@@ -1502,6 +1502,27 @@ mod tests {
 
     use super::CallWorkerPool;
 
+    /// A job reports its thread id before the worker decrements `active_jobs`.
+    /// Waiting for that idle point keeps the next submission from racing the
+    /// previous job's completion accounting.
+    fn wait_until_idle(pool: &CallWorkerPool) {
+        let started = std::time::Instant::now();
+        loop {
+            let idle = {
+                let state = pool.inner.state.lock().expect("pool lock");
+                state.active_jobs == 0 && state.queue.is_empty()
+            };
+            if idle {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "worker pool did not become idle"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn worker_pool_reuses_idle_threads_avoids_hol_blocking_and_survives_panics() {
         let pool = CallWorkerPool::new(2);
@@ -1517,8 +1538,7 @@ mod tests {
         let first_tid = rx1
             .recv_timeout(Duration::from_secs(2))
             .expect("first worker reports its thread");
-        // Give the worker a moment to finish `finish_job()` and park on Condvar.
-        std::thread::sleep(Duration::from_millis(15));
+        wait_until_idle(&pool);
 
         let (tx2, rx2) = sync_channel::<ThreadId>(1);
         assert!(
@@ -1531,19 +1551,22 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("reused worker reports its thread");
         assert_eq!(first_tid, second_tid);
+        wait_until_idle(&pool);
 
-        // 2. While Worker 1 is parked on a long job, a concurrent job immediately
-        //    spawns Worker 2 instead of queueing behind Worker 1.
-        let (entered_tx, entered_rx) = sync_channel::<()>(1);
+        // 2. While one worker is blocked on a long job, a concurrent job runs on
+        //    another worker instead of queueing behind the blocked job.
+        let (entered_tx, entered_rx) = sync_channel::<ThreadId>(1);
         let (release_tx, release_rx) = sync_channel::<()>(1);
         assert!(
             pool.execute(Box::new(move || {
-                assert!(entered_tx.send(()).is_ok());
+                assert!(entered_tx.send(std::thread::current().id()).is_ok());
                 assert!(release_rx.recv_timeout(Duration::from_secs(5)).is_ok());
             }))
             .is_ok()
         );
-        assert!(entered_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        let blocked_tid = entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocked worker reports its thread");
 
         let (concurrent_tx, concurrent_rx) = sync_channel::<ThreadId>(1);
         assert!(
@@ -1555,8 +1578,9 @@ mod tests {
         let concurrent_tid = concurrent_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("concurrent worker reports its thread");
-        assert_ne!(concurrent_tid, first_tid);
+        assert_ne!(concurrent_tid, blocked_tid);
         assert!(release_tx.send(()).is_ok());
+        wait_until_idle(&pool);
 
         // 3. A panicking job does not kill the worker thread or wedge active_jobs.
         assert!(
