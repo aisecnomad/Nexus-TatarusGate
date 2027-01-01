@@ -189,6 +189,12 @@ impl IntentFeed {
         self.profile
     }
 
+    /// Writer grants this feed applies after signature verification.
+    #[must_use]
+    pub const fn grants(&self) -> &WalAccess {
+        &self.grants
+    }
+
     /// Require the configured WAL custody profile on this feed alone.
     #[must_use]
     pub fn with_profile(mut self, profile: WalProfile) -> Self {

@@ -15,7 +15,8 @@ use tatarus_core::{Clock, OperationId, UnixMillis};
 use tatarus_revocation_api::{DistributionClient, ReadError};
 use tatarus_revocation_state::revocation::{StreamEvent, unix_ms};
 use tatarus_token_service::IntentFeed;
-use tatarus_wal::{MtlsTransport, ReplicaSpec, Statement, WalRecord};
+use tatarus_wal::reconcile::VerifiedRecords;
+use tatarus_wal::{MtlsTransport, ReplicaSpec, WalAccess, WalRecord};
 use tokio::time::sleep;
 
 use crate::cursor::IntentCursorStore;
@@ -320,26 +321,7 @@ impl IntentPump {
                             self.feed.profile(),
                         )
                         .ok()?;
-                    match verified.statement().clone() {
-                        Statement::Intent(intent) => Some(PageObservation::Intent {
-                            position: wire.position,
-                            operation: intent.operation_id,
-                            deadline: intent.call_deadline,
-                        }),
-                        Statement::Outcome(outcome)
-                            if outcome.outcome != tatarus_core::Outcome::Unknown =>
-                        {
-                            Some(PageObservation::Outcome {
-                                position: wire.position,
-                                operation: outcome.operation_id,
-                            })
-                        }
-                        Statement::Outcome(_)
-                        | Statement::TaskGrant(_)
-                        | Statement::Mint(_)
-                        | Statement::ApprovalUse(_)
-                        | Statement::RevocationAccepted(_) => None,
-                    }
+                    cursor_observation(&verified, self.feed.grants(), wire.position)
                 })
                 .collect()
         } else {
@@ -377,6 +359,36 @@ impl IntentPump {
     }
 }
 
+/// Cursor observations follow the same grant filter as [`IntentFeed::apply_page`].
+/// A cryptographically valid record whose writer is not granted that statement
+/// kind must not pin or release a live intent.
+fn cursor_observation(
+    verified: &tatarus_wal::VerifiedRecord,
+    grants: &WalAccess,
+    position: u64,
+) -> Option<PageObservation> {
+    let (sorted, refused) = VerifiedRecords::from_verified([verified.clone()], grants);
+    if !refused.is_empty() {
+        return None;
+    }
+    if let Some(intent) = sorted.intents.first() {
+        return Some(PageObservation::Intent {
+            position,
+            operation: intent.statement().operation_id.clone(),
+            deadline: intent.statement().call_deadline,
+        });
+    }
+    if let Some(outcome) = sorted.outcomes.first()
+        && outcome.statement().outcome != tatarus_core::Outcome::Unknown
+    {
+        return Some(PageObservation::Outcome {
+            position,
+            operation: outcome.statement().operation_id.clone(),
+        });
+    }
+    None
+}
+
 fn valid_page(
     after: u64,
     limit: usize,
@@ -411,7 +423,10 @@ mod tests {
     use tatarus_core::{OperationId, SpiffeId, UnixMillis};
     use tempfile::TempDir;
 
-    use super::{INTENT_RETENTION_MS, LiveIntentWindow, PageObservation, valid_page};
+    use super::{
+        INTENT_RETENTION_MS, LiveIntentWindow, MAX_TRACKED_LIVE_INTENTS, PageObservation,
+        cursor_observation, valid_page,
+    };
     use crate::cursor::IntentCursorStore;
 
     #[test]
@@ -507,5 +522,302 @@ mod tests {
         // Reopen simulates restart: resumes at 55 instead of scanning from 0!
         let reopened = IntentCursorStore::open(&cursor_path).unwrap();
         assert_eq!(reopened.cursor_for(&replica), 55);
+    }
+
+    #[test]
+    fn overflow_floor_releases_after_untracked_intents_expire() {
+        let now = UnixMillis(1_800_000_000_000);
+        let live_deadline = UnixMillis(now.0 + 60_000);
+        let mut window = LiveIntentWindow::default();
+        let mut observations = Vec::new();
+        for n in 0..MAX_TRACKED_LIVE_INTENTS {
+            let mut bytes = [0u8; 16];
+            bytes[..6].copy_from_slice(&(n as u64).to_be_bytes()[..6]);
+            bytes[9..].copy_from_slice(&(n as u64).to_be_bytes()[1..]);
+            observations.push(PageObservation::Intent {
+                position: (n as u64) + 100,
+                operation: OperationId::from_random(bytes),
+                deadline: live_deadline,
+            });
+        }
+        let mut overflow_bytes = [0xffu8; 16];
+        overflow_bytes[0] = 0xee;
+        observations.push(PageObservation::Intent {
+            position: 50,
+            operation: OperationId::from_random(overflow_bytes),
+            deadline: live_deadline,
+        });
+        let head = (MAX_TRACKED_LIVE_INTENTS as u64) + 100;
+        let pinned = window.observe_and_safe_cursor(&observations, head, now);
+        assert_eq!(pinned, 49);
+
+        let later = UnixMillis(live_deadline.0 + INTENT_RETENTION_MS);
+        let released = window.observe_and_safe_cursor(&[], head, later);
+        assert_eq!(released, head);
+    }
+
+    #[test]
+    fn ungranted_outcomes_do_not_unpin_live_intents() {
+        let fixture = WalFixture::new();
+        let engine = fixture.engine.clone();
+        let stranger = fixture.stranger.clone();
+        let grants = tatarus_wal::WalAccess::new().allow_writer(
+            engine.clone(),
+            [
+                tatarus_wal::StatementKind::DispatchIntent,
+                tatarus_wal::StatementKind::DispatchOutcome,
+            ],
+        );
+        let intent = fixture.intent(&engine, 1);
+        let granted = fixture.verified(&engine, &tatarus_wal::Statement::Intent(intent.clone()));
+        let observed = cursor_observation(&granted, &grants, 10).expect("granted intent");
+        match observed {
+            PageObservation::Intent { position, .. } => assert_eq!(position, 10),
+            PageObservation::Outcome { .. } => panic!("intent classified as outcome"),
+        }
+
+        let outcome = tatarus_wal::statement::DispatchOutcome {
+            operation_id: intent.operation_id.clone(),
+            node: stranger.clone(),
+            time: fixture.now,
+            outcome: tatarus_core::Outcome::Committed,
+            backend_reference: None,
+            response_withheld: false,
+            resolved_by: None,
+        };
+        let ungranted =
+            fixture.verified(&stranger, &tatarus_wal::Statement::Outcome(outcome.clone()));
+        assert!(cursor_observation(&ungranted, &grants, 11).is_none());
+
+        let allowed = tatarus_wal::statement::DispatchOutcome {
+            node: engine.clone(),
+            ..outcome
+        };
+        let granted_outcome = fixture.verified(&engine, &tatarus_wal::Statement::Outcome(allowed));
+        match cursor_observation(&granted_outcome, &grants, 12).expect("granted outcome") {
+            PageObservation::Outcome { position, .. } => assert_eq!(position, 12),
+            PageObservation::Intent { .. } => panic!("outcome classified as intent"),
+        }
+    }
+
+    struct WalFixture {
+        _dir: TempDir,
+        now: UnixMillis,
+        roots: tatarus_trust::TrustRoots,
+        engine: SpiffeId,
+        stranger: SpiffeId,
+        nodes: std::collections::BTreeMap<
+            SpiffeId,
+            (
+                std::sync::Arc<tatarus_crypto::SigningKey>,
+                tatarus_trust::NodeChain,
+            ),
+        >,
+    }
+
+    impl WalFixture {
+        fn new() -> Self {
+            use std::sync::Arc;
+            use tatarus_core::{KeyCustody, TrustDomain};
+            use tatarus_crypto::{
+                AccessPolicy, KeyManager, RootKeyClass, SignatureAlgorithm, SigningKey,
+                SoftwareKeyStore, sha256,
+            };
+            use tatarus_trust::{
+                CertificateRequest, NodeCertificateRequest, TrustRoot, TrustRoots,
+                TrustRootsDocument, WorkingKeyClass, issue_key_certificate, issue_node_certificate,
+            };
+
+            let dir = TempDir::new().unwrap();
+            let now = UnixMillis(1_800_000_000_000);
+            let hour = std::time::Duration::from_secs(60 * 60);
+            let enrolment =
+                SpiffeId::parse("spiffe://corp.example/ns/tatarus/sa/enrolment").unwrap();
+            let policy = AccessPolicy {
+                issuer: SpiffeId::parse("spiffe://corp.example/ns/tatarus/sa/token-service")
+                    .unwrap(),
+                revocation: SpiffeId::parse("spiffe://corp.example/ns/tatarus/sa/revocation")
+                    .unwrap(),
+                freshness: SpiffeId::parse("spiffe://corp.example/ns/tatarus/sa/freshness")
+                    .unwrap(),
+                enrolment: enrolment.clone(),
+                ledger_checkpoint: SpiffeId::parse(
+                    "spiffe://corp.example/ns/tatarus/sa/audit-ledger",
+                )
+                .unwrap(),
+                agent_card: SpiffeId::parse("spiffe://corp.example/ns/tatarus/sa/registry")
+                    .unwrap(),
+                argument_hash: SpiffeId::parse("spiffe://corp.example/ns/tatarus/sa/gateway-hash")
+                    .unwrap(),
+                session_seal: SpiffeId::parse(
+                    "spiffe://corp.example/ns/tatarus/sa/gateway-session",
+                )
+                .unwrap(),
+                approval_code: SpiffeId::parse(
+                    "spiffe://corp.example/ns/tatarus/sa/approval-verifier",
+                )
+                .unwrap(),
+                subject_map: SpiffeId::parse("spiffe://corp.example/ns/tatarus/sa/token-service")
+                    .unwrap(),
+            };
+            let km = SoftwareKeyStore::create(&dir.path().join("km"), policy).unwrap();
+            struct HardwareManager<'a>(&'a SoftwareKeyStore);
+            impl KeyManager for HardwareManager<'_> {
+                fn custody(&self) -> KeyCustody {
+                    KeyCustody::Hardware
+                }
+                fn root_public_key(
+                    &self,
+                    class: RootKeyClass,
+                ) -> Result<tatarus_crypto::PublicKey, tatarus_crypto::KeyManagerError>
+                {
+                    self.0.root_public_key(class)
+                }
+                fn sign_with_root(
+                    &self,
+                    class: RootKeyClass,
+                    caller: &SpiffeId,
+                    message: &[u8],
+                ) -> Result<Vec<u8>, tatarus_crypto::KeyManagerError> {
+                    self.0.sign_with_root(class, caller, message)
+                }
+                fn derive(
+                    &self,
+                    master: tatarus_crypto::DerivationMaster,
+                    caller: &SpiffeId,
+                    info: &[&[u8]],
+                ) -> Result<tatarus_crypto::Secret<32>, tatarus_crypto::KeyManagerError>
+                {
+                    self.0.derive(master, caller, info)
+                }
+            }
+            let manager = HardwareManager(&km);
+            let roots: Vec<TrustRoot> = RootKeyClass::ALL
+                .into_iter()
+                .map(|class| TrustRoot {
+                    class,
+                    key: manager.root_public_key(class).unwrap(),
+                    not_before: now,
+                    not_after: now.plus(hour.saturating_mul(24)),
+                })
+                .collect();
+            let document = TrustRootsDocument::new(
+                TrustDomain::parse("corp.example").unwrap(),
+                1,
+                KeyCustody::Hardware,
+                roots,
+                Vec::new(),
+            );
+            let bytes = document.to_canonical_bytes().unwrap();
+            let roots = TrustRoots::load(&bytes, &sha256(&bytes)).unwrap();
+            let enrolment_key = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+            let enrolment_cert = issue_key_certificate(
+                &manager,
+                RootKeyClass::Enrolment,
+                &enrolment,
+                CertificateRequest {
+                    class: WorkingKeyClass::EnrolmentSigning,
+                    key: enrolment_key.public_key(),
+                    subject: enrolment.clone(),
+                    pod_uid: None,
+                    issued_at: now,
+                    not_before: now,
+                    not_after: now.plus(hour.saturating_mul(10)),
+                },
+            )
+            .unwrap();
+            let engine = SpiffeId::parse("spiffe://corp.example/ns/gateway/sa/engine").unwrap();
+            let stranger = SpiffeId::parse("spiffe://corp.example/ns/finance/sa/agent").unwrap();
+            let mut nodes = std::collections::BTreeMap::new();
+            for subject in [&engine, &stranger] {
+                let key = Arc::new(SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap());
+                let chain = issue_node_certificate(
+                    &enrolment_key,
+                    &enrolment_cert,
+                    NodeCertificateRequest {
+                        key: key.public_key(),
+                        subject: subject.clone(),
+                        pod_uid: None,
+                        issued_at: now,
+                        not_before: now,
+                        not_after: now.plus(hour.saturating_mul(9)),
+                    },
+                )
+                .unwrap();
+                nodes.insert(subject.clone(), (key, chain));
+            }
+            Self {
+                _dir: dir,
+                now,
+                roots,
+                engine,
+                stranger,
+                nodes,
+            }
+        }
+
+        fn verified(
+            &self,
+            node: &SpiffeId,
+            statement: &tatarus_wal::Statement,
+        ) -> tatarus_wal::VerifiedRecord {
+            use std::sync::Arc;
+            use tatarus_core::{Clock, KeyCustody, ManualClock};
+            use tatarus_crypto::Signer;
+            use tatarus_wal::NodeSigner;
+
+            let (key, chain) = self.nodes.get(node).unwrap();
+            let signer: Arc<dyn Signer> = key.clone();
+            let clock: &dyn Clock = &ManualClock::new(self.now);
+            NodeSigner::new(
+                signer,
+                KeyCustody::Hardware,
+                chain.clone(),
+                &self.roots,
+                self.now,
+            )
+            .unwrap()
+            .sign(statement, clock)
+            .unwrap()
+            .verify_with_chain(chain, &self.roots, self.now)
+            .unwrap()
+        }
+
+        fn intent(&self, node: &SpiffeId, n: u8) -> tatarus_wal::statement::DispatchIntent {
+            use tatarus_core::{
+                BackendName, Namespace, OperationId, ResourceUri, Sha256Digest, Subject, ToolName,
+                Txn, UserHandle,
+            };
+            use tatarus_wal::statement::{BundleVersions, DispatchIntent};
+
+            DispatchIntent {
+                operation_id: OperationId::parse(&format!(
+                    "op-3f2a9c10-51d7-4c0e-9b1a-6d2e0f4a{n:04x}"
+                ))
+                .unwrap(),
+                node: node.clone(),
+                time: self.now,
+                txn: Txn::parse("del-6c3e8b30-72f9-4e20-9d3c-8f4a2b6c0001").unwrap(),
+                sub: Subject::User(UserHandle::from_bytes([7; 8])),
+                actor: SpiffeId::parse("spiffe://corp.example/ns/finance/sa/specialist-agent")
+                    .unwrap(),
+                backend: BackendName::parse("payments-mcp").unwrap(),
+                tool: ToolName::parse("refund.create").unwrap(),
+                target: ResourceUri::parse("https://payments.internal/mcp").unwrap(),
+                request_digest: Sha256Digest::from_bytes([n; 32]),
+                idempotency_key_digest: None,
+                tool_pin: Sha256Digest::from_bytes([50; 32]),
+                registry_version: 3,
+                task_grant_digest: None,
+                policy_bundle_versions: BundleVersions::new(
+                    std::iter::once((Namespace::parse("platform").unwrap(), 4)).collect(),
+                )
+                .unwrap(),
+                revocation_seq: 12,
+                call_deadline: self.now.plus(std::time::Duration::from_secs(60)),
+                high_impact: true,
+                approval_h: None,
+            }
+        }
     }
 }

@@ -756,16 +756,10 @@ impl WalStore {
         let conflicting_positions = lock(&self.index).conflicting_positions.clone();
         let target_prefix = checkpoint_position.min(last_position);
 
-        struct DecodedEntry {
-            seq: u64,
-            digest: Sha256Digest,
-            statement: Statement,
-            writer: Writer,
-        }
-
-        let mut all_entries: Vec<DecodedEntry> = Vec::new();
         let mut ops: HashMap<OperationId, OpLifecycle> = HashMap::new();
         let mut earliest_by_key: HashMap<StatementKey, u64> = HashMap::new();
+        let mut conflict_keys: Vec<StatementKey> = Vec::new();
+        let mut conflict_ops: Vec<OperationId> = Vec::new();
         let mut cursor = first_position;
         while cursor <= last_position {
             let batch = self
@@ -780,13 +774,19 @@ impl WalStore {
                     return Err(StoreError::Log(LogError::Gap));
                 }
                 let (record, statement) = decode_entry(entry.seq, &entry.bytes)?;
-                let writer = record.stored_writer().ok_or(StoreError::Damaged {
+                let _writer = record.stored_writer().ok_or(StoreError::Damaged {
                     position: entry.seq,
                 })?;
                 earliest_by_key
                     .entry(statement.key())
                     .and_modify(|pos| *pos = (*pos).min(entry.seq))
                     .or_insert(entry.seq);
+                if conflicting_positions.contains(&entry.seq) {
+                    conflict_keys.push(statement.key());
+                    if let Some(op_id) = statement.operation_id() {
+                        conflict_ops.push(op_id.clone());
+                    }
+                }
                 if let Some(op_id) = statement.operation_id() {
                     let is_open =
                         matches!(statement, Statement::Intent(_) | Statement::TaskGrant(_));
@@ -808,12 +808,6 @@ impl WalStore {
                             has_terminal_outcome: is_terminal,
                         });
                 }
-                all_entries.push(DecodedEntry {
-                    seq: entry.seq,
-                    digest: record.digest(),
-                    statement,
-                    writer,
-                });
                 cursor = cursor
                     .checked_add(1)
                     .ok_or(StoreError::Log(LogError::Exhausted))?;
@@ -835,16 +829,14 @@ impl WalStore {
                     protect(pos);
                 }
             }
-            for entry in &all_entries {
-                if conflicting_positions.contains(&entry.seq) {
-                    if let Some(&earliest) = earliest_by_key.get(&entry.statement.key()) {
-                        protect(earliest);
-                    }
-                    if let Some(op_id) = entry.statement.operation_id()
-                        && let Some(life) = ops.get(op_id)
-                    {
-                        protect(life.earliest);
-                    }
+            for key in &conflict_keys {
+                if let Some(&earliest) = earliest_by_key.get(key) {
+                    protect(earliest);
+                }
+            }
+            for op_id in &conflict_ops {
+                if let Some(life) = ops.get(op_id) {
+                    protect(life.earliest);
                 }
             }
             for life in ops.values() {
@@ -892,18 +884,11 @@ impl WalStore {
                 if entry.seq != retained_cursor {
                     return Err(StoreError::Log(LogError::Gap));
                 }
-                let decoded = all_entries
-                    .iter()
-                    .find(|decoded| decoded.seq == entry.seq)
-                    .ok_or(StoreError::Damaged {
-                        position: entry.seq,
-                    })?;
-                next_index.index_existing(
-                    decoded.seq,
-                    decoded.digest,
-                    &decoded.statement,
-                    &decoded.writer,
-                );
+                let (record, statement) = decode_entry(entry.seq, &entry.bytes)?;
+                let writer = record.stored_writer().ok_or(StoreError::Damaged {
+                    position: entry.seq,
+                })?;
+                next_index.index_existing(entry.seq, record.digest(), &statement, &writer);
                 retained_raw.push(entry.bytes);
                 retained_cursor = retained_cursor
                     .checked_add(1)

@@ -291,6 +291,7 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
         let temporary = PathBuf::from(temporary);
         drop(fs::remove_file(&temporary));
 
+        let mut published = false;
         let build = (|| -> Result<(File, Head, Vec<Record<T>>)> {
             // Write the complete generation to a sibling temporary file, then
             // publish it with rename so a crash cannot leave a partial journal
@@ -345,6 +346,7 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
                 .sync_all()
                 .context("sync compacted revocation journal")?;
             fs::rename(&temporary, next_path).context("publish compacted revocation journal")?;
+            published = true;
             local_file::sync_parent(next_path)?;
             Ok((next_file, next_head, next_records))
         })();
@@ -357,7 +359,11 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
             }
             Err(error) => {
                 drop(fs::remove_file(&temporary));
-                drop(fs::remove_file(next_path));
+                // After rename the generation is published. Deleting it would
+                // destroy a complete journal that recovery may already select.
+                if !published {
+                    drop(fs::remove_file(next_path));
+                }
                 Err(error)
             }
         }
