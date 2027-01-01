@@ -26,8 +26,15 @@ class IsolatedWrite(unittest.TestCase):
         self.live = copy.deepcopy(self.pod)
         self.live["metadata"]["uid"] = "observed"
         self.live["spec"]["nodeName"] = NODE
-        self.live["status"] = {"phase": "Succeeded", "containerStatuses": [{
-            "name": "pilot", "imageID": IMAGE, "restartCount": 0, "state": {"terminated": {"exitCode": 0}}}]}
+        self.live["status"] = {
+            "phase": "Succeeded",
+            "initContainerStatuses": [{
+                "name": "stage-scratch", "imageID": IMAGE, "restartCount": 0,
+                "state": {"terminated": {"exitCode": 0}}}],
+            "containerStatuses": [{
+                "name": "pilot", "imageID": IMAGE, "restartCount": 0,
+                "state": {"terminated": {"exitCode": 0}}}],
+        }
         self.review = SimpleNamespace(reports=[{"claim": "RC-2"}, {"claim": "RC-3"}],
                                       publication={"claim": "RC-8", "scope": "rehearsal", "accepted": False},
                                       build={"service_image": "service"}, candidate={"commit": "a" * 40},
@@ -46,6 +53,11 @@ class IsolatedWrite(unittest.TestCase):
         self.assertIs(spec["automountServiceAccountToken"], False)
         self.assertEqual(spec["restartPolicy"], "Never")
         self.assertEqual(spec["volumes"], [{"name": "scratch", "emptyDir": {"sizeLimit": "512Mi"}}])
+        self.assertEqual([c["name"] for c in spec["initContainers"]], ["stage-scratch"])
+        self.assertEqual(spec["initContainers"][0]["args"], ["stage-runtime", "--mkdir", "0700:/work/private"])
+        self.assertEqual(spec["initContainers"][0]["securityContext"]["capabilities"], {"drop": ["ALL"]})
+        self.assertEqual(spec["containers"][0]["volumeMounts"],
+                         [{"name": "scratch", "mountPath": "/tmp", "subPath": "private"}])
         self.assertEqual(spec["containers"][0]["securityContext"]["capabilities"], {"drop": ["ALL"]})
         for ref, digest in ((IMAGE.split("@")[0] + ":latest", PIN), (IMAGE, "x")):
             with self.assertRaises(RuntimeError):
@@ -56,6 +68,9 @@ class IsolatedWrite(unittest.TestCase):
         for path, value in (
             (("metadata", "uid"), "replacement"), (("spec", "hostNetwork"), True),
             (("spec", "nodeName"), "different"), (("spec", "containers", 0, "args"), []),
+            (("spec", "initContainers", 0, "args"), []),
+            (("spec", "initContainers", 0, "restartPolicy"), "Always"),
+            (("spec", "initContainers", 0, "env"), [{"name": "X", "value": "1"}]),
             (("spec", "containers", 0, "envFrom"), [{}]), (("spec", "securityContext", "runAsUser"), 0),
             (("spec", "containers", 0, "securityContext", "privileged"), True),
             (("spec", "containers", 0, "securityContext", "runAsUser"), 1001),
@@ -63,6 +78,8 @@ class IsolatedWrite(unittest.TestCase):
             (("spec", "containers", 0, "lifecycle"), {"postStart": {"exec": {"command": ["other"]}}}),
             (("spec", "enableServiceLinks"), True),
             (("spec", "automountServiceAccountToken"), True), (("status", "phase"), "Running"),
+            (("status", "initContainerStatuses", 0, "imageID"), "other"),
+            (("status", "initContainerStatuses", 0, "restartCount"), 1),
             (("status", "containerStatuses", 0, "imageID"), "other"),
             (("status", "containerStatuses", 0, "state", "terminated", "exitCode"), False),
             (("status", "containerStatuses", 0, "restartCount"), 1),
