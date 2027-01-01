@@ -45,6 +45,16 @@ pub(crate) struct Directory {
     ino: u64,
 }
 
+fn is_trusted_ancestor(uid: u32, gid: u32, mode: u32, euid: u32, egid: u32) -> bool {
+    let trusted_owner = uid == 0 || uid == euid;
+    let sticky_trusted = trusted_owner && (mode & 0o1000 != 0);
+    // Kubernetes fsGroup-managed volume roots (e.g. /var/lib/tatarus) are
+    // owned by root:<pod-gid> and group-writable to this pod's own gid
+    // without the sticky bit; private subdirectories underneath remain 0700.
+    let trusted_fs_group = uid == 0 && gid == egid && (mode & 0o002 == 0);
+    trusted_owner && (mode & 0o022 == 0 || sticky_trusted || trusted_fs_group)
+}
+
 fn check_spool_ancestors(path: &Path) -> Result<(), SpoolError> {
     if path.as_os_str().is_empty()
         || path
@@ -61,6 +71,7 @@ fn check_spool_ancestors(path: &Path) -> Result<(), SpoolError> {
             .join(path)
     };
     let euid = rustix::process::geteuid().as_raw();
+    let egid = rustix::process::getegid().as_raw();
     for ancestor in absolute.ancestors().skip(1) {
         if ancestor.as_os_str().is_empty() {
             continue;
@@ -70,9 +81,7 @@ fn check_spool_ancestors(path: &Path) -> Result<(), SpoolError> {
         if !anc_meta.is_dir() {
             return Err(SpoolError::NotPlain);
         }
-        let trusted_owner = anc_meta.uid() == 0 || anc_meta.uid() == euid;
-        let sticky_trusted = trusted_owner && (anc_meta.mode() & 0o1000 != 0);
-        if !trusted_owner || (anc_meta.mode() & 0o022 != 0 && !sticky_trusted) {
+        if !is_trusted_ancestor(anc_meta.uid(), anc_meta.gid(), anc_meta.mode(), euid, egid) {
             return Err(SpoolError::InsecurePermissions);
         }
     }
@@ -1062,5 +1071,19 @@ mod tests {
         std::fs::create_dir(&spool_path).unwrap();
         std::fs::set_permissions(&spool_path, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(matches!(dir.sync(), Err(SpoolError::InsecurePermissions)));
+    }
+
+    #[test]
+    fn ancestor_allows_root_fs_group_and_refuses_shared_or_world_writable() {
+        let (euid, egid, other) = (10001, 10001, 10002);
+        assert!(super::is_trusted_ancestor(0, 0, 0o755, euid, egid));
+        assert!(super::is_trusted_ancestor(0, 0, 0o1777, euid, egid));
+        assert!(super::is_trusted_ancestor(0, egid, 0o2775, euid, egid));
+        assert!(super::is_trusted_ancestor(0, egid, 0o2770, euid, egid));
+        assert!(super::is_trusted_ancestor(0, egid, 0o775, euid, egid));
+        assert!(!super::is_trusted_ancestor(euid, egid, 0o770, euid, egid));
+        assert!(!super::is_trusted_ancestor(0, other, 0o2775, euid, egid));
+        assert!(!super::is_trusted_ancestor(0, egid, 0o777, euid, egid));
+        assert!(!super::is_trusted_ancestor(other, egid, 0o755, euid, egid));
     }
 }
