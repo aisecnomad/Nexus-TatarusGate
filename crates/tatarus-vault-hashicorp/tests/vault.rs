@@ -613,14 +613,11 @@ fn the_deadline_holds_and_a_late_answer_is_not_used() {
     assert_eq!(fake.reads(), reads);
 
     // Vault issues a value and answers after the deadline. The answer is
-    // not used: the read is a timeout, the lease is revoked, and the next
-    // read gets another value.
+    // not used: the read is a timeout, the authenticated revoke ends the
+    // issued lease on the server, and the next read gets another value.
     let issued = fake.issued().len();
-    let revokes_before = fake
-        .seen()
-        .iter()
-        .filter(|seen| seen.method == Method::PUT && seen.path == "/v1/sys/leases/revoke")
-        .count();
+    let live_before = fake.live_leases();
+    let revoked_before = fake.revoked_leases().len();
     fake.next(Script::Late(Duration::from_millis(400)));
     assert_eq!(refusal(fetch(&mut vault)), VaultError::Timeout);
     std::thread::sleep(Duration::from_millis(800));
@@ -630,15 +627,33 @@ fn the_deadline_holds_and_a_late_answer_is_not_used() {
         Some(1),
         "the late value was not issued"
     );
-    let revokes_after = fake
-        .seen()
-        .iter()
-        .filter(|seen| seen.method == Method::PUT && seen.path == "/v1/sys/leases/revoke")
-        .count();
-    assert!(
-        revokes_after > revokes_before,
-        "a credential issued after the deadline must be revoked"
+    let revoked_after = fake.revoked_leases();
+    assert_eq!(
+        revoked_after.len().checked_sub(revoked_before),
+        Some(1),
+        "a credential issued after the deadline must be revoked with an authenticated Vault token"
     );
+    assert_eq!(
+        fake.live_leases(),
+        live_before,
+        "revoked late lease must not remain live"
+    );
+
+    // Without `update` on `sys/leases/revoke`, the server rejects the cleanup
+    // with 403 and the late lease stays live until its TTL; re-allowing the
+    // path restores synchronous cleanup on the next late lease.
+    fake.deny("sys/leases/revoke");
+    fake.next(Script::Late(Duration::from_millis(400)));
+    assert_eq!(refusal(fetch(&mut vault)), VaultError::Timeout);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(
+        fake.revoked_leases().len(),
+        revoked_after.len(),
+        "denied sys/leases/revoke policy must refuse cleanup"
+    );
+    assert_eq!(fake.live_leases().len(), live_before.len() + 1);
+    fake.allow("sys/leases/revoke");
+
     let reply = settled(&mut vault).unwrap();
     assert!(&reply.secret != late.last().unwrap());
 }
@@ -1700,4 +1715,67 @@ fn a_configuration_is_checked_before_anything_starts() {
         Err(HashiCorpError::Config(ConfigError::Server)) => {}
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn a_leased_reply_whose_credential_field_is_rejected_still_revokes_its_lease() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    vault.probe(PROBE).unwrap();
+
+    // Vault answers with a valid lease ID and positive duration, but without
+    // the configured `password` field. The adapter rejects the credential and
+    // immediately revokes the leaked lease.
+    fake.next(Script::Answer {
+        status: 200,
+        body: br#"{"request_id":"r-bad","lease_id":"database/creds/billing/missing-pw-1","renewable":true,"lease_duration":120,"data":{"username":"v-cert-only"},"wrap_info":null,"warnings":null,"auth":null,"mount_type":"database"}"#.to_vec(),
+    });
+    assert_eq!(
+        refusal(fetch(&mut vault)),
+        VaultError::NonCompliantCredential(CredentialError::InvalidSecretValue)
+    );
+    assert!(
+        fake.revoked_leases()
+            .contains(&"database/creds/billing/missing-pw-1".to_owned()),
+        "rejected leased reply must still revoke its issued lease"
+    );
+    assert!(
+        !fake
+            .live_leases()
+            .contains("database/creds/billing/missing-pw-1"),
+        "rejected lease must not remain live"
+    );
+}
+
+#[test]
+fn a_late_lease_crossing_into_the_tokens_final_tenth_is_still_revoked() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    // 2-second token: `usable_until` is 1.8 s (90%), actual `expires_at` is 2.0 s.
+    // Block replacement logins with an outage (503) so the original token stays
+    // in hand without triggering a login refusal.
+    fake.token_life(2);
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    vault.probe(PROBE).unwrap();
+    // Prime mount discovery while the token is fresh.
+    settled(&mut vault).unwrap();
+    fake.login_status(Some(503));
+
+    // Wait until ~1.55 s into the 2.0 s token life: still < 1.8 s (`usable`
+    // is true when the read starts), and a 350 ms late reply arrives at ~1.90 s
+    // (past `usable_until` 1.8 s, but before `expires_at` 2.0 s).
+    std::thread::sleep(Duration::from_millis(1_550));
+    let revoked_before = fake.revoked_leases().len();
+    fake.next(Script::Late(Duration::from_millis(350)));
+    assert_eq!(
+        refusal(vault.fetch_short_lived_credential(&reference(), Duration::from_millis(100))),
+        VaultError::Timeout
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        fake.revoked_leases().len().checked_sub(revoked_before),
+        Some(1),
+        "still-unexpired token past its 90% read cutoff must still revoke the late lease"
+    );
 }

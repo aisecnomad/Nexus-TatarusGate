@@ -127,8 +127,8 @@ use zeroize::Zeroizing;
 
 use crate::config::{ConfigError, HashiCorpConfig, LoginRequest, Secret, Table, validate};
 use crate::reply::{
-    Lease, Login, MAX_REPLY_BYTES, Mount, forbidden, lease_id_is_revocable, read_lease, read_login,
-    read_mount,
+    Lease, Login, MAX_REPLY_BYTES, Mount, RejectedLease, forbidden, lease_id_is_revocable,
+    read_lease_or_reject, read_login, read_mount,
 };
 
 /// The longest a [probe](HashiCorpVault::probe) may take.
@@ -501,8 +501,16 @@ impl ExternalVaultPort for HashiCorpVault {
                 .get(secret_ref)
                 .ok_or(VaultError::SecretNotFound)?,
         );
-        let result = self.fetch(&secret, deadline, started);
-        self.refusals.at_handoff(&secret.request_path, result)
+        let (reply, keep) = self
+            .refusals
+            .at_handoff(&secret.request_path, self.fetch(&secret, deadline, started))?;
+        // Accept only once `at_handoff` confirms no background refusal settled
+        // meanwhile. A worker that already closed `kept` revokes the lease,
+        // and this read must not release it.
+        if keep.try_send(()).is_err() {
+            return Err(VaultError::Timeout);
+        }
+        Ok(reply)
     }
 }
 
@@ -512,7 +520,7 @@ impl HashiCorpVault {
         secret: &Arc<Secret>,
         deadline: Duration,
         started: std::time::Instant,
-    ) -> Result<RawVaultReply, VaultError> {
+    ) -> Result<(RawVaultReply, tokio::sync::mpsc::Sender<()>), VaultError> {
         // The caller's deadline, and never more than the broker's own.
         let timeout = deadline.min(VAULT_DEADLINE);
         if timeout.is_zero() {
@@ -563,20 +571,18 @@ impl HashiCorpVault {
                 return Err(error);
             }
         };
-        // Accept only once the reply is the one being returned. A worker that
-        // already gave up revokes the lease, and this read must not release it.
-        if keep.try_send(()).is_err() {
-            return Err(VaultError::Timeout);
-        }
-        Ok(RawVaultReply {
-            header_name: secret.header_name.clone(),
-            header_prefix: secret.header_prefix.clone(),
-            // Moved, not copied: the reply zeroizes it when it is dropped.
-            secret: std::mem::take(&mut *value),
-            kind: secret.kind,
-            expires_at,
-            elapsed,
-        })
+        Ok((
+            RawVaultReply {
+                header_name: secret.header_name.clone(),
+                header_prefix: secret.header_prefix.clone(),
+                // Moved, not copied: the reply zeroizes it when it is dropped.
+                secret: std::mem::take(&mut *value),
+                kind: secret.kind,
+                expires_at,
+                elapsed,
+            },
+            keep,
+        ))
     }
 }
 
@@ -921,6 +927,10 @@ impl Token {
         self.usable_until.is_none_or(|until| now < until)
     }
 
+    fn not_expired(&self, now: Instant) -> bool {
+        self.expires_at.is_none_or(|expires_at| now < expires_at)
+    }
+
     /// The longest a lease read now with this token can last.
     fn life_left(&self, now: Instant) -> Option<Duration> {
         self.expires_at
@@ -1014,7 +1024,13 @@ impl Worker {
                     } else {
                         let acknowledged = tokio::time::timeout(KEEP_BUDGET, kept.recv()).await;
                         if !matches!(acknowledged, Ok(Some(()))) {
-                            self.revoke_undelivered(id).await;
+                            // Close the channel first so a paused caller cannot
+                            // enqueue an acknowledgment while the lease is being
+                            // revoked, and drain any acknowledgment already sent.
+                            kept.close();
+                            if kept.try_recv().is_err() {
+                                self.revoke_undelivered(id).await;
+                            }
                         }
                     }
                 }
@@ -1256,7 +1272,7 @@ impl Worker {
         outcome
     }
 
-    /// Revokes `lease_id` with the token in hand. A missing or unusable
+    /// Revokes `lease_id` with the token in hand. A missing or expired
     /// token is ignored: the caller already failed the read, and this only
     /// shortens a credential that was not delivered.
     async fn revoke_undelivered(&mut self, lease_id: Zeroizing<String>) {
@@ -1266,7 +1282,7 @@ impl Worker {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        if !session.token.usable(Instant::now()) {
+        if !session.token.not_expired(Instant::now()) {
             return;
         }
         let token = session.token.clone();
@@ -1387,7 +1403,15 @@ impl Worker {
                     .map_err(Refusal::Error)
             })
             .await??;
-        let mut lease = read_lease(&body, &secret.field, &secret.engine).map_err(Refusal::Error)?;
+        let mut lease = match read_lease_or_reject(&body, &secret.field, &secret.engine) {
+            Ok(lease) => lease,
+            Err(RejectedLease { error, lease_id }) => {
+                if let Some(id) = lease_id {
+                    self.revoke_undelivered(id).await;
+                }
+                return Err(Refusal::Error(error));
+            }
+        };
         if let Some(life_left) = life_left {
             lease.duration = lease.duration.min(life_left);
         }
