@@ -73,6 +73,14 @@ CI validates the committed recommendation on every PR. It cannot change or prove
    strict Verified CI. Keep the bypass list empty.
    Apply only these two review changes in the live settings once the rehearsal passes.
    Do not replace the live ruleset with a static copy or lower a stronger review count.
+   The rehearsal passed on 1 January 2027 in the public staging repository
+   [`aisecnomad/tatarusgate-gate-rehearsal`](https://github.com/aisecnomad/tatarusgate-gate-rehearsal)
+   (public because repository rulesets require a paid plan on private repositories):
+   ruleset 31044639 mirrored the recommended review rules, an unapproved pull
+   request was refused with HTTP 405 ("New changes require approval from
+   someone other than the last pusher") and `REVIEW_REQUIRED`, and a direct
+   push to `main` was declined with a rule violation. The staging repository
+   and its blocked pull request are kept as evidence.
 3. Follow the [maintainer procedure](../how-to/add-a-maintainer.md) to
    check current access and enforcement. Obtain a fresh export with an
    identity that can read the direct collaborator list and bypass list. In a
