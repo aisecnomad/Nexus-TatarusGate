@@ -151,6 +151,18 @@ impl CallWorkerPool {
     }
 
     fn execute(&self, job: CallJob) -> std::io::Result<()> {
+        self.execute_with_spawner(job, |inner, initial| {
+            std::thread::Builder::new()
+                .name("tatarus-call".to_owned())
+                .spawn(move || call_worker_loop(&inner, initial))
+                .map(drop)
+        })
+    }
+
+    fn execute_with_spawner<F>(&self, job: CallJob, spawn: F) -> std::io::Result<()>
+    where
+        F: FnOnce(Arc<PoolInner>, CallJob) -> std::io::Result<()>,
+    {
         if self.inner.max_workers == 0 {
             return Err(std::io::Error::other(
                 "worker pool configured with zero workers",
@@ -186,14 +198,25 @@ impl CallWorkerPool {
             return Err(std::io::Error::other("missing initial worker job"));
         };
         let inner = Arc::clone(&self.inner);
-        let spawned = std::thread::Builder::new()
-            .name("tatarus-call".to_owned())
-            .spawn(move || call_worker_loop(&inner, initial));
-        if let Err(err) = spawned {
-            if let Ok(mut state) = self.inner.state.lock() {
+        if let Err(err) = spawn(inner, initial) {
+            // A spawn can fail after another caller has already queued work
+            // against the worker this attempt reserved. If no worker remains,
+            // drop that queued work so its callers observe a closed reply
+            // instead of waiting forever.
+            let orphaned = if let Ok(mut state) = self.inner.state.lock() {
                 state.alive = state.alive.saturating_sub(1);
                 state.active_jobs = state.active_jobs.saturating_sub(1);
-            }
+                if state.alive == 0 {
+                    let drained: Vec<CallJob> = state.queue.drain(..).collect();
+                    state.active_jobs = state.active_jobs.saturating_sub(drained.len());
+                    drained
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            drop(orphaned);
             return Err(err);
         }
         Ok(())
@@ -1472,6 +1495,7 @@ impl<G: Gateway> Stream<G> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::mpsc::sync_channel;
     use std::thread::ThreadId;
     use std::time::Duration;
@@ -1549,5 +1573,52 @@ mod tests {
             .is_ok()
         );
         assert_eq!(after_rx.recv_timeout(Duration::from_secs(2)), Ok(true));
+
+        // 4. If the only worker fails to spawn, work queued against that
+        //    reservation is dropped instead of left waiting for a worker.
+        let failing_pool = Arc::new(CallWorkerPool::new(1));
+        let (entered_tx, entered_rx) = sync_channel::<()>(1);
+        let (release_tx, release_rx) = sync_channel::<()>(1);
+        let spawn_pool = Arc::clone(&failing_pool);
+        let spawn_thread = std::thread::spawn(move || {
+            spawn_pool.execute_with_spawner(Box::new(|| {}), move |_inner, _job| {
+                entered_tx.send(()).expect("spawn attempt starts");
+                release_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("spawn attempt is released");
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated spawn failure",
+                ))
+            })
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first spawn is in flight");
+
+        let (queued_tx, queued_rx) = sync_channel::<()>(1);
+        assert!(
+            failing_pool
+                .execute(Box::new(move || {
+                    queued_tx
+                        .send(())
+                        .expect("queued job runs only if a worker starts");
+                }))
+                .is_ok()
+        );
+        release_tx.send(()).expect("release the failed spawn");
+        let spawn_err = spawn_thread
+            .join()
+            .expect("spawn thread joins")
+            .expect_err("spawn failure is returned");
+        assert_eq!(spawn_err.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(
+            queued_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "queued work must not run after the only worker fails to spawn"
+        );
+        let state = failing_pool.inner.state.lock().expect("pool lock");
+        assert_eq!(state.alive, 0);
+        assert_eq!(state.active_jobs, 0);
+        assert!(state.queue.is_empty());
     }
 }
