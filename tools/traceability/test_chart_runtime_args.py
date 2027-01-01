@@ -114,6 +114,7 @@ class ExpectedRuntimeArgs(unittest.TestCase):
              "securitySidecars": {"enabled": True, "ledgerConfigMap": "audit-config",
                                   "ledgerSecret": "audit-secret", "ledgerDataClaim": "audit-data",
                                   "ledgerHeadClaim": "audit-head"}},
+            {"processor": {"keylessEgressBinding": True}},
         )
         for variant in variants:
             with self.subTest(variant=variant):
