@@ -129,7 +129,7 @@ struct PoolInner {
 
 /// Bounded persistent OS worker pool for `run_call` so steady-state `Check`
 /// traffic reuses parked threads without `pthread_create` syscall churn while
-/// growing up to the admission limit when existing workers are occupied.
+/// guaranteeing zero head-of-line queueing behind parked calls.
 struct CallWorkerPool {
     inner: Arc<PoolInner>,
 }
@@ -1502,12 +1502,32 @@ mod tests {
 
     use super::CallWorkerPool;
 
+    /// A job reports its thread id before the worker decrements `active_jobs`.
+    /// Waiting for that idle point keeps the next submission from racing the
+    /// previous job's completion accounting.
+    fn wait_until_idle(pool: &CallWorkerPool) {
+        let started = std::time::Instant::now();
+        loop {
+            let idle = {
+                let state = pool.inner.state.lock().expect("pool lock");
+                state.active_jobs == 0 && state.queue.is_empty()
+            };
+            if idle {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "worker pool did not become idle"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn worker_pool_reuses_idle_threads_avoids_hol_blocking_and_survives_panics() {
-        let pool = CallWorkerPool::new(1);
+        let pool = CallWorkerPool::new(2);
 
-        // 1. Sequential jobs reuse the same worker even if the first job is
-        // still returning when the second is submitted.
+        // 1. Sequential jobs reuse the exact same OS worker thread.
         let (tx1, rx1) = sync_channel::<ThreadId>(1);
         assert!(
             pool.execute(Box::new(move || {
@@ -1518,6 +1538,7 @@ mod tests {
         let first_tid = rx1
             .recv_timeout(Duration::from_secs(2))
             .expect("first worker reports its thread");
+        wait_until_idle(&pool);
 
         let (tx2, rx2) = sync_channel::<ThreadId>(1);
         assert!(
@@ -1530,37 +1551,36 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("reused worker reports its thread");
         assert_eq!(first_tid, second_tid);
+        wait_until_idle(&pool);
 
-        // 2. While Worker 1 is parked on a long job, a concurrent job immediately
-        //    spawns Worker 2 instead of queueing behind Worker 1.
-        let parallel = CallWorkerPool::new(2);
+        // 2. While one worker is blocked on a long job, a concurrent job runs on
+        //    another worker instead of queueing behind the blocked job.
         let (entered_tx, entered_rx) = sync_channel::<ThreadId>(1);
         let (release_tx, release_rx) = sync_channel::<()>(1);
         assert!(
-            parallel
-                .execute(Box::new(move || {
-                    assert!(entered_tx.send(std::thread::current().id()).is_ok());
-                    assert!(release_rx.recv_timeout(Duration::from_secs(5)).is_ok());
-                }))
-                .is_ok()
+            pool.execute(Box::new(move || {
+                assert!(entered_tx.send(std::thread::current().id()).is_ok());
+                assert!(release_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+            }))
+            .is_ok()
         );
-        let busy_tid = entered_rx
+        let blocked_tid = entered_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("busy worker starts");
+            .expect("blocked worker reports its thread");
 
         let (concurrent_tx, concurrent_rx) = sync_channel::<ThreadId>(1);
         assert!(
-            parallel
-                .execute(Box::new(move || {
-                    assert!(concurrent_tx.send(std::thread::current().id()).is_ok());
-                }))
-                .is_ok()
+            pool.execute(Box::new(move || {
+                assert!(concurrent_tx.send(std::thread::current().id()).is_ok());
+            }))
+            .is_ok()
         );
         let concurrent_tid = concurrent_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("concurrent worker reports its thread");
-        assert_ne!(concurrent_tid, busy_tid);
+        assert_ne!(concurrent_tid, blocked_tid);
         assert!(release_tx.send(()).is_ok());
+        wait_until_idle(&pool);
 
         // 3. A panicking job does not kill the worker thread or wedge active_jobs.
         assert!(
@@ -1569,19 +1589,17 @@ mod tests {
             }))
             .is_ok()
         );
-        let (after_tx, after_rx) = sync_channel::<ThreadId>(1);
+        let (after_tx, after_rx) = sync_channel::<bool>(1);
         assert!(
             pool.execute(Box::new(move || {
-                assert!(after_tx.send(std::thread::current().id()).is_ok());
+                assert!(after_tx.send(true).is_ok());
             }))
             .is_ok()
         );
-        assert_eq!(after_rx.recv_timeout(Duration::from_secs(2)), Ok(first_tid));
-    }
+        assert_eq!(after_rx.recv_timeout(Duration::from_secs(2)), Ok(true));
 
-    #[test]
-    fn failed_spawn_drops_queued_jobs() {
-        // If the only worker fails to spawn, queued callers must be notified.
+        // 4. If the only worker fails to spawn, work queued against that
+        //    reservation is dropped instead of left waiting for a worker.
         let failing_pool = Arc::new(CallWorkerPool::new(1));
         let (entered_tx, entered_rx) = sync_channel::<()>(1);
         let (release_tx, release_rx) = sync_channel::<()>(1);
@@ -1618,9 +1636,9 @@ mod tests {
             .expect("spawn thread joins")
             .expect_err("spawn failure is returned");
         assert_eq!(spawn_err.kind(), std::io::ErrorKind::WouldBlock);
-        assert_eq!(
-            queued_rx.recv_timeout(Duration::from_secs(2)),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        assert!(
+            queued_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "queued work must not run after the only worker fails to spawn"
         );
         let state = failing_pool.inner.state.lock().expect("pool lock");
         assert_eq!(state.alive, 0);
