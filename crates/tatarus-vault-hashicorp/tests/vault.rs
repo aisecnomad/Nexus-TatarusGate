@@ -1204,6 +1204,32 @@ fn a_withdrawal_stands_while_the_login_it_started_goes_on() {
 }
 
 #[test]
+fn a_403_blocks_the_model_cache_while_a_retry_drains_a_late_lease() {
+    let world = World::new();
+    let fake = FakeVault::start(&world);
+    let mut vault = world.vault_at(fake.address, vec![billing()]);
+    vault.probe(PROBE).unwrap();
+    let mut broker = VaultBroker::default();
+    assert_eq!(
+        served(released(&mut broker, &mut vault, RouteKind::ModelProvider)),
+        Ok(false)
+    );
+    let prior = fake.live_leases();
+    fake.next(Script::status(403, r#"{"errors":["permission denied"]}"#));
+    fake.next(Script::Late(Duration::from_millis(350)));
+    assert_eq!(
+        served(on_model_route(&mut broker, &mut vault)),
+        Err(VaultError::SecretNotFound)
+    );
+    let deadline = Instant::now() + PROBE;
+    while fake.revoked_leases().is_empty() {
+        assert!(Instant::now() < deadline, "late retry was not revoked");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fake.live_leases(), prior);
+}
+
+#[test]
 fn after_a_refused_login_one_that_has_not_ended_is_not_an_outage() {
     let world = World::new();
     let fake = FakeVault::start(&world);
@@ -1724,22 +1750,28 @@ fn a_leased_reply_whose_credential_field_is_rejected_still_revokes_its_lease() {
     let mut vault = world.vault_at(fake.address, vec![billing()]);
     vault.probe(PROBE).unwrap();
 
-    // Vault answers with a valid lease ID and positive duration, but without
-    // the configured `password` field. The adapter rejects the credential and
-    // immediately revokes the leaked lease.
+    // Warm up the mount and block cleanup. The rejection must still reach
+    // the caller before its shorter deadline, preventing a cache fallback.
+    settled(&mut vault).unwrap();
+    let release = fake.hold_next_revoke();
     fake.next(Script::Answer {
         status: 200,
         body: br#"{"request_id":"r-bad","lease_id":"database/creds/billing/missing-pw-1","renewable":true,"lease_duration":120,"data":{"username":"v-cert-only"},"wrap_info":null,"warnings":null,"auth":null,"mount_type":"database"}"#.to_vec(),
     });
     assert_eq!(
-        refusal(fetch(&mut vault)),
+        refusal(vault.fetch_short_lived_credential(&reference(), Duration::from_millis(150))),
         VaultError::NonCompliantCredential(CredentialError::InvalidSecretValue)
     );
-    assert!(
-        fake.revoked_leases()
-            .contains(&"database/creds/billing/missing-pw-1".to_owned()),
-        "rejected leased reply must still revoke its issued lease"
-    );
+    release.send(()).unwrap();
+    let deadline = Instant::now() + PROBE;
+    while !fake
+        .revoked_leases()
+        .iter()
+        .any(|id| id == "database/creds/billing/missing-pw-1")
+    {
+        assert!(Instant::now() < deadline, "rejected lease was not revoked");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(
         !fake
             .live_leases()

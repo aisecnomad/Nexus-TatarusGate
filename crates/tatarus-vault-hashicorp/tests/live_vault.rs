@@ -830,47 +830,38 @@ fn live_a_database_credential_ends_with_the_token_that_read_it() {
 #[test]
 #[ignore = "needs TATARUS_VAULT_BIN, TATARUS_VAULT_POSTGRES_URL and psql"]
 fn live_gateway_policy_allows_revoking_an_undelivered_database_lease() {
-    let (url, host, port) = postgres();
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Advance the credential clock at handoff. AlreadyExpired is possible
+    // only after the adapter receives a valid, issued database credential.
+    // A short network timeout could pass without ever asking for a lease.
+    #[derive(Debug)]
+    struct ExpireAtHandoff(AtomicBool);
+    impl Clock for ExpireAtHandoff {
+        fn now(&self) -> UnixMillis {
+            if self.0.swap(true, Ordering::SeqCst) {
+                T0.plus(Duration::from_secs(600))
+            } else {
+                T0
+            }
+        }
+    }
+    let (url, _, _) = postgres();
     let world = World::new();
     let vault = LiveVault::start(&world);
     vault.configure();
     vault.configure_database(&url);
     let before = vault_roles(&url);
-
-    let mut adapter = vault.adapter(&world, &gateway(), vec![billing()], manual());
+    let clock = Arc::new(ExpireAtHandoff(AtomicBool::new(false)));
+    let mut adapter = vault.adapter(&world, &gateway(), vec![billing()], clock);
     adapter.probe(Duration::from_secs(5)).unwrap();
-
-    // A short deadline that expires while Vault is issuing a real PostgreSQL
-    // role causes the adapter to revoke the undelivered lease synchronously
-    // with its own token (requiring `update` on `sys/leases/revoke`).
-    let mut timed_out = false;
-    for micros in [100, 500, 1_000, 2_000, 5_000] {
-        match adapter.fetch_short_lived_credential(&reference(), Duration::from_micros(micros)) {
-            Err(VaultError::Timeout) => {
-                timed_out = true;
-                break;
-            }
-            Ok(reply) => {
-                let made: Vec<String> = vault_roles(&url)
-                    .into_iter()
-                    .filter(|role| !before.contains(role))
-                    .collect();
-                for role in made {
-                    assert!(logs_in(&host, &port, &role, &reply.secret));
-                }
-                vault.cli(&[
-                    "lease",
-                    "revoke",
-                    "-sync",
-                    "-prefix",
-                    "database/creds/billing",
-                ]);
-            }
-            Err(other) => panic!("unexpected vault error during timeout test: {other:?}"),
-        }
-    }
-    assert!(timed_out, "expected at least one short-deadline timeout");
-    // Allow the background cleanup request inside the adapter actor to finish.
+    assert!(matches!(
+        adapter.fetch_short_lived_credential(&reference(), VAULT_DEADLINE),
+        Err(VaultError::NonCompliantCredential(
+            CredentialError::AlreadyExpired
+        ))
+    ));
+    // The worker must revoke that role with its own gateway token.
     let settle_by = Instant::now() + Duration::from_secs(5);
     while vault_roles(&url).iter().any(|role| !before.contains(role)) {
         assert!(

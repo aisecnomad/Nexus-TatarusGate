@@ -266,6 +266,7 @@ struct State {
     live_leases: Mutex<BTreeSet<String>>,
     /// Lease IDs synchronously revoked via `PUT /v1/sys/leases/revoke`.
     revoked_leases: Mutex<Vec<String>>,
+    revoke_gate: Mutex<Option<oneshot::Receiver<()>>>,
     counter: AtomicU64,
 }
 
@@ -311,6 +312,7 @@ impl FakeVault {
             issued: Mutex::new(Vec::new()),
             live_leases: Mutex::new(BTreeSet::new()),
             revoked_leases: Mutex::new(Vec::new()),
+            revoke_gate: Mutex::new(None),
             counter: AtomicU64::new(0),
         });
         let (stop, stopped) = oneshot::channel::<()>();
@@ -494,6 +496,13 @@ impl FakeVault {
             .map(|(_, value)| value.clone())
     }
 
+    /// Hold one revoke until the caller has observed the read refusal.
+    pub(crate) fn hold_next_revoke(&self) -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::channel();
+        *self.state.revoke_gate.lock().unwrap() = Some(rx);
+        tx
+    }
+
     /// Currently unrevoked lease IDs issued by this stand-in.
     pub(crate) fn live_leases(&self) -> BTreeSet<String> {
         self.state.live_leases.lock().unwrap().clone()
@@ -611,6 +620,10 @@ async fn answer(
         };
         if payload.get("sync").and_then(serde_json::Value::as_bool) != Some(true) {
             return json(400, r#"{"errors":["sync must be true"]}"#);
+        }
+        let gate = state.revoke_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            drop(tokio::time::timeout(Duration::from_secs(2), gate).await);
         }
         if !state.live_leases.lock().unwrap().remove(lease_id) {
             return json(400, r#"{"errors":["unknown lease_id"]}"#);
