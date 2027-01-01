@@ -106,6 +106,123 @@ class StatedControls(unittest.TestCase):
                             for line in job_lines(workflow, "deny")))
 
 
+def configured_dependabot_directories(text):
+    """Map each configured ecosystem to its directories, using the small YAML
+    subset this repository permits in dependabot.yml."""
+    configured = {}
+    ecosystem = None
+    in_directories = False
+    for line in code_lines(text):
+        if line.startswith("  - package-ecosystem:"):
+            ecosystem = line.split(":", 1)[1].strip()
+            configured.setdefault(ecosystem, set())
+            in_directories = False
+        elif ecosystem is None:
+            continue
+        elif line.startswith("    directory:"):
+            configured[ecosystem].add(line.split(":", 1)[1].strip())
+            in_directories = False
+        elif line.startswith("    directories:"):
+            in_directories = True
+        elif in_directories and line.startswith("      - "):
+            configured[ecosystem].add(line.strip()[2:])
+        elif line.startswith("    ") and not line.startswith("      "):
+            in_directories = False
+    return configured
+
+
+def repository_directory(path):
+    relative = path.parent.relative_to(ROOT).as_posix()
+    return "/" if relative == "." else f"/{relative}"
+
+
+class DependencyUpdateCoverage(unittest.TestCase):
+    """Every locked dependency manifest must have an update path."""
+
+    @staticmethod
+    def manifests(name):
+        ignored = {".git", ".venv", "node_modules", "target"}
+        return [
+            path
+            for path in ROOT.rglob(name)
+            if not ignored.intersection(path.parts)
+        ]
+
+    def test_every_locked_manifest_directory_is_configured(self):
+        configured = configured_dependabot_directories(
+            (ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+        )
+        manifests = {
+            "pip": self.manifests("requirements.txt"),
+            "gomod": self.manifests("go.mod"),
+            "cargo": [
+                path
+                for path in self.manifests("Cargo.toml")
+                if (path.parent / "Cargo.lock").is_file()
+            ],
+            "npm": [
+                path
+                for path in self.manifests("package.json")
+                if (path.parent / "package-lock.json").is_file()
+            ],
+        }
+        for ecosystem, paths in manifests.items():
+            self.assertTrue(paths, f"expected at least one {ecosystem} manifest")
+            for manifest in paths:
+                with self.subTest(ecosystem=ecosystem, manifest=manifest):
+                    self.assertIn(
+                        repository_directory(manifest),
+                        configured.get(ecosystem, set()),
+                        "add this manifest directory to .github/dependabot.yml",
+                    )
+
+    def test_every_configured_directory_exists(self):
+        configured = configured_dependabot_directories(
+            (ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+        )
+        for ecosystem, directories in configured.items():
+            for directory in directories:
+                with self.subTest(ecosystem=ecosystem, directory=directory):
+                    path = ROOT if directory == "/" else ROOT / directory.lstrip("/")
+                    self.assertTrue(path.is_dir())
+
+
+class ReviewedAdvisoryMitigations(unittest.TestCase):
+    def test_unfixed_pillow_advisory_keeps_its_runtime_and_review_controls(self):
+        requirements = (ROOT / "sdk/python/crewai_tests/requirements.txt").read_text(
+            encoding="utf-8"
+        )
+        match = re.search(
+            r"(?m)^pillow==([^\s]+) --hash=sha256:([0-9a-f]{64})$", requirements
+        )
+        self.assertIsNotNone(match, "Pillow must stay exactly version- and hash-pinned")
+        version, digest = match.groups()
+
+        review = json.loads(
+            (ROOT / "sdk/python/crewai_tests/dependency-review.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        packages = [package for package in review["packages"] if package["name"] == "pillow"]
+        self.assertEqual(len(packages), 1)
+        package = packages[0]
+        self.assertEqual(package["version"], version)
+        self.assertEqual(package["sha256"], digest)
+        self.assertIn("GHSA-rr9w-vmjp-9cg9", package["published_advisories"])
+        self.assertIn("CVE-2026-137940", package["disposition"])
+        self.assertIn("blocks PIL.ImageMath", package["disposition"])
+
+        isolation = (ROOT / "sdk/python/crewai_tests/test_crewai.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertLess(
+            isolation.index("_IMAGE_MATH ="),
+            isolation.index("from crewai."),
+            "ImageMath must be denied before CrewAI or a transitive dependency loads it",
+        )
+        self.assertIn("sys.modules[name] = None", isolation)
+
+
 class BranchRuleset(unittest.TestCase):
     def setUp(self):
         self.ruleset = json.loads((GOVERNANCE / "recommended-ruleset.json").read_text(encoding="utf-8"))

@@ -104,15 +104,15 @@ does not satisfy the separate two-maintainer release policy.
 
 ## Repository description
 
-After the scope change lands, the owner should update the GitHub **About**
-description to match the [README](../../README.md). Proposed wording follows.
+On 1 January 2027 the owner updated the GitHub **About** description to match
+the [README](../../README.md), and verified the value through the repository
+API:
 
 > A deterministic MCP gateway for tool calls routed through Envoy.
 
-Reload the repository page and verify the public description. Record the
-date and result in the [coordination ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
-The broader Agent Control Plane remains a design goal. Editing the README
-or applying branch protection leaves the GitHub description unchanged.
+The broader Agent Control Plane remains a design goal. Editing the README or
+applying branch protection does not change this setting; a scope change must
+review the public description in the same change.
 
 ## Settings outside rulesets
 
