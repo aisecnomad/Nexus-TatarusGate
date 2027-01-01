@@ -28,10 +28,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
-use tatarus_core::{Jti, OperationId, Reason, Sha256Digest};
+use tatarus_core::{Jti, OperationId, Outcome, Reason, Sha256Digest};
 use tatarus_crypto::dsse::Envelope;
 use tatarus_trust::NodeChain;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, RwLock};
 
 use crate::framed::{FramedLog, FramedLogOptions, LogError, OpenReport};
 use crate::record::{VerifiedRecord, WalProfile, WalRecord, Writer};
@@ -193,6 +193,38 @@ impl Page {
     }
 }
 
+/// Live occupancy snapshot of the replica's in-memory indexes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexStats {
+    /// Distinct record digests held in the deduplication map.
+    pub indexed_records: usize,
+    /// Subject claims tracked for contradiction detection.
+    pub active_claims: usize,
+    /// Distinct operations tracked in the operation index.
+    pub tracked_operations: usize,
+    /// Distinct token identifiers tracked in the `jti` index.
+    pub tracked_jtis: usize,
+    /// First monotonic sequence position retained on disk.
+    pub first_position: u64,
+    /// Last durable sequence position on disk (0 when uncompacted and empty).
+    pub last_position: u64,
+}
+
+/// Result of a checkpoint-anchored [`WalStore::compact_through`] pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionReport {
+    /// Highest prefix position removed from disk and memory.
+    pub compacted_through: u64,
+    /// Number of records reclaimed by this pass.
+    pub records_removed: u64,
+    /// Number of records retained on disk after this pass.
+    pub records_retained: u64,
+    /// First monotonic sequence position now retained on disk.
+    pub first_position: u64,
+    /// Last durable sequence position on disk (unchanged by compaction).
+    pub last_position: u64,
+}
+
 /// The first statement the store took for a subject, and who signed it.
 struct Claim {
     digest: Sha256Digest,
@@ -203,12 +235,14 @@ struct Claim {
 struct Index {
     slots: HashMap<Sha256Digest, Arc<OnceCell<u64>>>,
     claims: HashMap<StatementKey, Claim>,
-    /// Every writer a claim names, once. The index is never pruned and a
-    /// replica has few writers and many statements, so a claim shares its
-    /// writer and does not hold a copy.
+    /// Every writer a claim names, once. A replica has few writers and many
+    /// statements, so a claim shares its writer and does not hold a copy.
     writers: HashSet<Arc<Writer>>,
     by_operation: HashMap<OperationId, Vec<u64>>,
     by_jti: HashMap<Jti, Vec<u64>>,
+    /// Positions that contradicted an earlier statement on open; never
+    /// dropped during compaction so forensic reconciliation still reports them.
+    conflicting_positions: HashSet<u64>,
 }
 
 /// The operation `statement` is the dispatching instance's to write, if it
@@ -283,6 +317,38 @@ impl Index {
             self.by_jti.entry(jti.clone()).or_default().push(position);
         }
     }
+
+    /// Indexes one already-decoded durable entry during recovery or compaction
+    /// rebuild. Returns `(repeated, conflicted)`.
+    fn index_existing(
+        &mut self,
+        position: u64,
+        digest: Sha256Digest,
+        statement: &Statement,
+        writer: &Writer,
+    ) -> (bool, bool) {
+        let cell = self.slots.entry(digest).or_default().clone();
+        if cell.set(position).is_ok() {
+            self.note(position, statement);
+            let key = statement.key();
+            // A store never writes either of these. A log that something else
+            // wrote to may hold them, and both statements are kept for
+            // reconciliation to report.
+            let contradicts = self
+                .claims
+                .get(&key)
+                .is_some_and(|held| held.digest != digest)
+                || self.another_instance_dispatched(statement, writer);
+            if contradicts {
+                self.conflicting_positions.insert(position);
+            }
+            let writer = self.shared(writer);
+            self.claims.entry(key).or_insert(Claim { digest, writer });
+            (false, contradicts)
+        } else {
+            (true, false)
+        }
+    }
 }
 
 /// The store of one replica. Cheap to clone: clones share the log and the
@@ -292,12 +358,14 @@ pub struct WalStore {
     pub(crate) profile: WalProfile,
     log: FramedLog,
     index: Arc<Mutex<Index>>,
+    compaction: Arc<RwLock<()>>,
     conflicts_refused: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for WalStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WalStore")
+            .field("first_position", &self.log.first_seq())
             .field("last_position", &self.log.last_seq())
             .finish_non_exhaustive()
     }
@@ -402,26 +470,13 @@ impl WalStore {
             });
             match entry {
                 Ok((record, statement, writer)) => {
-                    let digest = record.digest();
-                    let cell = index.slots.entry(digest).or_default().clone();
-                    if cell.set(position).is_ok() {
-                        index.note(position, &statement);
-                        let key = statement.key();
-                        // A store never writes either of these. A log that
-                        // something else wrote to may hold them, and both
-                        // statements are kept for reconciliation to report.
-                        let contradicts = index
-                            .claims
-                            .get(&key)
-                            .is_some_and(|held| held.digest != digest)
-                            || index.another_instance_dispatched(&statement, &writer);
-                        if contradicts {
-                            conflicting = conflicting.saturating_add(1);
-                        }
-                        let writer = index.shared(&writer);
-                        index.claims.entry(key).or_insert(Claim { digest, writer });
-                    } else {
+                    let (is_repeat, is_conflict) =
+                        index.index_existing(position, record.digest(), &statement, &writer);
+                    if is_repeat {
                         repeated = repeated.saturating_add(1);
+                    }
+                    if is_conflict {
+                        conflicting = conflicting.saturating_add(1);
                     }
                 }
                 Err(error) => failure = Some(error),
@@ -435,6 +490,7 @@ impl WalStore {
                 log,
                 profile,
                 index: Arc::new(Mutex::new(index)),
+                compaction: Arc::new(RwLock::new(())),
                 conflicts_refused: Arc::new(AtomicU64::new(0)),
             },
             StoreOpenReport {
@@ -474,6 +530,7 @@ impl WalStore {
     }
 
     async fn write_once(&self, record: &VerifiedRecord) -> Result<Appended, StoreError> {
+        let _write_guard = self.compaction.read().await;
         // The chain goes to disk beside the record, and on a restart it is
         // read back, and not judged again, to say who wrote the record. So
         // it must name the writer the record was verified for: a record can
@@ -601,16 +658,224 @@ impl WalStore {
             .unwrap_or_default()
     }
 
+    /// The first monotonic sequence position retained on disk (1 for an
+    /// uncompacted store, or `compacted_through + 1` after prefix compaction).
+    #[must_use]
+    pub fn first_position(&self) -> u64 {
+        self.log.first_seq()
+    }
+
     /// The position of the last durable record, or 0 for an empty store.
     #[must_use]
     pub fn last_position(&self) -> u64 {
         self.log.last_seq()
     }
 
+    /// Live occupancy of this replica's in-memory indexes alongside disk bounds.
+    #[must_use]
+    pub fn index_stats(&self) -> IndexStats {
+        let index = lock(&self.index);
+        IndexStats {
+            indexed_records: index.slots.len(),
+            active_claims: index.claims.len(),
+            tracked_operations: index.by_operation.len(),
+            tracked_jtis: index.by_jti.len(),
+            first_position: self.log.first_seq(),
+            last_position: self.log.last_seq(),
+        }
+    }
+
     /// Whether the log has failed a write and now refuses new records.
     #[must_use]
     pub fn is_poisoned(&self) -> bool {
         self.log.is_poisoned()
+    }
+
+    /// Reclaims resolved prefix records at or before `checkpoint_position`
+    /// while preserving exact monotonic positions for every retained record
+    /// (`W7`).
+    ///
+    /// Safety invariants enforced unconditionally:
+    /// - Never drops any record belonging to an unresolved operation (an
+    ///   `Intent` or `TaskGrant` that lacks a terminal non-`Unknown`
+    ///   `DispatchOutcome`).
+    /// - Never splits an operation across the compaction boundary (an
+    ///   operation is reclaimed only when every record naming it is at or
+    ///   before `checkpoint_position`).
+    /// - Never drops any conflicting entry (or the earlier entries of its
+    ///   operation) discovered at recovery, preserving forensic evidence for
+    ///   reconciliation.
+    /// - Never renumbers retained records or regresses `last_position()`: the
+    ///   next append after compaction always takes `last_position() + 1`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if the underlying log cannot be read or
+    /// replaced, or if a stored entry is damaged.
+    pub async fn compact_through(
+        &self,
+        checkpoint_position: u64,
+    ) -> Result<CompactionReport, StoreError> {
+        #[derive(Clone, Copy)]
+        struct OpLifecycle {
+            earliest: u64,
+            latest: u64,
+            has_open_work: bool,
+            has_terminal_outcome: bool,
+        }
+
+        let _compact_guard = self.compaction.write().await;
+        let first_position = self.log.first_seq();
+        let last_position = self.log.last_seq();
+        let retained_now = if last_position >= first_position {
+            last_position
+                .saturating_sub(first_position)
+                .saturating_add(1)
+        } else {
+            0
+        };
+        if retained_now == 0 || checkpoint_position < first_position {
+            return Ok(CompactionReport {
+                compacted_through: first_position.saturating_sub(1),
+                records_removed: 0,
+                records_retained: retained_now,
+                first_position,
+                last_position,
+            });
+        }
+
+        let conflicting_positions = lock(&self.index).conflicting_positions.clone();
+        let target_prefix = checkpoint_position.min(last_position);
+
+        struct DecodedEntry {
+            seq: u64,
+            raw: Vec<u8>,
+            digest: Sha256Digest,
+            statement: Statement,
+            writer: Writer,
+        }
+
+        let mut all_entries: Vec<DecodedEntry> = Vec::new();
+        let mut ops: HashMap<OperationId, OpLifecycle> = HashMap::new();
+        let mut cursor = first_position;
+        while cursor <= last_position {
+            let batch = self
+                .log
+                .read(cursor, MAX_PAGE_RECORDS, MAX_PAGE_BYTES)
+                .await?;
+            if batch.is_empty() {
+                return Err(StoreError::Log(LogError::Gap));
+            }
+            for entry in batch {
+                if entry.seq != cursor {
+                    return Err(StoreError::Log(LogError::Gap));
+                }
+                let (record, statement) = decode_entry(entry.seq, &entry.bytes)?;
+                let writer = record.stored_writer().ok_or(StoreError::Damaged {
+                    position: entry.seq,
+                })?;
+                if let Some(op_id) = statement.operation_id() {
+                    let is_open =
+                        matches!(statement, Statement::Intent(_) | Statement::TaskGrant(_));
+                    let is_terminal = matches!(
+                        statement,
+                        Statement::Outcome(ref outcome) if outcome.outcome != Outcome::Unknown
+                    );
+                    ops.entry(op_id.clone())
+                        .and_modify(|life| {
+                            life.earliest = life.earliest.min(entry.seq);
+                            life.latest = life.latest.max(entry.seq);
+                            life.has_open_work |= is_open;
+                            life.has_terminal_outcome |= is_terminal;
+                        })
+                        .or_insert(OpLifecycle {
+                            earliest: entry.seq,
+                            latest: entry.seq,
+                            has_open_work: is_open,
+                            has_terminal_outcome: is_terminal,
+                        });
+                }
+                all_entries.push(DecodedEntry {
+                    seq: entry.seq,
+                    raw: entry.bytes,
+                    digest: record.digest(),
+                    statement,
+                    writer,
+                });
+                cursor = cursor
+                    .checked_add(1)
+                    .ok_or(StoreError::Log(LogError::Exhausted))?;
+            }
+        }
+
+        let mut earliest_protected: Option<u64> = None;
+        let mut protect = |pos: u64| {
+            earliest_protected = Some(match earliest_protected {
+                Some(current) => current.min(pos),
+                None => pos,
+            });
+        };
+
+        for &pos in &conflicting_positions {
+            if pos >= first_position {
+                protect(pos);
+            }
+        }
+        for entry in &all_entries {
+            if conflicting_positions.contains(&entry.seq)
+                && let Some(op_id) = entry.statement.operation_id()
+                && let Some(life) = ops.get(op_id)
+            {
+                protect(life.earliest);
+            }
+        }
+        for life in ops.values() {
+            let unresolved = life.has_open_work && !life.has_terminal_outcome;
+            let spans_boundary = life.earliest <= target_prefix && life.latest > target_prefix;
+            if unresolved || spans_boundary {
+                protect(life.earliest);
+            }
+        }
+
+        let safe_prefix = match earliest_protected {
+            Some(pos) => target_prefix.min(pos.saturating_sub(1)),
+            None => target_prefix,
+        };
+        if safe_prefix < first_position {
+            return Ok(CompactionReport {
+                compacted_through: first_position.saturating_sub(1),
+                records_removed: 0,
+                records_retained: retained_now,
+                first_position,
+                last_position,
+            });
+        }
+
+        let new_first = safe_prefix
+            .checked_add(1)
+            .ok_or(StoreError::Log(LogError::Exhausted))?;
+        let mut retained_raw: Vec<Vec<u8>> = Vec::new();
+        let mut next_index = Index::default();
+        for entry in all_entries {
+            if entry.seq < new_first {
+                continue;
+            }
+            next_index.index_existing(entry.seq, entry.digest, &entry.statement, &entry.writer);
+            retained_raw.push(entry.raw);
+        }
+        let records_retained =
+            u64::try_from(retained_raw.len()).map_err(|_| StoreError::Log(LogError::Exhausted))?;
+        self.log
+            .replace_starting_at(new_first, retained_raw)
+            .await?;
+        *lock(&self.index) = next_index;
+
+        Ok(CompactionReport {
+            compacted_through: safe_prefix,
+            records_removed: new_first.saturating_sub(first_position),
+            records_retained,
+            first_position: new_first,
+            last_position,
+        })
     }
 
     /// Reads up to `limit` records with a position after `after`, in

@@ -261,6 +261,99 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
         ensure!(!self.failed, "journal requires operator recovery");
         Ok(())
     }
+
+    /// Re-signs `retained_payloads` into a brand-new, owner-private (`0600`),
+    /// exclusively locked journal at `next_path`, syncs both the file and its
+    /// parent directory, and atomically switches this writer to the new
+    /// generation.
+    ///
+    /// On any error before the final swap, the current journal and head remain
+    /// completely untouched and `next_path` is removed best-effort.
+    pub(crate) fn roll_over_into(
+        &mut self,
+        next_path: &Path,
+        retained_payloads: Vec<T>,
+    ) -> Result<(Head, Vec<Record<T>>)> {
+        use std::fs::{self, OpenOptions};
+        use std::os::unix::fs::OpenOptionsExt;
+
+        self.require_healthy()?;
+        ensure!(
+            retained_payloads.len() <= self.limit,
+            "retained records exceed journal capacity"
+        );
+        // Create exclusively (O_CREAT | O_EXCL, 0600) so we never follow a
+        // symlink or clobber an existing journal file.
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(next_path)
+            .context("create compacted revocation journal")?
+            .sync_all()
+            .context("sync empty compacted revocation journal")?;
+        local_file::sync_parent(next_path)?;
+
+        let build = (|| -> Result<(File, Head, Vec<Record<T>>)> {
+            let mut next_file = local_file::open_journal(next_path, false)?;
+            next_file
+                .try_lock()
+                .context("compacted journal already in use")?;
+            let mut next_head = Head::default();
+            let mut next_records = Vec::with_capacity(retained_payloads.len());
+            for payload in retained_payloads {
+                let sequence = next_head
+                    .sequence
+                    .checked_add(1)
+                    .context("sequence overflow")?;
+                ensure!(
+                    sequence <= MAX_SAFE_INTEGER,
+                    "sequence exceeds interoperable range"
+                );
+                let body = Body {
+                    domain: self.domain.into(),
+                    stream: self.stream.clone(),
+                    sequence,
+                    previous_hash: next_head.hash.clone(),
+                    payload,
+                };
+                let encoded = canonical(&body)?;
+                let record = Record {
+                    body,
+                    hash: sha256(&encoded),
+                    signature: hex::encode(self.key.sign(&encoded)?),
+                };
+                let mut line = canonical(&record)?;
+                line.push(b'\n');
+                ensure!(line.len() <= MAX_RECORD_BYTES, "journal record too large");
+                next_file
+                    .write_all(&line)
+                    .context("write compacted revocation journal record")?;
+                next_head = Head {
+                    sequence,
+                    hash: Some(record.hash.clone()),
+                };
+                next_records.push(record);
+            }
+            next_file
+                .sync_all()
+                .context("sync compacted revocation journal")?;
+            local_file::sync_parent(next_path)?;
+            Ok((next_file, next_head, next_records))
+        })();
+
+        match build {
+            Ok((next_file, next_head, next_records)) => {
+                let previous_head = std::mem::replace(&mut self.head, next_head);
+                self.file = next_file;
+                Ok((previous_head, next_records))
+            }
+            Err(error) => {
+                drop(fs::remove_file(next_path));
+                Err(error)
+            }
+        }
+    }
 }
 
 pub(crate) fn replay<T: Serialize + DeserializeOwned>(

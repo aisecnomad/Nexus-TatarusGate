@@ -6,17 +6,19 @@
 //! path refuses ([`crate::revocation`]). Independent WAL readers can make progress while one
 //! stalls. A gateway still needs its quorum-acknowledged operation and exact intent digest.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use tatarus_core::Clock;
+use tatarus_core::{Clock, OperationId, UnixMillis};
 use tatarus_revocation_api::{DistributionClient, ReadError};
 use tatarus_revocation_state::revocation::{StreamEvent, unix_ms};
 use tatarus_token_service::IntentFeed;
-use tatarus_wal::{MtlsTransport, ReplicaSpec};
+use tatarus_wal::{MtlsTransport, ReplicaSpec, Statement, WalRecord};
 use tokio::time::sleep;
 
+use crate::cursor::IntentCursorStore;
 use crate::revocation::ReplicaView;
 use crate::server::TokenEndpoint;
 
@@ -27,6 +29,10 @@ const RECONNECT_AFTER: Duration = Duration::from_secs(1);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(3);
 /// The longest wait for one page of Receipt WAL records.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// Safety retention window past `call_deadline` matching `tatarus-token-service` (`TS1`): 1 hour.
+const INTENT_RETENTION_MS: i64 = 3_600_000;
+/// Upper bound on live intents tracked by the pump for safe cursor computation.
+const MAX_TRACKED_LIVE_INTENTS: usize = 65_536;
 
 fn deadline(after: Duration) -> tokio::time::Instant {
     tokio::time::Instant::now()
@@ -106,6 +112,77 @@ impl RevocationFollower {
     }
 }
 
+enum PageObservation {
+    Intent {
+        position: u64,
+        operation: OperationId,
+        deadline: UnixMillis,
+    },
+    Outcome {
+        position: u64,
+        operation: OperationId,
+    },
+}
+
+#[derive(Default)]
+struct LiveIntentWindow {
+    live_intents: BTreeMap<OperationId, (u64, UnixMillis)>,
+    overflow_floor: Option<u64>,
+}
+
+impl LiveIntentWindow {
+    fn len(&self) -> usize {
+        self.live_intents.len()
+    }
+
+    fn observe_and_safe_cursor(
+        &mut self,
+        observations: &[PageObservation],
+        new_cursor: u64,
+        now: UnixMillis,
+    ) -> u64 {
+        for obs in observations {
+            match obs {
+                PageObservation::Intent {
+                    position,
+                    operation,
+                    deadline,
+                } if *position <= new_cursor => {
+                    if deadline.0.saturating_add(INTENT_RETENTION_MS) > now.0 {
+                        if self.live_intents.contains_key(operation)
+                            || self.live_intents.len() < MAX_TRACKED_LIVE_INTENTS
+                        {
+                            self.live_intents
+                                .entry(operation.clone())
+                                .or_insert((*position, *deadline));
+                        } else {
+                            self.overflow_floor = Some(match self.overflow_floor {
+                                Some(current) => current.min(*position),
+                                None => *position,
+                            });
+                        }
+                    }
+                }
+                PageObservation::Outcome {
+                    position,
+                    operation,
+                } if *position <= new_cursor => {
+                    self.live_intents.remove(operation);
+                }
+                PageObservation::Intent { .. } | PageObservation::Outcome { .. } => {}
+            }
+        }
+        self.live_intents
+            .retain(|_, (_, deadline)| deadline.0.saturating_add(INTENT_RETENTION_MS) > now.0);
+        let min_live = self.live_intents.values().map(|(pos, _)| *pos).min();
+        match (min_live, self.overflow_floor) {
+            (Some(a), Some(b)) => new_cursor.min(a.min(b).saturating_sub(1)),
+            (Some(a), None) | (None, Some(a)) => new_cursor.min(a.saturating_sub(1)),
+            (None, None) => new_cursor,
+        }
+    }
+}
+
 /// Reads dispatch intents and outcomes from a Receipt WAL replica into the service.
 pub struct IntentPump {
     transport: Arc<MtlsTransport>,
@@ -115,12 +192,15 @@ pub struct IntentPump {
     endpoint: Arc<TokenEndpoint>,
     clock: Arc<dyn Clock>,
     poll: Duration,
+    cursor_store: Option<Arc<IntentCursorStore>>,
+    live_window: LiveIntentWindow,
 }
 
 impl std::fmt::Debug for IntentPump {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IntentPump")
             .field("cursor", &self.feed.cursor())
+            .field("live_intents", &self.live_window.len())
             .finish_non_exhaustive()
     }
 }
@@ -144,7 +224,24 @@ impl IntentPump {
             endpoint,
             clock,
             poll,
+            cursor_store: None,
+            live_window: LiveIntentWindow::default(),
         }
+    }
+
+    /// Attaches a durable cursor store (`TD3`) so safe monotonic positions are
+    /// persisted strictly before the earliest live (unexpired, unresolved)
+    /// dispatch intent.
+    #[must_use]
+    pub fn with_cursor_store(mut self, store: Arc<IntentCursorStore>) -> Self {
+        self.cursor_store = Some(store);
+        self
+    }
+
+    /// Current in-memory WAL cursor of this replica's feed.
+    #[must_use]
+    pub fn cursor(&self) -> u64 {
+        self.feed.cursor()
     }
 
     /// Pulls pages until the task is dropped. A page that moved the cursor is followed at once
@@ -164,8 +261,12 @@ impl IntentPump {
         }
     }
 
-    /// Reads and applies one page. `true` when the cursor moved.
-    async fn pull_once(&mut self) -> Result<bool> {
+    /// Reads and applies one page. Returns `true` when the cursor moved.
+    ///
+    /// # Errors
+    /// Returns an error if the replica cannot be read, returns a malformed or
+    /// non-contiguous page, or applying the page fails.
+    pub async fn pull_once(&mut self) -> Result<bool> {
         ensure!(
             self.feed
                 .quorum_member()
@@ -192,13 +293,56 @@ impl IntentPump {
             ),
             "invalid receipt WAL page"
         );
+
+        let observations: Vec<PageObservation> = if self.cursor_store.is_some() {
+            page.records
+                .iter()
+                .filter_map(|wire| {
+                    let record = WalRecord::from_envelope(wire.envelope.clone()).ok()?;
+                    let statement =
+                        Statement::parse(record.kind(), &record.envelope().payload).ok()?;
+                    match statement {
+                        Statement::Intent(intent) => Some(PageObservation::Intent {
+                            position: wire.position,
+                            operation: intent.operation_id,
+                            deadline: intent.call_deadline,
+                        }),
+                        Statement::Outcome(outcome) => Some(PageObservation::Outcome {
+                            position: wire.position,
+                            operation: outcome.operation_id,
+                        }),
+                        Statement::TaskGrant(_)
+                        | Statement::Mint(_)
+                        | Statement::ApprovalUse(_)
+                        | Statement::RevocationAccepted(_) => None,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let now = self.clock.now();
         let report = self
             .endpoint
-            .apply_intent_page(&mut self.feed, page, self.clock.now())
+            .apply_intent_page(&mut self.feed, page, now)
             .context("apply a page of the receipt WAL")?;
         // IntentFeed alone advances the cursor. A full registry may have
         // stopped in the middle of this page, before the first unheld intent.
         self.observed_head = head;
+        let new_cursor = self.feed.cursor();
+        if let Some(store) = &self.cursor_store {
+            let safe_cursor =
+                self.live_window
+                    .observe_and_safe_cursor(&observations, new_cursor, now);
+            if let Err(error) = store.advance(&self.replica.identity, safe_cursor) {
+                tracing::warn!(
+                    %error,
+                    replica = %self.replica.identity,
+                    "failed to persist receipt WAL intent cursor"
+                );
+            }
+        }
         if report.records_unverified > 0 || !report.intents_refused.is_empty() {
             tracing::warn!(
                 unverified = report.records_unverified,
@@ -206,7 +350,7 @@ impl IntentPump {
                 "receipt WAL records were left behind"
             );
         }
-        Ok(self.feed.cursor() != after)
+        Ok(new_cursor != after)
     }
 }
 
@@ -236,8 +380,16 @@ fn valid_page(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::valid_page;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use tatarus_core::{OperationId, SpiffeId, UnixMillis};
+    use tempfile::TempDir;
+
+    use super::{INTENT_RETENTION_MS, LiveIntentWindow, PageObservation, valid_page};
+    use crate::cursor::IntentCursorStore;
 
     #[test]
     fn only_contiguous_bounded_pages_advance_a_replica_cursor() {
@@ -266,5 +418,71 @@ mod tests {
             0,
             [0].into_iter()
         ));
+    }
+
+    #[test]
+    fn live_window_pins_cursor_before_live_intents_and_advances_on_outcome_or_expiry() {
+        let dir = TempDir::new().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let cursor_path = dir.path().join("cursors.json");
+        let store = IntentCursorStore::open(&cursor_path).unwrap();
+        let replica = SpiffeId::parse("spiffe://corp.example/ns/tatarus/sa/wal-0").unwrap();
+
+        let now = UnixMillis(1_800_000_000_000);
+        let expired_deadline = UnixMillis(now.0 - INTENT_RETENTION_MS - 1);
+        let live_deadline = UnixMillis(now.0 + 60_000);
+        let op_old = OperationId::from_random([1; 16]);
+        let op_live_a = OperationId::from_random([2; 16]);
+        let op_live_b = OperationId::from_random([3; 16]);
+
+        let mut window = LiveIntentWindow::default();
+        // Page 1..=52: pos 10 expired intent, pos 50 live intent A, pos 52 live intent B.
+        let safe = window.observe_and_safe_cursor(
+            &[
+                PageObservation::Intent {
+                    position: 10,
+                    operation: op_old,
+                    deadline: expired_deadline,
+                },
+                PageObservation::Intent {
+                    position: 50,
+                    operation: op_live_a.clone(),
+                    deadline: live_deadline,
+                },
+                PageObservation::Intent {
+                    position: 52,
+                    operation: op_live_b,
+                    deadline: live_deadline,
+                },
+            ],
+            52,
+            now,
+        );
+        // Must pin strictly before earliest live intent (50 -> 49), skipping historical 1..=49!
+        assert_eq!(safe, 49);
+        assert_eq!(store.advance(&replica, safe).unwrap(), 49);
+
+        // Outcome for A arrives at 55: earliest live intent is now B (52 -> 51).
+        let safe = window.observe_and_safe_cursor(
+            &[PageObservation::Outcome {
+                position: 55,
+                operation: op_live_a,
+            }],
+            55,
+            now,
+        );
+        assert_eq!(safe, 51);
+        assert_eq!(store.advance(&replica, safe).unwrap(), 51);
+
+        // Once B's deadline + retention window elapses, safe cursor catches up to head 55!
+        let later = UnixMillis(live_deadline.0 + INTENT_RETENTION_MS);
+        let safe = window.observe_and_safe_cursor(&[], 55, later);
+        assert_eq!(safe, 55);
+        assert_eq!(store.advance(&replica, safe).unwrap(), 55);
+        drop(store);
+
+        // Reopen simulates restart: resumes at 55 instead of scanning from 0!
+        let reopened = IntentCursorStore::open(&cursor_path).unwrap();
+        assert_eq!(reopened.cursor_for(&replica), 55);
     }
 }
