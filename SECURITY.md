@@ -114,12 +114,14 @@ Controls enforced in repository configuration today ([`.github/workflows/verifie
 
 | Control | Enforcement |
 |---------|-------------|
-| **GitHub Actions pinning** | Every third-party action is pinned to a full commit SHA (verified by `tools/ci/check_action_pins.py` and `zizmor`), except the SLSA reusable builder. Generator v2.1.0 must be called as `@v2.1.0`. A 40-character SHA, including `f7dd8c54c2067bafc12ca7a55595d5ee9b75204a` (the commit of tag v2.1.0), fails the generator with `Expected ref of the form refs/tags/vX.Y.Z`. Scorecard's Pinned-Dependencies alert on those `uses:` lines is this constraint, documented in the workflow and in [tools/ci/README.md](tools/ci/README.md). |
+| **GitHub Actions pinning** | Every third-party action is pinned to a full commit SHA (verified by `tools/ci/check_action_pins.py` and `zizmor`), except the SLSA reusable builder. Generator v2.1.0 must be called as `@v2.1.0`. A 40-character SHA, including `f7dd8c54c2067bafc12ca7a55595d5ee9b75204a` (the commit of tag v2.1.0), fails the generator with `Expected ref of the form refs/tags/vX.Y.Z`. Scorecard's Pinned-Dependencies alert on those `uses:` lines is this constraint, documented in the workflow and in [tools/ci/README.md](tools/ci/README.md). The two alert instances are dismissed as `won't fix` with this rationale; a new location or a removable constraint is triaged afresh. |
 | **Least-privilege tokens** | **Verified CI** grants `contents: read` at the workflow level; jobs requiring extra scopes (Scorecard, provenance) grant them on that job only |
 | **Reference Python hashes** | Reference gateway wheels are hash-pinned in `reference/requirements.txt` (`--require-hashes --only-binary=:all:`) |
 | **Rust dependency locks** | Exact `=` pins in `Cargo.toml`, locked builds (`--locked`), `cargo-deny` advisory/licence/source checks |
 | **CodeQL** | Runs through GitHub's default setup; no duplicate advanced workflow is added because default setup blocks parallel SARIF uploads |
 | **Dependabot cooldown** | [Dependabot](.github/dependabot.yml) applies a 7-day cooldown to routine version update proposals. Security updates are exempt from the automated delay. Project policy requires two maintainers to authorize early adoption for an urgent fix. |
+| **Dependency update coverage** | Every `requirements.txt`, `go.mod`, Cargo workspace and npm lock directory is covered by [.github/dependabot.yml](.github/dependabot.yml). `DependencyUpdateCoverage` in [tools/ci/tests/test_governance.py](tools/ci/tests/test_governance.py) fails CI when a manifest has no update path or a configured directory does not exist. |
+| **Unfixed advisory isolation** | Pillow `GHSA-rr9w-vmjp-9cg9` has no fixed wheel at the reviewed revision. The isolated CrewAI compatibility environment blocks `PIL.ImageMath` and `PIL._imagingmath` before framework import; a runtime test and an offline governance test pin that control, while [dependency-review.json](sdk/python/crewai_tests/dependency-review.json) records the hash, advisory and disposition. |
 
 ---
 

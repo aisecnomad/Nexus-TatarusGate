@@ -180,7 +180,8 @@ Facts of the current model, so they are not rediscovered:
 | OSSF Scorecard `Contributors` | One human account commits | M1 |
 | OSSF Scorecard `Maintained` | Reported low in the published results of 2026-12-19 despite daily commits; re-read the next scan before treating it as a fact | Verify the next published scan |
 | OSSF Scorecard `CII-Best-Practices` | No badge is claimed | Claim the OpenSSF Best Practices badge, then its Silver tier, with this page as evidence |
-| OSSF Scorecard `Pinned-Dependencies` | The SLSA generator alert remains structural: v2.1.0 requires a `vX.Y.Z` tag ref and refuses a commit SHA, including `f7dd8c54c2067bafc12ca7a55595d5ee9b75204a`. The container template now names that same digest-pinned runtime as [`runtime.lock.json`](../../packaging/container/runtime.lock.json), and packaging refuses a template that differs from the lock. | See [security policy](../../SECURITY.md#dependencies-and-workflow-permissions) and [tools/ci](../../tools/ci/README.md) |
+| OSSF Scorecard `Pinned-Dependencies` | The SLSA generator alert remains structural: v2.1.0 requires a `vX.Y.Z` tag ref and refuses a commit SHA, including `f7dd8c54c2067bafc12ca7a55595d5ee9b75204a`. The container template now names that same digest-pinned runtime as [`runtime.lock.json`](../../packaging/container/runtime.lock.json), and packaging refuses a template that differs from the lock. Alert instances 1147 and 1151 are dismissed as `won't fix` on 2027-01-01 with this rationale; a new instance requires fresh triage. | See [security policy](../../SECURITY.md#dependencies-and-workflow-permissions) and [tools/ci](../../tools/ci/README.md) |
+| OSSF Scorecard `Vulnerabilities` | Tracks the open Pillow `GHSA-rr9w-vmjp-9cg9` / `CVE-2026-137940` alert. Pillow 13.0.0 is the latest PyPI release and lists no fixed version. The vulnerable ImageMath path is blocked and tested in the isolated CrewAI environment, and Dependabot now covers that manifest so a fixed wheel is proposed. | Keep the alert open until a reviewed fixed wheel is pinned; see the register below |
 | OSSF Scorecard `Signed-Releases` | Published evaluation prereleases use disposable test signatures. No production release is published; production signing and publication requirements remain open. | H2, H4, H6 above |
 
 ## Register
@@ -201,6 +202,8 @@ evidence; a claim without evidence is labelled open.
 | Key recovery plan | Open | H7 |
 | Release 1a qualification | 0 of 10 claims | The acceptance record |
 | Best Practices badge | Open | Badge claim and this page |
+| Dependency update coverage | Enforced in Verified CI | `DependencyUpdateCoverage`: every locked manifest has a Dependabot path and every configured directory exists |
+| Pillow ImageMath isolation | Compensating control active; upstream fix pending | `ImageMathIsolationTests` and `ReviewedAdvisoryMitigations`; replace with a reviewed fixed wheel when published |
 
 When an item closes, the closing entry links the evidence here, in the
 [coordination ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1),
