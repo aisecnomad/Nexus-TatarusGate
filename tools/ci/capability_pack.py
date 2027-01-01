@@ -131,6 +131,7 @@ MEDIA_FILES = tuple(
 VAULT_DATABASE_TESTS = (
     "live_a_database_credential_is_released_with_its_lease_and_ends_with_it",
     "live_a_database_credential_ends_with_the_token_that_read_it",
+    "live_gateway_policy_allows_revoking_an_undelivered_database_lease",
     "live_the_broker_conformance_suite_passes",
 )
 
