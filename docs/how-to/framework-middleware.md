@@ -10,7 +10,7 @@ The Linux adapters support these integrations in the tested framework versions.
 | AWS Strands | 1.69.0 | Configured native `Agent` with inspected async tools |
 | Google ADK | 2.16.0 | Non-live `LlmAgent` with inspected async JSON functions |
 | CrewAI | 1.15.51 | Configured `Crew.akickoff` with async ReAct executor nodes |
-| Vercel AI SDK | 6.0.346 | Node 24 local JSON tools with an isolated Python peer check |
+| Vercel AI SDK | 7.1.20 | Node 24 local JSON tools with an isolated Python peer check |
 
 Checks run before execution and before returning a result. The SDK
 contains no policy evaluator, token minter or receipt signing key. A separate,
