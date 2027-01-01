@@ -273,6 +273,10 @@ struct FeedFiles {
     grants: Vec<GrantFiles>,
     #[serde(default)]
     poll_ms: Option<u64>,
+    /// Optional path to an owner-private (`0600`) cursor checkpoint file (`TD3`)
+    /// so restarts skip expired/closed WAL history while retaining live intents.
+    #[serde(default)]
+    cursor_path: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -1296,6 +1300,15 @@ impl FeedFiles {
         profile: WalProfile,
     ) -> Result<Vec<IntentPump>> {
         let poll = Duration::from_millis(self.poll_ms.unwrap_or(DEFAULT_FEED_POLL_MS));
+        let cursor_store = self
+            .cursor_path
+            .as_ref()
+            .map(|path| {
+                crate::cursor::IntentCursorStore::open(path)
+                    .map(Arc::new)
+                    .context("open intent_feed.cursor_path")
+            })
+            .transpose()?;
         // The mTLS peer, the read quorum and the write membership all
         // come from the same validated configuration.
         let replication = wal.replication()?;
@@ -1303,6 +1316,9 @@ impl FeedFiles {
             .iter()
             .map(|target| {
                 let peer = target.replica()?;
+                let saved_cursor = cursor_store
+                    .as_ref()
+                    .map_or(0, |store| store.cursor_for(&peer.identity));
                 let feed = match &replication {
                     Replication::Quorum(members) if self.all_replicas => {
                         tatarus_token_service::IntentFeed::for_quorum_member(
@@ -1316,15 +1332,21 @@ impl FeedFiles {
                     Replication::Single(_) | Replication::Quorum(_) => {
                         tatarus_token_service::IntentFeed::new(roots.clone(), self.grants())
                     }
-                };
-                Ok(IntentPump::new(
+                }
+                .with_profile(profile)
+                .starting_after(saved_cursor);
+                let mut pump = IntentPump::new(
                     transport.clone(),
                     peer,
-                    feed.with_profile(profile),
+                    feed,
                     endpoint.clone(),
                     clock.clone(),
                     poll,
-                ))
+                );
+                if let Some(store) = &cursor_store {
+                    pump = pump.with_cursor_store(Arc::clone(store));
+                }
+                Ok(pump)
             })
             .collect()
     }

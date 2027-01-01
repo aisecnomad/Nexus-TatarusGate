@@ -128,6 +128,12 @@ approvalVerifier:
 # POST /v1/write-ceremonies[/{ticket_id}/commit], and registers holds with
 # tokend.approvalDesk over pinned mTLS.
 processor:
+  # Recommended hardened mode: mount ONLY Envoy's public certificate chain
+  # (`tls.crt`, never `tls.key`) into the processor Pod and omit
+  # `--envoy-client-private-key`. Eliminates cross-pod private key sharing.
+  # Requires both `identities.processor` and `identities.envoyClient` in the
+  # Token Service's signed `forwarding_gateways` entry catalog.
+  keylessEgressBinding: false
   writeAuthority:
     enabled: false
     port: 9444

@@ -316,12 +316,18 @@ capabilities: {drop: ["ALL"]}
 {{- $key = "--node-pkcs11" -}}
 {{- $source = printf "%s/%s" $c $v.processorWalPkcs11Config -}}
 {{- end -}}
+{{- $keylessEgress := ($v.processor | default dict).keylessEgressBinding | default false -}}
 {{- $args := list "serve"
     "--listen" "0.0.0.0:9443"
     "--certificate-chain" (printf "%s/tls.crt" $i)
     "--private-key" (printf "%s/tls.key" $i)
-    "--envoy-client-certificate-chain" "/run/tatarus/envoy-client/tls.crt"
-    "--envoy-client-private-key" "/run/tatarus/envoy-client/tls.key"
+    "--envoy-client-certificate-chain" "/run/tatarus/envoy-client/tls.crt" -}}
+{{- if $keylessEgress -}}
+{{- $args = append $args "--keyless-egress-binding" -}}
+{{- else -}}
+{{- $args = concat $args (list "--envoy-client-private-key" "/run/tatarus/envoy-client/tls.key") -}}
+{{- end -}}
+{{- $args = concat $args (list
     "--trust-bundle" (printf "%s/ca.crt" $i)
     "--trust-domain" $v.trustDomain
     "--envoy" $v.identities.gateway
@@ -347,7 +353,7 @@ capabilities: {drop: ["ALL"]}
     "--exchange-deadline-ms" "1000"
     "--wal-quorum" "2"
     "--wal-access-version" (printf "%d" (int $v.walAccess.version))
-    "--wal-access-sha256" $v.walAccess.sha256 -}}
+    "--wal-access-sha256" $v.walAccess.sha256) -}}
 {{- if $v.refreshWorkingCertificates -}}
 {{- $args = append $args "--refresh-working-certificates" -}}
 {{- end -}}

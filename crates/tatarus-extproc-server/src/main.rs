@@ -23,12 +23,14 @@
 //! node's certificate names. Until the feed has verified a heartbeat from
 //! the revocation authority, every call is refused.
 //!
-//! `SIGHUP` reloads the trust roots, the Registry and the working
-//! certificates as one unit, the node's audit key and chain, and the
-//! workload identity. A reload that fails keeps what is in use and says so on
-//! stderr. The workload identity is also re-read every
-//! [`IDENTITY_RELOAD_INTERVAL`], and is held to the SPIFFE ID it started
-//! with.
+//! `SIGHUP` reloads the trust roots, the Registry, the working certificates,
+//! and (when updated) the signed platform policy bundle as one unit while
+//! preserving live budget, behaviour, and open-operation accounting, as well
+//! as the node's audit key and chain, the workload identity, and any keyless
+//! public egress certificate chain. A reload that fails keeps what is in use
+//! and says so on stderr. The workload identity (and public egress chain) is
+//! also re-read every [`IDENTITY_RELOAD_INTERVAL`], and is held to the SPIFFE
+//! ID it started with.
 //!
 //! What the server and its libraries log at `INFO` or above goes to stderr,
 //! one line an event, with every value from a peer quoted and escaped (see
@@ -38,15 +40,16 @@
 //!
 //! At gate 7 the server asks the Token Service, over mutual TLS, for a token
 //! for the route's backend as the agent whose certificate Envoy forwarded
-//! ([`TokenServiceExchange`]). The Token Service binds that token to the
-//! certificate presented on that call. The backend accepts it only from a
-//! connection that presents the same certificate, and that connection is
-//! Envoy's. Pass `--envoy-client-certificate-chain` and
-//! `--envoy-client-private-key` for that certificate. Those files are a
-//! different key from this server's listener key, so Envoy does not hold the
-//! key that identifies this process. Without those flags, token exchange
-//! presents this server's own certificate and Envoy must present that same
-//! certificate upstream.
+//! ([`TokenServiceExchange`]). The backend accepts that token only from a
+//! connection that presents the certificate bound in `cnf.x5t#S256`, and that
+//! connection is Envoy's. In recommended keyless mode, pass
+//! `--envoy-client-certificate-chain` and `--keyless-egress-binding` (without
+//! `--envoy-client-private-key`): this server authenticates under its own
+//! SVID and forwards Envoy's verified public certificate chain so Envoy's
+//! private key is never mounted into this pod. In legacy mode, pass
+//! `--envoy-client-certificate-chain` and `--envoy-client-private-key`.
+//! Without those flags, token exchange presents this server's own certificate
+//! and Envoy must present that same certificate upstream.
 //!
 //! Release 1a limits, stated:
 //!
@@ -56,62 +59,52 @@
 //!   Only `--engineering-approval-pilot` co-hosts it with the Token Service.
 //!   That mode shares both identities, accepts one private confirmation,
 //!   and drains on expiry or SIGHUP. Keep it isolated from production.
-//! - A changed policy bundle takes effect at the next start. Replacing the
-//!   Engine while it runs would discard its budget ledger, which is held in
-//!   memory; so does a restart.
+//! - Policy bundles hot-reload in place on `SIGHUP` while preserving live
+//!   budgets, behaviour history, and open operations; a process restart
+//!   preserves accounting only when `--accounting-dir` is enabled.
 
 #![expect(
     clippy::print_stderr,
     reason = "the service writes operator diagnostics to stderr"
 )]
 
+mod cli;
 mod pilot;
+mod reload;
 
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use tatarus_core::{Clock, ResourceUri, Sha256Digest, SpiffeId, SystemClock, TrustDomain};
 use tatarus_dispatch_record::{DEFAULT_MAX_CALL_WINDOW, DispatchRecorder, RecorderConfig};
 use tatarus_engine::{BudgetLedger, BudgetPolicy, DecisionEngine, GrantJournal};
 use tatarus_extproc_server::approval_host::annotation::AnnotationAdmission;
 use tatarus_extproc_server::deployment::{
-    CallerLimits, Deployment, DeploymentConfig, MtlsInventory, PostgresGrantCounter,
-    PostgresGrantCounterConfig, RelationshipRecordCheck, SecurityAdapters, TokenServiceExchange,
-    WorkingKeyPolicy, attach_gates,
+    CallerLimits, Deployment, DeploymentConfig, EgressCertificateSource, ExchangeSource,
+    MtlsInventory, PostgresGrantCounter, PostgresGrantCounterConfig, RelationshipRecordCheck,
+    SecurityAdapters, TokenServiceExchange, attach_gates,
 };
-use tatarus_extproc_server::feed::{FeedEvent, follow};
+use tatarus_extproc_server::feed::follow;
 use tatarus_extproc_server::files::{
-    InputPaths, Inputs, check_node_identity, load_node_and_audit_signer,
-    load_revocation_journal_budget, read_public_key,
+    InputPaths, Inputs, check_node_identity, load_revocation_journal_budget, read_public_key,
 };
-use tatarus_extproc_server::write_control::{
-    DEFAULT_DESK_TIMEOUT, WriteAuthorityApi, WriteAuthorityConfig,
-};
-use tatarus_extproc_server::{ProcessingServer, ServerSettings};
+use tatarus_extproc_server::write_control::{DEFAULT_DESK_TIMEOUT, WriteAuthorityConfig};
 use tatarus_mcp::Implementation;
-use tatarus_net::{
-    Address, Client, IdentityPaths, IdentitySource, ServerLimits, ServerTlsPolicy, serve,
-    server_config,
-};
+use tatarus_net::{Client, IdentityPaths, IdentitySource};
 use tatarus_revocation_api::DistributionClient;
-use tatarus_token_api::{TokenServiceClient, verified_working_certificates};
+use tatarus_token_api::TokenServiceClient;
 use tatarus_wal::outbox::OutcomeJournal;
-use tatarus_wal::{MtlsTransport, ReplicaSpec, Replication, WalClient};
-use tokio::net::TcpListener;
-use tokio::signal::unix::{Signal, SignalKind, signal};
+use tatarus_wal::{MtlsTransport, WalClient};
+use tokio::signal::unix::{SignalKind, signal};
 
-/// How often the identity files are checked for a renewed certificate.
-const IDENTITY_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
-
-/// How long one control-plane working-certificate fetch may take. Startup and
-/// reload calls open a cold mutual-TLS connection to the Token Service rather
-/// than sitting on an Envoy request's 250 ms hot-path exchange budget.
-const WORKING_CERTIFICATE_REFRESH_DEADLINE: Duration = Duration::from_secs(2);
+use cli::{Args, Command, ServeArgs, check_write_counter, parse_address, replication};
+use reload::{
+    IDENTITY_RELOAD_INTERVAL, RuntimeParts, WriteAuthoritySpec, fetch_working_certificates, finish,
+    report_feed,
+};
 
 /// The name this gateway gives itself in `_meta` of forwarded calls.
 const IMPLEMENTATION_NAME: &str = "tatarus-gateway";
@@ -120,306 +113,6 @@ const IMPLEMENTATION_NAME: &str = "tatarus-gateway";
 /// waiting for the client's own answer: `tatarus_extproc`'s port waits this
 /// much longer, so a message timeout must leave room for it.
 const EXCHANGE_GRACE: Duration = Duration::from_millis(100);
-
-#[derive(Parser)]
-#[command(about, version)]
-struct Args {
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Subcommand)]
-enum Command {
-    /// Answer Envoy's external authorizer and external processor.
-    Serve(Box<ServeArgs>),
-    /// Run the separate durable receipt-ledger process on a peer-checked Unix socket.
-    AuditLedger(tatarus_extproc_server::audit_receiver::Args),
-}
-
-/// Keep the selected key source constant through every SIGHUP.
-#[derive(clap::Args)]
-#[group(required = true, multiple = false)]
-struct NodeKeyArgs {
-    /// Owner-private raw 32-byte Ed25519 seed for evaluation custody.
-    #[arg(long)]
-    node_key: Option<PathBuf>,
-    /// Trusted JSON settings for an Ed25519 WAL key on a hardware token.
-    #[arg(long)]
-    node_pkcs11: Option<PathBuf>,
-}
-
-impl NodeKeyArgs {
-    fn load(
-        &self,
-        chain: &std::path::Path,
-        roots: &tatarus_trust::TrustRoots,
-        now: tatarus_core::UnixMillis,
-    ) -> Result<(tatarus_wal::NodeSigner, Arc<dyn tatarus_crypto::Signer>)> {
-        match (&self.node_key, &self.node_pkcs11) {
-            (Some(file), None) => Ok(load_node_and_audit_signer(file, chain, roots, now)?),
-            (None, Some(config)) => {
-                tatarus_tokend::config::load_hardware_node_signer(config, chain, roots, now)
-            }
-            _ => bail!("select exactly one node audit key source"),
-        }
-    }
-}
-
-#[derive(clap::Args)]
-struct ServeArgs {
-    /// Trusted directory with one independently authorized annotation and three public pins.
-    /// A task alone cannot approve a write.
-    #[arg(long)]
-    annotation_task: Option<PathBuf>,
-    /// Private directory with grant.json and request.json for the same signed task.
-    #[arg(
-        long,
-        requires_all = ["annotation_task", "approval_origin", "approval_rp_id", "security_adapters"],
-        conflicts_with = "evaluation_adapters"
-    )]
-    annotation_authority: Option<PathBuf>,
-    /// Independently pinned HTTPS origin for WebAuthn task-grant verification.
-    #[arg(long, requires = "approval_rp_id")]
-    approval_origin: Option<String>,
-    /// Exact relying-party host for `--approval-origin`.
-    #[arg(long, requires = "approval_origin")]
-    approval_rp_id: Option<String>,
-    /// Opt-in dedicated mutual-TLS listener for the deployed multi-pod
-    /// write-authority control plane (`POST /v1/task-grants`,
-    /// `POST /v1/write-ceremonies`, `POST /v1/write-ceremonies/{id}/commit`).
-    /// Must be distinct from `--listen` and mutually exclusive with
-    /// `--engineering-approval-pilot`. With `--security-adapters`, configure
-    /// either `--grant-counter-dir` or `--grant-counter-postgres`.
-    #[arg(
-        long,
-        conflicts_with = "engineering_approval_pilot",
-        requires_all = [
-            "approval_desk_address",
-            "approval_origin",
-            "approval_rp_id",
-            "task_grant_caller",
-            "write_ceremony_caller",
-        ]
-    )]
-    write_authority_listen: Option<SocketAddr>,
-    /// The Token Service's hosted Approval Desk endpoint (`tokend:8444`), as
-    /// `host:port`. Must prove `--token-service` and be distinct from
-    /// `--token-service-address`.
-    #[arg(long, requires = "write_authority_listen")]
-    approval_desk_address: Option<String>,
-    /// SPIFFE ID allowed to call `POST /v1/task-grants` on
-    /// `--write-authority-listen`. Repeat for each issuer workload.
-    #[arg(long = "task-grant-caller", requires = "write_authority_listen")]
-    task_grant_caller: Vec<String>,
-    /// SPIFFE ID allowed to call `POST /v1/write-ceremonies` and
-    /// `POST /v1/write-ceremonies/{id}/commit` on `--write-authority-listen`.
-    /// Repeat for each calling agent workload.
-    #[arg(long = "write-ceremony-caller", requires = "write_authority_listen")]
-    write_ceremony_caller: Vec<String>,
-    /// Isolated engineering only. Share process authority with the Token
-    /// Service for one supervised annotation. Use an absolute private
-    /// directory path. Both listeners default to loopback-only admission
-    /// unless the test Pod listener is enabled.
-    #[arg(long, requires_all = ["annotation_authority", "refresh_working_certificates",
-        "envoy_client_certificate_chain", "envoy_client_private_key", "security_adapters"],
-        conflicts_with = "evaluation_adapters")]
-    engineering_approval_pilot: Option<PathBuf>,
-    /// Pre-provisioned private directory for single-host durable task-grant
-    /// cumulative counters (`GrantJournal`). Mutually exclusive with
-    /// `--grant-counter-postgres`.
-    #[arg(long, conflicts_with = "grant_counter_postgres")]
-    grant_counter_dir: Option<PathBuf>,
-    /// Private persistent directory for single-instance budget, behavior and
-    /// open-operation accounting. Required with --security-adapters.
-    #[arg(long)]
-    accounting_dir: Option<PathBuf>,
-    /// Create the first accounting snapshot once. Refuses an existing marker;
-    /// subsequent starts must omit this flag and resume the same directory.
-    #[arg(long, requires = "accounting_dir")]
-    initialize_accounting: bool,
-    /// Private JSON configuration for a multi-host transactional PostgreSQL
-    /// task-grant counter (`tatarus_proof.debit_grant`). Mutually exclusive
-    /// with `--grant-counter-dir`.
-    #[arg(long, conflicts_with = "grant_counter_dir")]
-    grant_counter_postgres: Option<PathBuf>,
-    /// Test-environment only (ADR 0035). Permit the approval pilot to listen
-    /// on a Pod address while the embedded Token Service stays on loopback.
-    #[arg(long, requires = "engineering_approval_pilot")]
-    test_environment_approval_listen: bool,
-    /// Test-environment only (ADR 0035). Accept evaluation custody for the
-    /// approved write. Production still refuses that custody.
-    #[arg(long, requires = "engineering_approval_pilot")]
-    test_environment_evaluation_custody: bool,
-    /// The address to accept Envoy on.
-    #[arg(long, default_value = "0.0.0.0:9443")]
-    listen: SocketAddr,
-    /// This workload's certificate chain, leaf first.
-    #[arg(long)]
-    certificate_chain: PathBuf,
-    /// This workload's private key. Group and others must have no access.
-    #[arg(long)]
-    private_key: PathBuf,
-    /// Certificate Envoy presents to the connector. Set only together with
-    /// `--envoy-client-private-key`. Token exchange presents this certificate
-    /// instead of this server's, so Envoy does not need this server's key.
-    #[arg(
-        long,
-        visible_alias = "sender-certificate-chain",
-        requires = "envoy_client_private_key"
-    )]
-    envoy_client_certificate_chain: Option<PathBuf>,
-    /// Private key for `--envoy-client-certificate-chain`. Group and others
-    /// must have no access. It must name a different SPIFFE ID from this server.
-    #[arg(
-        long,
-        visible_alias = "sender-private-key",
-        requires = "envoy_client_certificate_chain"
-    )]
-    envoy_client_private_key: Option<PathBuf>,
-    /// Optional trust bundle for the forwarding client. Defaults to the workload bundle.
-    #[arg(long, requires = "envoy_client_certificate_chain")]
-    sender_trust_bundle: Option<PathBuf>,
-    /// Check the enrolled sender identity against the configured SPIFFE ID.
-    #[arg(long, requires = "envoy_client_certificate_chain")]
-    sender_identity: Option<String>,
-    /// The trust bundle peers are verified against.
-    #[arg(long)]
-    trust_bundle: PathBuf,
-    /// The trust domain of this deployment.
-    #[arg(long)]
-    trust_domain: String,
-    /// The SPIFFE ID of an Envoy instance that may consult this server.
-    /// Repeat it for each instance. Its certificate must name its pod.
-    #[arg(long = "envoy", required = true)]
-    envoys: Vec<String>,
-    /// The Token Service's issuer URI.
-    #[arg(long)]
-    issuer: String,
-    /// The Token Service's SPIFFE ID, which certifies the working keys.
-    #[arg(long)]
-    token_service: String,
-    /// The Token Service's exchange endpoint, as host:port. It must prove
-    /// the SPIFFE ID in `--token-service`.
-    #[arg(long)]
-    token_service_address: String,
-    /// Fetch current signing certificates over pinned mTLS before listening,
-    /// then refresh every five seconds. Failed refreshes retain only the old
-    /// certificates, whose original validity windows are still enforced.
-    #[arg(long)]
-    refresh_working_certificates: bool,
-    /// How long one token exchange may take, in milliseconds. The
-    /// architecture gives the Token Service 250 ms; after it the call is
-    /// refused with 503.
-    #[arg(long, default_value_t = 250)]
-    exchange_deadline_ms: u64,
-    /// Maximum time to obtain a complete authenticated MCP tool list, in milliseconds.
-    #[arg(long, default_value_t = 250)]
-    inventory_deadline_ms: u64,
-    /// The signed trust-roots document.
-    #[arg(long)]
-    trust_roots: PathBuf,
-    /// The SHA-256 the trust-roots document must have, 64 hex characters.
-    #[arg(long)]
-    trust_roots_sha256: String,
-    /// The signed Registry.
-    #[arg(long)]
-    registry: PathBuf,
-    /// The Token Service's published working certificates: a JSON array of
-    /// DSSE envelopes.
-    #[arg(long)]
-    working_certificates: PathBuf,
-    /// The signed platform policy bundle.
-    #[arg(long)]
-    policy_bundle: PathBuf,
-    /// A directory that only this user can write and that survives a
-    /// restart. Holds the version guards, policy floor and outcome journal.
-    #[arg(long)]
-    state_dir: PathBuf,
-    /// The revocation authority's distribution service, as host:port.
-    #[arg(long)]
-    revocation_authority: String,
-    /// The SPIFFE ID the revocation authority must prove.
-    #[arg(long)]
-    revocation_authority_id: String,
-    /// The revocation cluster the authority signs for.
-    #[arg(long)]
-    revocation_cluster: String,
-    /// The authority's entry-signing public key: a raw 32-byte Ed25519 key.
-    #[arg(long)]
-    revocation_entry_key: PathBuf,
-    /// The authority's heartbeat-signing public key: a raw 32-byte Ed25519
-    /// key.
-    #[arg(long)]
-    revocation_freshness_key: PathBuf,
-    /// Optional owner-controlled JSON history plan, shared with the revocation authority.
-    #[arg(long)]
-    revocation_journal_budget: Option<PathBuf>,
-    /// A write-ahead log replica, as host:port=SPIFFE-ID. Repeat it for each
-    /// replica.
-    #[arg(long = "wal-replica", required = true)]
-    wal_replicas: Vec<String>,
-    /// How many replicas must acknowledge a record. Defaults to a strict
-    /// majority.
-    #[arg(long)]
-    wal_quorum: Option<usize>,
-    /// How long one write to the replicas may take, in milliseconds.
-    #[arg(long, default_value_t = 15)]
-    wal_deadline_ms: u64,
-    /// How long a call waits for its intent to be durable, in milliseconds.
-    #[arg(long, default_value_t = 1_000)]
-    intent_wait_ms: u64,
-    #[command(flatten)]
-    node_key: NodeKeyArgs,
-    /// The chain that certifies the node's audit key, as JSON.
-    #[arg(long)]
-    node_chain: PathBuf,
-    /// Envoy's `message_timeout` for the route's external processor, in
-    /// milliseconds. Each call's intent records it as the call's deadline,
-    /// so it must be the value in Envoy's configuration.
-    #[arg(long)]
-    message_timeout_ms: u64,
-    /// The budget units a call reserves before the Engine settles it.
-    #[arg(long, default_value_t = 1)]
-    estimated_units: u64,
-    /// How many calls may be between `Check` and the end of their request
-    /// path at once.
-    #[arg(long, default_value_t = 256)]
-    max_in_flight: usize,
-    /// How many of those calls one tenant may have. A tenant is the namespace
-    /// in the caller's SPIFFE ID. Defaults to a quarter of `--max-in-flight`,
-    /// rounded up.
-    #[arg(long)]
-    max_in_flight_per_tenant: Option<usize>,
-    /// How many of a tenant's calls one delegation tree may have. Defaults to
-    /// 16, or to the tenant's limit if that is lower.
-    #[arg(long)]
-    max_in_flight_per_tree: Option<usize>,
-    /// JSON file that arms the OPA advisor, relationship gate, receipt spool
-    /// and vault broker. The process does not listen without it unless
-    /// `--evaluation-adapters` is set.
-    #[arg(long)]
-    security_adapters: Option<PathBuf>,
-    /// Evaluation only: start without those adapters. Refused together with
-    /// `--security-adapters`.
-    #[arg(long)]
-    evaluation_adapters: bool,
-    /// Test environment only. Report two decision hashes from one released
-    /// tool list for publication replay. Requires evaluation trust roots.
-    #[arg(
-        long,
-        requires = "evaluation_adapters",
-        conflicts_with = "security_adapters"
-    )]
-    test_environment_publication_check: bool,
-    /// Access-document version the WAL quorum must acknowledge. Required
-    /// when more than one replica is configured.
-    #[arg(long)]
-    wal_access_version: Option<u64>,
-    /// SHA-256 of that access document, 64 hex characters. Required with
-    /// `--wal-access-version`.
-    #[arg(long)]
-    wal_access_sha256: Option<String>,
-}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -432,24 +125,6 @@ async fn main() -> Result<()> {
         Command::Serve(args) => Box::pin(run(*args)).await,
         Command::AuditLedger(args) => tatarus_extproc_server::audit_receiver::run(args).await,
     }
-}
-
-/// Apply the same durable grant-counter requirement as the armed Helm deployment.
-fn check_write_counter(
-    adapters: Option<&Path>,
-    authority: Option<SocketAddr>,
-    directory: Option<&Path>,
-    postgres: Option<&Path>,
-) -> Result<()> {
-    if adapters.is_some() && authority.is_some() {
-        let counter = directory.xor(postgres);
-        ensure!(
-            counter.is_some_and(|path| !path.as_os_str().is_empty()),
-            "--write-authority-listen with --security-adapters requires exactly one of \
-             --grant-counter-dir or --grant-counter-postgres"
-        );
-    }
-    Ok(())
 }
 
 async fn run(args: ServeArgs) -> Result<()> {
@@ -599,11 +274,17 @@ async fn run(args: ServeArgs) -> Result<()> {
         private_key: args.private_key,
         trust_bundle: args.trust_bundle,
     };
-    let (identity, exchange_identity) = match (
+    let (identity, exchange_identity, egress_certificate) = match (
         args.envoy_client_certificate_chain,
         args.envoy_client_private_key,
+        args.keyless_egress_binding,
     ) {
-        (Some(certificate_chain), Some(private_key)) => {
+        (Some(certificate_chain), Some(private_key), false) => {
+            eprintln!(
+                "tatarus-extproc-server: legacy shared-key mode enabled (--envoy-client-private-key); \
+                 prefer --keyless-egress-binding and enroll this processor in tokend forwarding_gateways \
+                 to eliminate cross-pod private key sharing"
+            );
             let pair = IdentitySource::from_files_separated(
                 identity_paths,
                 IdentityPaths {
@@ -618,21 +299,41 @@ async fn run(args: ServeArgs) -> Result<()> {
                 pair.1.current().spiffe_id().trust_domain() == trust_domain.as_str(),
                 "--envoy-client-certificate-chain is outside --trust-domain"
             );
-            pair
+            (pair.0, pair.1, None)
         }
-        (None, None) => {
+        (Some(certificate_chain), None, true) => {
             let identity = IdentitySource::from_files_pinned(identity_paths, clock.clone())
                 .context("workload identity")?;
-            (identity.clone(), identity)
+            let egress = EgressCertificateSource::from_file(
+                certificate_chain,
+                trust_domain.clone(),
+                clock.clone(),
+            )
+            .context("keyless egress public certificate chain")?;
+            ensure!(
+                egress.current().spiffe_id() != identity.current().spiffe_id(),
+                "--envoy-client-certificate-chain must name a different SPIFFE ID from --certificate-chain"
+            );
+            (identity.clone(), identity, Some(egress))
+        }
+        (None, None, false) => {
+            let identity = IdentitySource::from_files_pinned(identity_paths, clock.clone())
+                .context("workload identity")?;
+            (identity.clone(), identity, None)
         }
         _ => bail!(
-            "--envoy-client-certificate-chain and --envoy-client-private-key must be set together"
+            "--envoy-client-certificate-chain must be paired with exactly one of \
+             --envoy-client-private-key or --keyless-egress-binding"
         ),
     };
+    let sender_spiffe_id = egress_certificate.as_ref().map_or_else(
+        || exchange_identity.current().spiffe_id().clone(),
+        |egress| egress.current().spiffe_id().clone(),
+    );
     if let Some(expected) = args.sender_identity {
         let expected = SpiffeId::parse(&expected).context("sender SPIFFE ID")?;
         ensure!(
-            exchange_identity.current().spiffe_id() == &expected,
+            sender_spiffe_id == expected,
             "sender identity does not match its enrolled SPIFFE ID"
         );
     }
@@ -680,7 +381,7 @@ async fn run(args: ServeArgs) -> Result<()> {
             "--approval-rp-id must equal the --approval-origin host (APR-014)"
         );
         let self_id = identity.current().spiffe_id().clone();
-        let sender_id = exchange_identity.current().spiffe_id().clone();
+        let sender_id = sender_spiffe_id;
         let parse_callers = |values: &[String], flag: &str| -> Result<BTreeSet<SpiffeId>> {
             ensure!(!values.is_empty(), "{flag} must be specified at least once");
             let mut set = BTreeSet::new();
@@ -854,9 +555,9 @@ async fn run(args: ServeArgs) -> Result<()> {
     .with_outcome_journal(journal.clone());
 
     let mut engine = DecisionEngine::new(loaded.policy, BudgetLedger::new(BudgetPolicy::default()));
-    // Token exchange presents the Envoy client certificate when one was
-    // configured, and this server's certificate otherwise. Envoy's upstream
-    // connection has to present that same certificate.
+    // Token exchange authenticates using this server's identity (keyless mode)
+    // or the legacy separated Envoy client identity, and binds exchanged tokens
+    // (`cnf.x5t#S256`) to the certificate Envoy presents upstream.
     let mut exchange = TokenServiceExchange::new(
         exchange_identity.clone(),
         token_service_address,
@@ -865,6 +566,9 @@ async fn run(args: ServeArgs) -> Result<()> {
         exchange_deadline,
         clock.clone(),
     );
+    if let Some(egress) = &egress_certificate {
+        exchange = exchange.with_egress_certificate(egress.clone());
+    }
     if write_authority.is_some() {
         exchange = exchange.with_reversible_writes(true);
     }
@@ -906,7 +610,7 @@ async fn run(args: ServeArgs) -> Result<()> {
                 task.clone(),
                 &rp,
                 &loaded.trust.registry,
-                *exchange_identity.current().certificate_thumbprint(),
+                exchange.sender_key(),
                 clock.now(),
             )?);
             admission = Some((checked.clone(), rp, directory));
@@ -941,6 +645,7 @@ async fn run(args: ServeArgs) -> Result<()> {
         node_chain: args.node_chain,
         envoys,
         envoy_client: (!Arc::ptr_eq(&identity, &exchange_identity)).then_some(exchange_identity),
+        egress_certificate,
         identity,
         token_service,
         key_client,
@@ -1059,543 +764,4 @@ async fn run(args: ServeArgs) -> Result<()> {
             .context("publication check requires evaluation custody")?;
     }
     finish(Arc::new(deployment), parts).await
-}
-
-struct WriteAuthoritySpec {
-    listen: SocketAddr,
-    config: WriteAuthorityConfig,
-}
-
-struct RuntimeParts {
-    node: tatarus_core::SpiffeId,
-    listen_addr: std::net::SocketAddr,
-    pilot_deadline: Option<tokio::time::Instant>,
-    max_in_flight: usize,
-    node_key: NodeKeyArgs,
-    node_chain: PathBuf,
-    envoys: BTreeSet<tatarus_core::SpiffeId>,
-    identity: Arc<tatarus_net::IdentitySource>,
-    envoy_client: Option<Arc<IdentitySource>>,
-    token_service: SpiffeId,
-    key_client: Option<TokenServiceClient>,
-    trust_domain: tatarus_core::TrustDomain,
-    hangup: Signal,
-    inputs: tatarus_extproc_server::files::Inputs,
-    clock: Arc<dyn tatarus_core::Clock>,
-    journal: Arc<tatarus_wal::outbox::OutcomeJournal>,
-    recorder: tatarus_dispatch_record::DispatchRecorder,
-    wal: tatarus_wal::WalClient,
-    terminate: Signal,
-    interrupt: Signal,
-    feed: tokio::task::JoinHandle<()>,
-    identity_reloader: tokio::task::JoinHandle<()>,
-    spool: Option<tatarus_receipt_spool::Spool>,
-    spool_recorder: Option<tatarus_receipt_spool::Recorder>,
-    write_authority: Option<WriteAuthoritySpec>,
-}
-
-async fn finish<X>(deployment: Arc<Deployment<X>>, parts: RuntimeParts) -> Result<()>
-where
-    X: tatarus_extproc_server::deployment::ExchangeSource + 'static,
-{
-    let RuntimeParts {
-        node,
-        listen_addr,
-        pilot_deadline,
-        max_in_flight,
-        node_key,
-        node_chain,
-        envoys,
-        identity,
-        envoy_client,
-        token_service,
-        key_client,
-        trust_domain,
-        mut hangup,
-        inputs,
-        clock,
-        journal,
-        recorder,
-        wal,
-        terminate,
-        interrupt,
-        feed,
-        identity_reloader,
-        spool,
-        spool_recorder,
-        write_authority,
-    } = parts;
-    let server = ProcessingServer::new(
-        deployment.clone(),
-        ServerSettings {
-            max_in_flight,
-            ..ServerSettings::for_clients(envoys)
-        },
-    );
-    let tls = server_config(
-        identity.clone(),
-        ServerTlsPolicy {
-            allowed_trust_domains: BTreeSet::from([trust_domain.clone()]),
-            require_pod_uid: true,
-        },
-    )
-    .context("server TLS")?;
-
-    let listener = TcpListener::bind(listen_addr)
-        .await
-        .with_context(|| format!("listen on {listen_addr}"))?;
-    eprintln!(
-        "tatarus-extproc-server: serving on {} as node {node}",
-        listener
-            .local_addr()
-            .map_or_else(|_| listen_addr.to_string(), |addr| addr.to_string())
-    );
-
-    let (write_stop, write_stopped) = tokio::sync::oneshot::channel::<()>();
-    let write_task = if let Some(spec) = write_authority {
-        let write_tls = server_config(
-            identity.clone(),
-            ServerTlsPolicy {
-                allowed_trust_domains: BTreeSet::from([trust_domain]),
-                require_pod_uid: true,
-            },
-        )
-        .context("write-authority server TLS")?;
-        let write_listener = TcpListener::bind(spec.listen)
-            .await
-            .with_context(|| format!("write-authority listen on {}", spec.listen))?;
-        let bound = write_listener
-            .local_addr()
-            .map_or_else(|_| spec.listen.to_string(), |addr| addr.to_string());
-        eprintln!("tatarus-extproc-server: write-authority control plane listening on {bound}");
-        let api = Arc::new(WriteAuthorityApi::new(
-            deployment.clone(),
-            identity.clone(),
-            spec.config,
-        ));
-        Some(tokio::spawn(async move {
-            let report = serve(
-                write_listener,
-                write_tls,
-                ServerLimits::default(),
-                move |request, peer| {
-                    let api = Arc::clone(&api);
-                    async move { api.handle(request, &peer).await }
-                },
-                async move {
-                    drop(write_stopped.await);
-                },
-            )
-            .await;
-            tracing::info!(
-                connections_cut_off = report.connections_cut_off,
-                "write-authority control plane stopped"
-            );
-        }))
-    } else {
-        None
-    };
-
-    let envoy_client_reloader = envoy_client
-        .as_ref()
-        .map(|client| client.spawn_reloader(IDENTITY_RELOAD_INTERVAL));
-    let refresh_now = Arc::new(tokio::sync::Notify::new());
-    let key_refresh = {
-        let deployment = deployment.clone();
-        let client = key_client.clone();
-        let refresh_now = refresh_now.clone();
-        async move {
-            let Some(client) = client else {
-                std::future::pending::<()>().await;
-                return;
-            };
-            let mut failed = false;
-            loop {
-                tokio::select! {
-                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    () = refresh_now.notified() => {}
-                }
-                let Some(deadline) =
-                    tokio::time::Instant::now().checked_add(WORKING_CERTIFICATE_REFRESH_DEADLINE)
-                else {
-                    eprintln!("tatarus-extproc-server: key refresh deadline overflowed");
-                    failed = true;
-                    continue;
-                };
-                let result = match client.keys(deadline).await {
-                    Ok(keys) => deployment
-                        .refresh_working_certificates(keys.certificates)
-                        .map_err(anyhow::Error::from),
-                    Err(error) => Err(error.into()),
-                };
-                if result.is_err() && !failed {
-                    eprintln!(
-                        "tatarus-extproc-server: key refresh failed; existing key expiry remains enforced"
-                    );
-                } else if result.is_ok() && failed {
-                    eprintln!("tatarus-extproc-server: key refresh recovered");
-                }
-                failed = result.is_err();
-            }
-        }
-    };
-    let restart = Arc::new(tokio::sync::Notify::new());
-    let reloads = {
-        let restart = restart.clone();
-        let clock = clock.clone();
-        let reload_journal = journal.clone();
-        let refresh_now = refresh_now.clone();
-        async move {
-            while hangup.recv().await.is_some() {
-                if pilot_deadline.is_some() {
-                    // The co-hosted issuer pins its startup Registry. Drain
-                    // instead of replacing only the processor's snapshot.
-                    restart.notify_one();
-                    continue;
-                }
-                let result = async {
-                    if let Some(client) = &key_client {
-                        let mut trust = inputs.reload_trust_policy_staged(clock.now())?;
-                        deployment.check_trust(&trust)?;
-                        let version = trust.registry.version();
-                        let next_roots = trust.roots.clone();
-                        let deadline = tokio::time::Instant::now()
-                            .checked_add(WORKING_CERTIFICATE_REFRESH_DEADLINE)
-                            .context("working-certificate refresh deadline")?;
-                        match client.keys(deadline).await {
-                            Ok(response) => {
-                                trust.working_certificates = verified_working_certificates(
-                                    response.certificates,
-                                    &trust.roots,
-                                    &token_service,
-                                    clock.now(),
-                                )?;
-                                deployment.replace_trust_persisted(
-                                    trust,
-                                    WorkingKeyPolicy::Supplied,
-                                    &inputs,
-                                )?;
-                            }
-                            Err(error) => {
-                                deployment.replace_trust_persisted(
-                                    trust,
-                                    WorkingKeyPolicy::RetainVerified,
-                                    &inputs,
-                                )?;
-                                eprintln!(
-                                    "tatarus-extproc-server: live key refresh failed during \
-                                     SIGHUP ({error:#}); installed Registry version {version} \
-                                     retaining previously verified working certificates"
-                                );
-                                refresh_now.notify_one();
-                            }
-                        }
-                        reload_journal.replace_roots(next_roots);
-                        Ok::<_, anyhow::Error>(version)
-                    } else {
-                        let trust = inputs.reload_trust_staged(clock.now())?;
-                        let version = trust.registry.version();
-                        let next_roots = trust.roots.clone();
-                        deployment.replace_trust_persisted(
-                            trust,
-                            WorkingKeyPolicy::Supplied,
-                            &inputs,
-                        )?;
-                        reload_journal.replace_roots(next_roots);
-                        Ok::<_, anyhow::Error>(version)
-                    }
-                }
-                .await;
-                match result {
-                    Ok(version) => eprintln!(
-                        "tatarus-extproc-server: trust reloaded, registry version {version}"
-                    ),
-                    Err(error) => eprintln!(
-                        "tatarus-extproc-server: trust not reloaded, the loaded trust stays in use: \
-                         {error:#}"
-                    ),
-                }
-                let roots = deployment.trust().roots.clone();
-                match node_key
-                    .load(&node_chain, &roots, clock.now())
-                    .and_then(|(next_node, next_audit)| {
-                        check_node_identity(&next_node, &identity.current())?;
-                        Ok((next_node, next_audit))
-                    })
-                    .and_then(|(next_node, next_audit)| {
-                        if let Some(spool_recorder) = &spool_recorder {
-                            recorder.rotate_signer_with(next_node, || {
-                                spool_recorder.rotate_signer(next_audit)
-                            })?;
-                            eprintln!(
-                                "tatarus-extproc-server: node audit key rotation queued for the \
-                                 receipt spool"
-                            );
-                        } else {
-                            recorder.rotate_signer(next_node)?;
-                        }
-                        Ok(())
-                    }) {
-                    Ok(()) => {
-                        eprintln!("tatarus-extproc-server: node audit key reloaded");
-                    }
-                    Err(error) => eprintln!(
-                        "tatarus-extproc-server: node audit key not reloaded, the loaded key stays \
-                         in use: {error:#}"
-                    ),
-                }
-                match identity.reload() {
-                    Ok(()) => eprintln!("tatarus-extproc-server: identity reloaded"),
-                    Err(error) => eprintln!(
-                        "tatarus-extproc-server: identity not reloaded, the loaded identity stays \
-                         in use: {error}"
-                    ),
-                }
-                if let Some(exchange_identity) = &envoy_client {
-                    match exchange_identity.reload() {
-                        Ok(()) => {
-                            eprintln!("tatarus-extproc-server: envoy client identity reloaded")
-                        }
-                        Err(error) => eprintln!(
-                            "tatarus-extproc-server: envoy client identity not reloaded, the loaded \
-                             identity stays in use: {error}"
-                        ),
-                    }
-                }
-            }
-        }
-    };
-    // Start at once on restart. Recovery can outlive a caller but does not
-    // own the connector or any means of repeating the business operation.
-    let recovery_clock = clock.clone();
-    let recovery = async move {
-        // Reported when it changes: the count stays until an operator
-        // archives the files, and the journal reports it again at start.
-        let mut reported_undeliverable = 0usize;
-        loop {
-            match journal.recover(&wal, recovery_clock.now()).await {
-                Ok(remaining) => {
-                    if remaining > 0 {
-                        tracing::warn!(remaining, "signed outcomes awaiting WAL quorum");
-                    }
-                    let undeliverable = journal.undeliverable();
-                    if undeliverable != reported_undeliverable {
-                        reported_undeliverable = undeliverable;
-                        tracing::error!(
-                            undeliverable,
-                            "signed outcomes were set aside undelivered; resolve their operations"
-                        );
-                    }
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                Err(error) => {
-                    // Compaction failure already closed journal capacity so new
-                    // admissions stop. Keep serving so active streams can finish
-                    // Gate 8 and keep retrying WAL appends for in-memory outcomes.
-                    tracing::error!(
-                        %error,
-                        "outcome journal compaction failed; admission stopped, continuing WAL retries"
-                    );
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-            }
-        }
-    };
-    let shutdown = async move {
-        if let Some(deadline) = pilot_deadline {
-            tokio::select! {
-                () = stopped(terminate, interrupt) => {}
-                () = restart.notified() => {}
-                () = tokio::time::sleep_until(deadline) => {}
-            }
-        } else {
-            stopped(terminate, interrupt).await;
-        }
-    };
-    let report = tokio::select! {
-        report = serve(
-            listener,
-            tls,
-            ServerLimits::default(),
-            server.handler(),
-            shutdown,
-        ) => report,
-        () = reloads => bail!("the SIGHUP stream ended"),
-        () = recovery => bail!("outcome journal recovery ended"),
-        () = key_refresh => bail!("working-certificate refresh ended"),
-    };
-    write_stop.send(()).ok();
-    if let Some(task) = write_task
-        && let Err(error) = task.await
-    {
-        tracing::warn!(%error, "write-authority control plane task failed");
-    }
-    feed.abort();
-    identity_reloader.abort();
-    if let Some(task) = envoy_client_reloader {
-        task.abort();
-    }
-    if let Some(spool) = spool {
-        let shutdown = spool.shutdown(Duration::from_secs(5));
-        if !shutdown.flushed {
-            eprintln!(
-                "tatarus-extproc-server: receipt spool stopped with {} undelivered at the shutdown deadline",
-                shutdown.undelivered
-            );
-        }
-    }
-    eprintln!(
-        "tatarus-extproc-server: stopped, {} connections cut off",
-        report.connections_cut_off
-    );
-    Ok(())
-}
-
-async fn fetch_working_certificates(
-    client: &TokenServiceClient,
-    roots: &tatarus_trust::TrustRoots,
-    service: &SpiffeId,
-    clock: &dyn Clock,
-) -> Result<Vec<tatarus_crypto::dsse::Envelope>> {
-    let deadline = tokio::time::Instant::now()
-        .checked_add(WORKING_CERTIFICATE_REFRESH_DEADLINE)
-        .context("working-certificate refresh deadline")?;
-    let response = client.keys(deadline).await?;
-    Ok(verified_working_certificates(
-        response.certificates,
-        roots,
-        service,
-        clock.now(),
-    )?)
-}
-
-/// Prints what the revocation feed reports, once per change: a feed that
-/// keeps failing the same way is reported once until it recovers.
-fn report_feed() -> impl FnMut(FeedEvent) {
-    let mut last_loss: Option<String> = None;
-    move |event| match event {
-        FeedEvent::Subscribed { sequence } => {
-            last_loss = None;
-            eprintln!("tatarus-extproc-server: revocation feed subscribed at sequence {sequence}");
-        }
-        FeedEvent::Fresh { sequence } => {
-            eprintln!("tatarus-extproc-server: revocation replica fresh at sequence {sequence}");
-        }
-        FeedEvent::Lost { reason, proof_held } => {
-            if last_loss.as_deref() != Some(reason.as_str()) {
-                let proof = if proof_held {
-                    "the held proof ages until the next heartbeat"
-                } else {
-                    "no proof is held, so every call is refused"
-                };
-                eprintln!("tatarus-extproc-server: revocation feed lost: {reason}; {proof}");
-                last_loss = Some(reason);
-            }
-        }
-    }
-}
-
-/// Builds the replication from `host:port=SPIFFE-ID` arguments.
-fn replication(replicas: &[String], quorum: Option<usize>) -> Result<Replication> {
-    let specs = replicas
-        .iter()
-        .map(|replica| {
-            let (address, identity) = replica
-                .split_once('=')
-                .with_context(|| format!("--wal-replica {replica} is not host:port=SPIFFE-ID"))?;
-            Ok(ReplicaSpec {
-                address: parse_address(address)
-                    .with_context(|| format!("--wal-replica {replica}"))?,
-                identity: SpiffeId::parse(identity)
-                    .with_context(|| format!("--wal-replica {replica}"))?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    match (specs.as_slice(), quorum) {
-        ([single], None | Some(1)) => {
-            eprintln!(
-                "tatarus-extproc-server: the write-ahead log runs on one replica: a record lost \
-                 with that disk is lost"
-            );
-            Ok(Replication::single(single.clone()))
-        }
-        _ => {
-            let majority = specs
-                .len()
-                .checked_div(2)
-                .and_then(|half| half.checked_add(1))
-                .context("replica count")?;
-            Ok(Replication::quorum(specs, quorum.unwrap_or(majority))
-                .context("--wal-replica and --wal-quorum")?)
-        }
-    }
-}
-
-/// Parses `host:port`, where the host is a DNS name, an IPv4 address or an
-/// IPv6 address in brackets.
-fn parse_address(text: &str) -> Result<Address> {
-    let (host, port) = text
-        .rsplit_once(':')
-        .with_context(|| format!("{text} is not host:port"))?;
-    let host = host
-        .strip_prefix('[')
-        .and_then(|inner| inner.strip_suffix(']'))
-        .unwrap_or(host);
-    let port: u16 = port
-        .parse()
-        .with_context(|| format!("{text} has no valid port"))?;
-    Ok(Address::new(host, port)?)
-}
-
-/// Resolves on `SIGTERM` or `SIGINT`, through handlers installed at start.
-async fn stopped(mut terminate: Signal, mut interrupt: Signal) {
-    tokio::select! {
-        _ = terminate.recv() => {}
-        _ = interrupt.recv() => {}
-    }
-}
-
-#[cfg(test)]
-mod write_counter_tests {
-    use super::{Path, SocketAddr, check_write_counter};
-
-    #[test]
-    fn armed_write_authority_requires_one_durable_grant_counter() {
-        let adapters = Some(Path::new("security.json"));
-        let listen = Some(SocketAddr::from(([127, 0, 0, 1], 9444)));
-        let dir = Some(Path::new("grants"));
-        let pg = Some(Path::new("postgres.json"));
-        let check = |local, remote| check_write_counter(adapters, listen, local, remote);
-
-        assert!(check(None, None).is_err());
-        assert!(check(dir, pg).is_err());
-        assert!(check(Some(Path::new("")), None).is_err());
-        assert!(check(dir, None).is_ok());
-        assert!(check(None, pg).is_ok());
-        assert!(check_write_counter(adapters, None, None, None).is_ok());
-        assert!(check_write_counter(None, listen, None, None).is_ok());
-    }
-}
-
-#[cfg(test)]
-mod node_key_tests {
-    use super::{NodeKeyArgs, Parser};
-
-    #[derive(Parser)]
-    struct Selection {
-        #[command(flatten)]
-        keys: NodeKeyArgs,
-    }
-
-    #[test]
-    fn exactly_one_audit_key_source_is_required() {
-        assert!(Selection::try_parse_from(["test"]).is_err());
-        assert!(
-            Selection::try_parse_from(["test", "--node-key", "a", "--node-pkcs11", "b"]).is_err()
-        );
-        for option in ["--node-key", "--node-pkcs11"] {
-            assert!(Selection::try_parse_from(["test", option, "a"]).is_ok());
-            assert!(Selection::try_parse_from(["test", option, "a", option, "b"]).is_err());
-        }
-    }
 }

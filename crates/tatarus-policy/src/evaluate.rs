@@ -118,6 +118,13 @@ impl PolicyStore {
         self.teams.get(namespace).map(TeamPolicy::version)
     }
 
+    /// Iterates every loaded team namespace and its bundle version in deterministic order.
+    pub fn team_versions(&self) -> impl Iterator<Item = (&Namespace, BundleVersion)> {
+        self.teams
+            .iter()
+            .map(|(namespace, team)| (namespace, team.version()))
+    }
+
     /// Whether the floor and every evaluated team bundle in `team_versions`
     /// still match the versions currently loaded in this store.
     ///

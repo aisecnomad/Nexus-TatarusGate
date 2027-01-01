@@ -5,24 +5,16 @@
 //! opening a socket, and connects directly to the validated [`SocketAddr`] list
 //! so a second lookup cannot rebind to a disallowed address.
 
-use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 
 use crate::client::Address;
+use crate::ip_policy::IpPolicy;
 
 /// Maximum resolved socket addresses accepted from a single DNS answer.
 ///
 /// Caps memory and connection-attempt fan-out against adversarial or broken
 /// resolvers returning oversized address sets.
 pub const MAX_RESOLVED_ADDRESSES: usize = 64;
-
-/// AWS EC2 instance-metadata service over IPv6 (`fd00:ec2::254`), located
-/// inside the unique-local range `fc00::/7`.
-const AWS_METADATA_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
-
-/// Alibaba Cloud instance-metadata service (`100.100.100.200`), located inside
-/// the RFC 6598 shared address space `100.64.0.0/10`.
-const ALIBABA_METADATA_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
 
 /// Connect-time IP address policy enforced before opening a TCP socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -46,14 +38,30 @@ pub enum DialPolicy {
 }
 
 impl DialPolicy {
+    /// Converts this policy to the canonical [`IpPolicy`] backing it.
+    #[must_use]
+    pub const fn into_ip_policy(self) -> IpPolicy {
+        match self {
+            Self::Default => IpPolicy::ClusterAndLoopback,
+            Self::ClusterInternal => IpPolicy::InternalBackend,
+            Self::PublicOnly => IpPolicy::PublicOnly,
+        }
+    }
+
+    /// Converts an [`IpPolicy`] into its corresponding [`DialPolicy`].
+    #[must_use]
+    pub const fn from_ip_policy(policy: IpPolicy) -> Self {
+        match policy {
+            IpPolicy::ClusterAndLoopback => Self::Default,
+            IpPolicy::InternalBackend => Self::ClusterInternal,
+            IpPolicy::PublicOnly => Self::PublicOnly,
+        }
+    }
+
     /// Whether `ip` is permitted to be dialled under this policy.
     #[must_use]
     pub fn allows(self, ip: IpAddr) -> bool {
-        match self {
-            Self::Default => is_loopback_ip(ip) || is_cluster_internal_ip(ip),
-            Self::ClusterInternal => is_cluster_internal_ip(ip),
-            Self::PublicOnly => is_globally_routable_ip(ip),
-        }
+        self.into_ip_policy().allows(ip)
     }
 
     /// Checks a resolved address list, requiring at least one address, at most
@@ -115,16 +123,18 @@ pub enum RefusedAddressError {
 pub(crate) async fn resolve_and_validate(
     address: &Address,
     policy: DialPolicy,
-) -> Result<Vec<SocketAddr>, io::Error> {
+) -> Result<Vec<SocketAddr>, ResolveError> {
     if let Ok(ip) = address.host().parse::<IpAddr>() {
         let sock = SocketAddr::new(ip, address.port());
         policy
             .validate_addrs(std::slice::from_ref(&sock))
-            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?;
+            .map_err(ResolveError::Refused)?;
         return Ok(vec![sock]);
     }
 
-    let resolved_iter = tokio::net::lookup_host((address.host(), address.port())).await?;
+    let resolved_iter = tokio::net::lookup_host((address.host(), address.port()))
+        .await
+        .map_err(ResolveError::Lookup)?;
     let cap = MAX_RESOLVED_ADDRESSES.saturating_add(1);
     let mut addrs = Vec::new();
     for sock in resolved_iter.take(cap) {
@@ -132,137 +142,13 @@ pub(crate) async fn resolve_and_validate(
     }
     policy
         .validate_addrs(&addrs)
-        .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?;
+        .map_err(ResolveError::Refused)?;
     Ok(addrs)
 }
 
-fn is_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            if v6.is_loopback() {
-                return true;
-            }
-            v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-    }
-}
-
-fn is_cluster_internal_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_cluster_internal_v4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_cluster_internal_v4(v4),
-            None => is_cluster_internal_v6(v6),
-        },
-    }
-}
-
-fn is_cluster_internal_v4(v4: Ipv4Addr) -> bool {
-    if v4 == ALIBABA_METADATA_V4 {
-        return false;
-    }
-    let [a, b, _, _] = v4.octets();
-    is_globally_routable_v4(v4) || v4.is_private() || (a == 100 && (b & 0xc0) == 64) // 100.64.0.0/10 shared pod/CGNAT space
-}
-
-fn is_cluster_internal_v6(v6: Ipv6Addr) -> bool {
-    if v6 == AWS_METADATA_V6 {
-        return false;
-    }
-    let [first, ..] = v6.segments();
-    is_globally_routable_v6(v6) || (first & 0xfe00) == 0xfc00
-}
-
-fn is_globally_routable_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_globally_routable_v4(v4),
-        IpAddr::V6(v6) => is_globally_routable_v6(v6),
-    }
-}
-
-fn is_globally_routable_v4(v4: Ipv4Addr) -> bool {
-    let [a, b, c, _d] = v4.octets();
-    !(a == 0 // 0.0.0.0/8 unspecified / "this network"
-        || a == 10 // 10.0.0.0/8 RFC 1918
-        || a == 127 // 127.0.0.0/8 loopback
-        || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 shared/CGNAT
-        || (a == 169 && b == 254) // 169.254.0.0/16 link-local & cloud IMDS
-        || (a == 172 && (16..=31).contains(&b)) // 172.16.0.0/12 RFC 1918
-        || (a == 192 && b == 168) // 192.168.0.0/16 RFC 1918
-        || (a == 192 && b == 0 && (c == 0 || c == 2)) // IETF protocol / TEST-NET-1
-        || (a == 192 && b == 88 && c == 99) // 6to4 relay anycast
-        || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
-        || (a == 198 && b == 51 && c == 100) // TEST-NET-2
-        || (a == 203 && b == 0 && c == 113) // TEST-NET-3
-        || a >= 224) // 224/4 multicast + 240/4 reserved/broadcast
-}
-
-fn is_globally_routable_v6(v6: Ipv6Addr) -> bool {
-    if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
-        return false;
-    }
-    if let Some(mapped) = v6.to_ipv4_mapped() {
-        return is_globally_routable_v4(mapped);
-    }
-    let segs = v6.segments();
-    // Unique local fc00::/7 (includes fd00:ec2::254 AWS IMDSv2).
-    if (segs[0] & 0xfe00) == 0xfc00 {
-        return false;
-    }
-    // Link-local fe80::/10 and deprecated site-local fec0::/10.
-    if (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xffc0) == 0xfec0 {
-        return false;
-    }
-    // Discard-only prefix 100::/64 and SRv6 SIDs 5f00::/16.
-    if (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) || segs[0] == 0x5f00 {
-        return false;
-    }
-    // 6to4, Teredo, benchmarking, ORCHID/ORCHIDv2, documentation.
-    if segs[0] == 0x2002
-        || (segs[0] == 0x2001
-            && (segs[1] == 0
-                || (segs[1] == 2 && segs[2] == 0)
-                || (0x10..=0x2f).contains(&segs[1])
-                || segs[1] == 0xdb8))
-        || (segs[0] == 0x3fff && segs[1] <= 0x0fff)
-    {
-        return false;
-    }
-    // Deprecated IPv4-compatible ::/96 and SIIT ::ffff:0:0:0/96.
-    if (segs[0] == 0
-        && segs[1] == 0
-        && segs[2] == 0
-        && segs[3] == 0
-        && segs[4] == 0
-        && segs[5] == 0)
-        || (segs[0] == 0
-            && segs[1] == 0
-            && segs[2] == 0
-            && segs[3] == 0
-            && segs[4] == 0xffff
-            && segs[5] == 0)
-    {
-        return false;
-    }
-    // NAT64 well-known prefix 64:ff9b::/96 -> inspect embedded IPv4 bytes without casts.
-    if segs[0] == 0x0064
-        && segs[1] == 0xff9b
-        && segs[2] == 0
-        && segs[3] == 0
-        && segs[4] == 0
-        && segs[5] == 0
-    {
-        let [a, b] = segs[6].to_be_bytes();
-        let [c, d] = segs[7].to_be_bytes();
-        return is_globally_routable_v4(Ipv4Addr::new(a, b, c, d));
-    }
-    // NAT64 local-use prefix 64:ff9b:1::/48 -> always non-global.
-    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
-        return false;
-    }
-    // Global unicast 2000::/3 only.
-    (segs[0] & 0xe000) == 0x2000
+pub(crate) enum ResolveError {
+    Lookup(std::io::Error),
+    Refused(RefusedAddressError),
 }
 
 #[cfg(test)]

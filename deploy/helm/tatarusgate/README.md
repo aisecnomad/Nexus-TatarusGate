@@ -15,7 +15,7 @@ This chart creates eight single-port ClusterIP Services. Replace `NAME` with the
 | `NAME-revocation:8443` | Revocation StatefulSet (10015) with an mTLS reader and private operator socket. | `/var/lib/tatarus/private/journal` and the private operator directory. |
 | `NAME-wal-0:8443`, `NAME-wal-1:8443`, `NAME-wal-2:8443` | Three StatefulSets, UIDs 10020–10022, each with its own selector, identity and access document. The processor requires two acknowledgements. | Each replica has its own volume. Use separate `/var/lib/tatarus/private/log` and `/var/lib/tatarus/private/guard` directories. |
 
-Envoy uses its listener SVID when contacting the processor. The processor listens with a different key, and only the processor mounts that private key. Envoy's connector-facing TLS connection presents the envoy client certificate. The processor mounts that second key only to present it to the Token Service, so the exchanged token is bound to the certificate Envoy shows the connector. The connector checks that binding. Envoy has no mount for the processor server key, audit key, backend credential, record volume or WAL, so a compromised Envoy cannot impersonate the processor. [Processor binding](../../../crates/tatarus-extproc-server/src/main.rs)
+Envoy uses its listener SVID when contacting the processor. The processor listens with a different key, and only the processor mounts that private key. Envoy's connector-facing TLS connection presents the envoy client certificate. By default (`processor.keylessEgressBinding: false`), the processor mounts that second key to present it to the Token Service so the exchanged token is bound to the certificate Envoy shows the connector. For strict zero-key-sharing isolation between Pods, set `processor.keylessEgressBinding: true` (and enroll both `identities.processor` and `identities.envoyClient` in the Token Service's signed `forwarding_gateways` catalog): the processor then mounts only Envoy's **public** certificate (`tls.crt`, never `tls.key`), authenticates to the Token Service under its own SVID, and asks the Token Service to cryptographically verify and bind child tokens (`cnf`) to Envoy's public certificate. The connector checks that binding. Envoy has no mount for the processor server key, audit key, backend credential, record volume or WAL, so a compromised Envoy cannot impersonate the processor. [Processor binding](../../../crates/tatarus-extproc-server/src/main.rs)
 
 ## Security services and durable initialization
 
@@ -40,8 +40,8 @@ with the same authority. Fence the old writer before recovering the Pod on
 another node. The three WAL members replicate receipts, not session keys,
 budgets or behaviour counts.
 
-Only the staging init container mounts the processor, WAL, revocation, and receipt-ledger
-whole state claims. It creates or repairs the owned `private` directory as mode
+Only the staging init container mounts the processor, tokend, WAL, revocation, and
+receipt-ledger whole state claims. It creates or repairs the owned `private` directory as mode
 `0700`; the serving runtime containers mount only that `subPath` directly at
 `/var/lib/tatarus/private` (or `/var/lib/tatarus/receipt-ledger/private` for the
 standard receipt ledger). The filesystem ancestors of this bind mount come from

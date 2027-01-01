@@ -1461,9 +1461,12 @@ async fn compaction_failure_stops_admission_but_still_retries_pending_outcomes()
     let (_, record) = second.no_answer().await.into_parts();
     assert!(matches!(record, OutcomeRecord::Unrecorded(_)));
 
-    // The first frame needs compaction. Moving the directory keeps both
-    // frames intact but prevents creation of the replacement generation.
-    std::fs::rename(&path, dir.path().join("offline")).unwrap();
+    // The first frame needs compaction. Because FramedLog pins its directory
+    // descriptor (resisting directory-swap/symlink attacks), renaming the
+    // directory no longer breaks compaction; place a directory at the next
+    // generation's temporary path so unlinkat fails closed with EISDIR while
+    // keeping both durable frames intact (works for both root and non-root).
+    std::fs::create_dir(path.join("0000000001-00000000000000000001.log.tmp")).unwrap();
     let wal = rig.replicas.client(2, GENEROUS);
     rig.replicas.set_all(Mode::Ack);
     assert!(matches!(

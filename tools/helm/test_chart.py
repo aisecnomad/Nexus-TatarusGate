@@ -453,6 +453,37 @@ class CompositeChartTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, json.dumps(self.deployments[0]))
 
+    def test_processor_keyless_egress_binding_eliminates_cross_pod_private_key_mount(self) -> None:
+        docs = render({"processor": {"keylessEgressBinding": True}})
+        gateway_doc = next(
+            doc for doc in by_kind(docs, "Deployment") if doc["metadata"]["name"] == "r1a-gateway"
+        )
+        processor_doc = next(
+            doc for doc in by_kind(docs, "StatefulSet") if doc["metadata"]["name"] == "r1a-processor"
+        )
+
+        # Gateway still retains Envoy's client keypair for upstream connector mTLS.
+        gateway_volumes = {v["name"]: v for v in gateway_doc["spec"]["template"]["spec"]["volumes"]}
+        self.assertEqual(
+            {i["key"] for i in gateway_volumes["envoy-client-source"]["secret"]["items"]},
+            {"tls.crt", "tls.key"},
+        )
+
+        # Processor mounts ONLY Envoy's public tls.crt — never tls.key — and omits --envoy-client-private-key.
+        processor_volumes = {
+            v["name"]: v for v in processor_doc["spec"]["template"]["spec"]["volumes"]
+        }
+        self.assertEqual(
+            [i["key"] for i in processor_volumes["envoy-client-source"]["secret"]["items"]],
+            ["tls.crt"],
+        )
+        processor_container = processor_doc["spec"]["template"]["spec"]["containers"][0]
+        args = processor_container["args"]
+        self.assertIn("--envoy-client-certificate-chain", args)
+        self.assertIn("--keyless-egress-binding", args)
+        self.assertNotIn("--envoy-client-private-key", args)
+        self.assertNotIn("/run/tatarus/envoy-client/tls.key", args)
+
     def test_network_policy_splits_envoy_and_processor_blast_radius(self) -> None:
         docs = render(
             {
@@ -3489,7 +3520,7 @@ class CompositeChartTests(unittest.TestCase):
             doc["metadata"]["name"]: doc
             for doc in by_kind(armed_docs, "StatefulSet")
         }
-        for workload in ("r1a-processor", "r1a-revocation", "r1a-wal-0", "r1a-wal-1", "r1a-wal-2"):
+        for workload in ("r1a-processor", "r1a-tokend", "r1a-revocation", "r1a-wal-0", "r1a-wal-1", "r1a-wal-2"):
             pod = by_name[workload]["spec"]["template"]["spec"]
             init = next(c for c in pod["initContainers"] if c["name"] == "stage-inputs")
             self.assertIn({"name": "state", "mountPath": "/var/lib/tatarus"}, init["volumeMounts"])

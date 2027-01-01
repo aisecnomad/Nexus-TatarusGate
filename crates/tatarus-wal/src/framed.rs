@@ -471,6 +471,10 @@ struct Meta {
 }
 
 impl Meta {
+    fn first_seq(&self) -> u64 {
+        self.segments.first().map_or(1, |segment| segment.first_seq)
+    }
+
     fn last_seq(&self) -> u64 {
         self.segments.last().map_or(0, |segment| {
             segment
@@ -505,8 +509,13 @@ enum Command {
         reply: Reply<u64>,
     },
     Replace {
+        first_seq: u64,
         records: Vec<Vec<u8>>,
         reply: Reply<()>,
+    },
+    CompactPrefix {
+        first_seq: u64,
+        reply: Reply<u64>,
     },
 }
 
@@ -708,12 +717,67 @@ impl FramedLog {
     /// poisoned. When the temporary file cannot be created or renamed the old
     /// log is intact and in use.
     pub async fn replace_with(&self, records: Vec<Vec<u8>>) -> Result<(), LogError> {
+        self.replace_starting_at(1, records).await
+    }
+
+    /// Replaces the log with `records`, preserving monotonic sequence numbers
+    /// starting at `first_seq` (`first_seq >= 1`).
+    ///
+    /// When `first_seq > 1`, a CRC-32-authenticated `<generation>.base` file is
+    /// written and synced before the new segment is committed by rename, so
+    /// recovery distinguishes intentional prefix compaction from a missing
+    /// segment (`LogError::Gap`).
+    ///
+    /// # Errors
+    /// Returns [`LogError::InvalidOptions`] when `first_seq == 0`,
+    /// [`LogError::Exhausted`] when sequence numbers would overflow,
+    /// [`LogError::RecordTooLarge`] when a record exceeds the limit, and
+    /// [`LogError::Poisoned`] or [`LogError::Io`] on write/sync failure.
+    pub async fn replace_starting_at(
+        &self,
+        first_seq: u64,
+        records: Vec<Vec<u8>>,
+    ) -> Result<(), LogError> {
+        if first_seq == 0 {
+            return Err(LogError::InvalidOptions);
+        }
+        let count = u64::try_from(records.len()).map_err(|_| LogError::Exhausted)?;
+        if first_seq.checked_add(count).is_none() {
+            return Err(LogError::Exhausted);
+        }
         let max = self.inner.shared.options.max_record_bytes;
         if records.iter().any(|record| record.len() > max) {
             return Err(LogError::RecordTooLarge { max });
         }
         let (reply, answer) = oneshot::channel();
-        self.submit(Command::Replace { records, reply })?;
+        self.submit(Command::Replace {
+            first_seq,
+            records,
+            reply,
+        })?;
+        answer.await.map_err(|_| LogError::Closed)?
+    }
+
+    /// Streams all durable records with sequence numbers at or above `first_seq`
+    /// into a new log generation without loading the retained history into RAM,
+    /// returning the count of retained records.
+    ///
+    /// Preserves monotonic sequence numbers via the CRC-32-authenticated
+    /// `<generation>.base` manifest (`first_seq > 1`) synced before the atomic
+    /// segment rename.
+    ///
+    /// # Errors
+    /// Returns [`LogError::InvalidOptions`] when `first_seq == 0`,
+    /// [`LogError::Gap`] if `first_seq` precedes the current first sequence or
+    /// exceeds `last_seq() + 1`, [`LogError::Corrupt`] if a durable frame is
+    /// damaged, and [`LogError::Poisoned`] or [`LogError::Io`] on write/sync
+    /// failure.
+    pub async fn compact_prefix(&self, first_seq: u64) -> Result<u64, LogError> {
+        if first_seq == 0 {
+            return Err(LogError::InvalidOptions);
+        }
+        let (reply, answer) = oneshot::channel();
+        self.submit(Command::CompactPrefix { first_seq, reply })?;
         answer.await.map_err(|_| LogError::Closed)?
     }
 
@@ -740,8 +804,15 @@ impl FramedLog {
             .map_err(|_| LogError::Closed)?
     }
 
+    /// The first sequence number retained in the log (1 for an uncompacted
+    /// log, or `compacted_through + 1` after prefix compaction).
+    #[must_use]
+    pub fn first_seq(&self) -> u64 {
+        self.inner.shared.meta().first_seq()
+    }
+
     /// The sequence number of the last durable record, or 0 for an empty
-    /// log.
+    /// uncompacted log (or `first_seq - 1` when compacted empty).
     #[must_use]
     pub fn last_seq(&self) -> u64 {
         self.inner.shared.meta().last_seq()
@@ -770,10 +841,17 @@ impl FramedLog {
 // ---- File names ----------------------------------------------------------
 
 const SEGMENT_SUFFIX: &str = ".log";
+const BASE_SUFFIX: &str = ".base";
 const TEMPORARY_SUFFIX: &str = ".tmp";
+const BASE_MAGIC: [u8; 4] = *b"TWB1";
+const BASE_FILE_LEN: usize = 24;
 
 fn segment_name(generation: u64, first_seq: u64) -> String {
     format!("{generation:010}-{first_seq:020}{SEGMENT_SUFFIX}")
+}
+
+fn base_name(generation: u64) -> String {
+    format!("{generation:010}{BASE_SUFFIX}")
 }
 
 fn digits(text: &str, width: usize) -> Option<u64> {
@@ -790,6 +868,143 @@ fn parse_segment_name(name: &str) -> Option<(u64, u64)> {
     Some((digits(generation, 10)?, digits(first_seq, 20)?))
 }
 
+/// Reads `<generation>.base`, or `None` for any other name.
+fn parse_base_name(name: &str) -> Option<u64> {
+    let stem = name.strip_suffix(BASE_SUFFIX)?;
+    digits(stem, 10)
+}
+
+fn write_base_file(dir_fd: &File, generation: u64, first_seq: u64) -> Result<(), LogError> {
+    let mut buf = [0u8; BASE_FILE_LEN];
+    let (payload, crc_slot) = buf.split_at_mut(20);
+    let (magic_slot, rest) = payload.split_at_mut(4);
+    let (gen_slot, seq_slot) = rest.split_at_mut(8);
+    magic_slot.copy_from_slice(&BASE_MAGIC);
+    gen_slot.copy_from_slice(&generation.to_le_bytes());
+    seq_slot.copy_from_slice(&first_seq.to_le_bytes());
+    let crc = crc32(&[payload]);
+    crc_slot.copy_from_slice(&crc.to_le_bytes());
+
+    let final_name = base_name(generation);
+    let temp_name = format!("{final_name}{TEMPORARY_SUFFIX}");
+    match rustix::fs::unlinkat(dir_fd, &temp_name, rustix::fs::AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(error) => {
+            return Err(LogError::Io {
+                during: "clearing an old base marker temporary file",
+                source: error.into(),
+            });
+        }
+    }
+    let mut file = File::from(
+        rustix::fs::openat(
+            dir_fd,
+            &temp_name,
+            rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::EXCL
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::from_raw_mode(FILE_MODE),
+        )
+        .map_err(|source| io_error("creating the base marker")(source.into()))?,
+    );
+    if let Err(source) = file.write_all(&buf).and_then(|()| file.sync_data()) {
+        if let Err(cleanup_err) =
+            rustix::fs::unlinkat(dir_fd, &temp_name, rustix::fs::AtFlags::empty())
+        {
+            tracing::warn!(error = %cleanup_err, "base marker temporary file could not be removed");
+        }
+        return Err(LogError::Io {
+            during: "writing and syncing the base marker",
+            source,
+        });
+    }
+    drop(file);
+    if let Err(source) = rustix::fs::renameat(dir_fd, &temp_name, dir_fd, &final_name) {
+        if let Err(cleanup_err) =
+            rustix::fs::unlinkat(dir_fd, &temp_name, rustix::fs::AtFlags::empty())
+        {
+            tracing::warn!(error = %cleanup_err, "base marker temporary file could not be removed");
+        }
+        return Err(LogError::Io {
+            during: "committing the base marker",
+            source: source.into(),
+        });
+    }
+    dir_fd
+        .sync_all()
+        .map_err(io_error("syncing the log directory after base marker"))
+}
+
+fn read_base_file(
+    dir_fd: &File,
+    name: &std::ffi::OsStr,
+    expected_generation: u64,
+) -> Result<u64, LogError> {
+    let mut file = File::from(
+        rustix::fs::openat(
+            dir_fd,
+            name,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|source| io_error("opening the base marker")(source.into()))?,
+    );
+    let meta = require_private_file(
+        &file,
+        "reading the base marker's metadata",
+        SegmentAccess::Recovery,
+    )?;
+    let expected_len = u64::try_from(BASE_FILE_LEN).unwrap_or(24);
+    if meta.len() != expected_len {
+        return Err(LogError::Corrupt {
+            first_seq: 0,
+            offset: 0,
+        });
+    }
+    let mut buf = [0u8; BASE_FILE_LEN];
+    if read_fully(&mut file, &mut buf).map_err(io_error("reading the base marker"))?
+        != BASE_FILE_LEN
+    {
+        return Err(LogError::Corrupt {
+            first_seq: 0,
+            offset: 0,
+        });
+    }
+    let (payload, crc_slice) = buf.split_at(20);
+    let (magic, rest) = payload.split_at(4);
+    let (gen_bytes, seq_bytes) = rest.split_at(8);
+    let (Ok(gen_arr), Ok(seq_arr), Ok(crc_arr)) = (
+        <[u8; 8]>::try_from(gen_bytes),
+        <[u8; 8]>::try_from(seq_bytes),
+        <[u8; 4]>::try_from(crc_slice),
+    ) else {
+        return Err(LogError::Corrupt {
+            first_seq: 0,
+            offset: 0,
+        });
+    };
+    if magic != BASE_MAGIC || crc32(&[payload]) != u32::from_le_bytes(crc_arr) {
+        return Err(LogError::Corrupt {
+            first_seq: 0,
+            offset: 0,
+        });
+    }
+    let generation = u64::from_le_bytes(gen_arr);
+    let first_seq = u64::from_le_bytes(seq_arr);
+    if generation != expected_generation || first_seq == 0 {
+        return Err(LogError::Corrupt {
+            first_seq: 0,
+            offset: 0,
+        });
+    }
+    Ok(first_seq)
+}
 // ---- Recovery ------------------------------------------------------------
 
 struct Recovered {
@@ -975,6 +1190,7 @@ where
     F: FnMut(u64, &[u8]) -> Result<(), E>,
 {
     let mut found: Vec<(u64, u64, std::ffi::OsString, PathBuf)> = Vec::new();
+    let mut found_bases: Vec<(u64, std::ffi::OsString)> = Vec::new();
     let mut temp_names: Vec<std::ffi::OsString> = Vec::new();
     let scan_fd = rustix::fs::openat(
         dir_fd,
@@ -995,9 +1211,14 @@ where
         if let Some(stem) = name.strip_suffix(TEMPORARY_SUFFIX) {
             // A temporary file is an unfinished replacement. Its rename never
             // happened, so the log it was meant to replace is the log.
-            if parse_segment_name(stem).is_some() {
+            if parse_segment_name(stem).is_some() || parse_base_name(stem).is_some() {
                 temp_names.push(os_name);
             }
+            continue;
+        }
+        if let Some(generation) = parse_base_name(name) {
+            check_plain_at(dir_fd, os_name.as_os_str(), false)?;
+            found_bases.push((generation, os_name));
             continue;
         }
         if let Some((generation, first_seq)) = parse_segment_name(name) {
@@ -1008,6 +1229,11 @@ where
     }
 
     if found.is_empty() {
+        if !found_bases.is_empty() {
+            // A committed base marker without any segment file means segments
+            // were deleted outside the log. Refuse to reopen empty.
+            return Err(LogError::Gap.into());
+        }
         for name in temp_names.drain(..) {
             rustix::fs::unlinkat(dir_fd, name.as_os_str(), rustix::fs::AtFlags::empty())
                 .map_err(|source| io_error("removing an unfinished replacement")(source.into()))?;
@@ -1028,6 +1254,14 @@ where
 
     let generation = found.iter().map(|(g, _, _, _)| *g).max().unwrap_or(0);
     let mut stale_names: Vec<std::ffi::OsString> = Vec::new();
+    let mut base_seq = 1u64;
+    for (base_gen, base_os_name) in found_bases {
+        if base_gen == generation {
+            base_seq = read_base_file(dir_fd, base_os_name.as_os_str(), generation)?;
+        } else {
+            stale_names.push(base_os_name);
+        }
+    }
     found.retain(|(g, _, name, _)| {
         if *g == generation {
             return true;
@@ -1038,7 +1272,7 @@ where
     found.sort_by_key(|(_, first_seq, _, _)| *first_seq);
 
     let mut segments: Vec<SegmentInfo> = Vec::with_capacity(found.len());
-    let mut expected = 1u64;
+    let mut expected = base_seq;
     let mut dropped_bytes = 0u64;
     let mut truncate_tail: Option<(std::ffi::OsString, u64)> = None;
     let last_index = found.len().saturating_sub(1);
@@ -1108,7 +1342,7 @@ where
     Ok(Recovered {
         generation,
         segments,
-        records: expected.saturating_sub(1),
+        records: expected.saturating_sub(base_seq),
         dropped_bytes,
     })
 }
@@ -1492,12 +1726,25 @@ impl Writer {
                         }
                     }
                 }
-                Command::Replace { records, reply } => {
+                Command::Replace {
+                    first_seq,
+                    records,
+                    reply,
+                } => {
                     self.commit(&mut waiting);
                     let result = if self.poisoned {
                         Err(LogError::Poisoned)
                     } else {
-                        self.replace(&records)
+                        self.replace(first_seq, &records)
+                    };
+                    drop(reply.send(result));
+                }
+                Command::CompactPrefix { first_seq, reply } => {
+                    self.commit(&mut waiting);
+                    let result = if self.poisoned {
+                        Err(LogError::Poisoned)
+                    } else {
+                        self.compact_prefix(first_seq)
                     };
                     drop(reply.send(result));
                 }
@@ -1610,12 +1857,18 @@ impl Writer {
         Ok(())
     }
 
-    /// The compaction described on [`FramedLog::replace_with`].
-    fn replace(&mut self, records: &[Vec<u8>]) -> Result<(), LogError> {
+    /// The compaction described on [`FramedLog::replace_with`] and
+    /// [`FramedLog::replace_starting_at`].
+    fn replace(&mut self, first_seq: u64, records: &[Vec<u8>]) -> Result<(), LogError> {
+        let old_generation = self.generation;
         let new_generation = self.generation.checked_add(1).ok_or(LogError::Exhausted)?;
-        let final_name = segment_name(new_generation, 1);
+        let base_file_name = (first_seq > 1).then(|| base_name(new_generation));
+        if first_seq > 1 {
+            write_base_file(&self.shared.dir_fd, new_generation, first_seq)?;
+        }
+        let final_name = segment_name(new_generation, first_seq);
         let final_path = self.shared.dir.join(&final_name);
-        let mut temporary_name = segment_name(new_generation, 1);
+        let mut temporary_name = segment_name(new_generation, first_seq);
         temporary_name.push_str(TEMPORARY_SUFFIX);
         let temporary_path = self.shared.dir.join(&temporary_name);
 
@@ -1628,21 +1881,44 @@ impl Writer {
         ) {
             Ok(()) | Err(rustix::io::Errno::NOENT) => {}
             Err(error) => {
+                if let Some(base) = &base_file_name
+                    && let Err(cleanup_err) = rustix::fs::unlinkat(
+                        &self.shared.dir_fd,
+                        base,
+                        rustix::fs::AtFlags::empty(),
+                    )
+                {
+                    tracing::warn!(error = %cleanup_err, "base marker could not be removed");
+                }
                 return Err(LogError::Io {
                     during: "clearing an old temporary file",
                     source: error.into(),
                 });
             }
         }
-        let mut file = self
-            .opener
-            .create_at(
-                &self.shared.dir_fd,
-                &temporary_path,
-                std::ffi::OsStr::new(&temporary_name),
-            )
-            .map_err(io_error("creating the replacement"))?;
-        let mut info = SegmentInfo::empty(final_path, 1);
+        let mut file = match self.opener.create_at(
+            &self.shared.dir_fd,
+            &temporary_path,
+            std::ffi::OsStr::new(&temporary_name),
+        ) {
+            Ok(file) => file,
+            Err(source) => {
+                if let Some(base) = &base_file_name
+                    && let Err(cleanup_err) = rustix::fs::unlinkat(
+                        &self.shared.dir_fd,
+                        base,
+                        rustix::fs::AtFlags::empty(),
+                    )
+                {
+                    tracing::warn!(error = %cleanup_err, "base marker could not be removed");
+                }
+                return Err(LogError::Io {
+                    during: "creating the replacement",
+                    source,
+                });
+            }
+        };
+        let mut info = SegmentInfo::empty(final_path, first_seq);
         if let Err(error) = write_replacement(file.as_mut(), records, &mut info) {
             // The old log is untouched. A failed write or sync still poisons
             // the log: the process cannot tell what the kernel kept.
@@ -1653,6 +1929,12 @@ impl Writer {
                 rustix::fs::AtFlags::empty(),
             ) {
                 tracing::warn!(error = %cleanup_err, "temporary replacement file could not be removed");
+            }
+            if let Some(base) = &base_file_name
+                && let Err(cleanup_err) =
+                    rustix::fs::unlinkat(&self.shared.dir_fd, base, rustix::fs::AtFlags::empty())
+            {
+                tracing::warn!(error = %cleanup_err, "base marker could not be removed");
             }
             return Err(error);
         }
@@ -1668,6 +1950,12 @@ impl Writer {
                 rustix::fs::AtFlags::empty(),
             ) {
                 tracing::warn!(error = %cleanup_err, "temporary replacement file could not be removed");
+            }
+            if let Some(base) = &base_file_name
+                && let Err(cleanup_err) =
+                    rustix::fs::unlinkat(&self.shared.dir_fd, base, rustix::fs::AtFlags::empty())
+            {
+                tracing::warn!(error = %cleanup_err, "base marker could not be removed");
             }
             return Err(LogError::Io {
                 during: "committing the replacement",
@@ -1710,11 +1998,284 @@ impl Writer {
                 tracing::warn!(%error, "an old log segment could not be removed after compaction");
             }
         }
+        let old_base = base_name(old_generation);
+        match rustix::fs::unlinkat(&self.shared.dir_fd, &old_base, rustix::fs::AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => {
+                tracing::warn!(%error, "an old log base marker could not be removed after compaction");
+            }
+        }
         if let Err(error) = self.shared.dir_fd.sync_all() {
             tracing::warn!(%error, "the log directory could not be synced after compaction");
         }
         Ok(())
     }
+
+    /// Streams all durable frames with `seq >= first_seq` into a new log
+    /// generation using O(1) record buffers, then commits atomically by rename.
+    fn compact_prefix(&mut self, first_seq: u64) -> Result<u64, LogError> {
+        let (current_first, current_segments) = {
+            let meta = self.shared.meta();
+            (meta.first_seq(), meta.segments.clone())
+        };
+        if first_seq < current_first || first_seq > self.next_seq {
+            return Err(LogError::Gap);
+        }
+        let expected_retained = self.next_seq.saturating_sub(first_seq);
+        let old_generation = self.generation;
+        let new_generation = self.generation.checked_add(1).ok_or(LogError::Exhausted)?;
+        let base_file_name = (first_seq > 1).then(|| base_name(new_generation));
+        if first_seq > 1 {
+            write_base_file(&self.shared.dir_fd, new_generation, first_seq)?;
+        }
+        let final_name = segment_name(new_generation, first_seq);
+        let final_path = self.shared.dir.join(&final_name);
+        let mut temporary_name = segment_name(new_generation, first_seq);
+        temporary_name.push_str(TEMPORARY_SUFFIX);
+        let temporary_path = self.shared.dir.join(&temporary_name);
+
+        match rustix::fs::unlinkat(
+            &self.shared.dir_fd,
+            &temporary_name,
+            rustix::fs::AtFlags::empty(),
+        ) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => {
+                if let Some(base) = &base_file_name
+                    && let Err(cleanup_err) = rustix::fs::unlinkat(
+                        &self.shared.dir_fd,
+                        base,
+                        rustix::fs::AtFlags::empty(),
+                    )
+                {
+                    tracing::warn!(error = %cleanup_err, "base marker could not be removed");
+                }
+                return Err(LogError::Io {
+                    during: "clearing an old temporary file",
+                    source: error.into(),
+                });
+            }
+        }
+        let mut file = match self.opener.create_at(
+            &self.shared.dir_fd,
+            &temporary_path,
+            std::ffi::OsStr::new(&temporary_name),
+        ) {
+            Ok(file) => file,
+            Err(source) => {
+                if let Some(base) = &base_file_name
+                    && let Err(cleanup_err) = rustix::fs::unlinkat(
+                        &self.shared.dir_fd,
+                        base,
+                        rustix::fs::AtFlags::empty(),
+                    )
+                {
+                    tracing::warn!(error = %cleanup_err, "base marker could not be removed");
+                }
+                return Err(LogError::Io {
+                    during: "creating the replacement",
+                    source,
+                });
+            }
+        };
+        let mut info = SegmentInfo::empty(final_path, first_seq);
+        let max_record_bytes = self.shared.options.max_record_bytes;
+        match stream_retained_segments(
+            &self.shared.dir_fd,
+            old_generation,
+            &current_segments,
+            first_seq,
+            expected_retained,
+            max_record_bytes,
+            file.as_mut(),
+            &mut info,
+        ) {
+            Ok(()) => {}
+            Err(error) => {
+                self.poison();
+                if let Err(cleanup_err) = rustix::fs::unlinkat(
+                    &self.shared.dir_fd,
+                    &temporary_name,
+                    rustix::fs::AtFlags::empty(),
+                ) {
+                    tracing::warn!(error = %cleanup_err, "temporary replacement file could not be removed");
+                }
+                if let Some(base) = &base_file_name
+                    && let Err(cleanup_err) = rustix::fs::unlinkat(
+                        &self.shared.dir_fd,
+                        base,
+                        rustix::fs::AtFlags::empty(),
+                    )
+                {
+                    tracing::warn!(error = %cleanup_err, "base marker could not be removed");
+                }
+                return Err(error);
+            }
+        }
+        if let Err(source) = rustix::fs::renameat(
+            &self.shared.dir_fd,
+            &temporary_name,
+            &self.shared.dir_fd,
+            &final_name,
+        ) {
+            if let Err(cleanup_err) = rustix::fs::unlinkat(
+                &self.shared.dir_fd,
+                &temporary_name,
+                rustix::fs::AtFlags::empty(),
+            ) {
+                tracing::warn!(error = %cleanup_err, "temporary replacement file could not be removed");
+            }
+            if let Some(base) = &base_file_name
+                && let Err(cleanup_err) =
+                    rustix::fs::unlinkat(&self.shared.dir_fd, base, rustix::fs::AtFlags::empty())
+            {
+                tracing::warn!(error = %cleanup_err, "base marker could not be removed");
+            }
+            return Err(LogError::Io {
+                during: "committing the replacement",
+                source: source.into(),
+            });
+        }
+        if let Err(source) = self.shared.dir_fd.sync_all() {
+            self.poison();
+            return Err(LogError::Io {
+                during: "syncing the log directory after the replacement",
+                source,
+            });
+        }
+
+        let old_names: Vec<String> = {
+            let mut meta = self.shared.meta();
+            let old = meta
+                .segments
+                .iter()
+                .map(|s| segment_name(meta.generation, s.first_seq))
+                .collect();
+            meta.generation = new_generation;
+            meta.segments = vec![info.clone()];
+            old
+        };
+        self.generation = new_generation;
+        self.next_seq = info.next_seq().ok_or(LogError::Exhausted)?;
+        self.active = info;
+        self.file = file;
+        for name in old_names {
+            if let Err(error) =
+                rustix::fs::unlinkat(&self.shared.dir_fd, &name, rustix::fs::AtFlags::empty())
+            {
+                tracing::warn!(%error, "an old log segment could not be removed after compaction");
+            }
+        }
+        let old_base = base_name(old_generation);
+        match rustix::fs::unlinkat(&self.shared.dir_fd, &old_base, rustix::fs::AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => {
+                tracing::warn!(%error, "an old log base marker could not be removed after compaction");
+            }
+        }
+        if let Err(error) = self.shared.dir_fd.sync_all() {
+            tracing::warn!(%error, "the log directory could not be synced after compaction");
+        }
+        Ok(expected_retained)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "descriptor-relative streaming compaction tracks dir_fd, generation, bounds, writer, and output info explicitly"
+)]
+fn stream_retained_segments(
+    dir_fd: &File,
+    generation: u64,
+    segments: &[SegmentInfo],
+    first_seq: u64,
+    expected_retained: u64,
+    max_record_bytes: usize,
+    out_file: &mut dyn SegmentWriter,
+    info: &mut SegmentInfo,
+) -> Result<(), LogError> {
+    let mut buffer = Vec::new();
+    let mut frame = Vec::new();
+    let mut expected_seq = first_seq;
+    let mut written = 0u64;
+
+    for segment in segments {
+        if segment.count == 0 || segment.first_seq.saturating_add(segment.count) <= first_seq {
+            continue;
+        }
+        let skip = first_seq.saturating_sub(segment.first_seq);
+        let stride_index = usize::try_from(skip / OFFSET_STRIDE).unwrap_or(usize::MAX);
+        let (start_offset, skipped_records) = match segment.offsets.get(stride_index) {
+            Some(offset) => (*offset, stride_index_to_records(stride_index)),
+            None => (0, 0),
+        };
+        let mut seq = segment.first_seq.saturating_add(skipped_records);
+        let name = segment_name(generation, segment.first_seq);
+        let mut file = File::from(
+            rustix::fs::openat(
+                dir_fd,
+                &name,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(|source| io_error("opening a segment for compaction")(source.into()))?,
+        );
+        require_private_file(
+            &file,
+            "reading a segment's metadata for compaction",
+            SegmentAccess::Read,
+        )?;
+        file.seek(SeekFrom::Start(start_offset))
+            .map_err(io_error("seeking in a segment for compaction"))?;
+        let mut reader = BufReader::with_capacity(
+            SCAN_BUFFER,
+            file.take(segment.len.saturating_sub(start_offset)),
+        );
+        let segment_end = segment.first_seq.saturating_add(segment.count);
+        while seq < segment_end {
+            match read_frame(&mut reader, max_record_bytes, None, &mut buffer)
+                .map_err(io_error("reading a segment for compaction"))?
+            {
+                Frame::Good(_) => {}
+                Frame::End | Frame::Bad | Frame::ValidOverLimit => {
+                    return Err(LogError::Corrupt {
+                        first_seq: segment.first_seq,
+                        offset: start_offset,
+                    });
+                }
+            }
+            if seq >= first_seq {
+                if seq != expected_seq {
+                    return Err(LogError::Gap);
+                }
+                let frame_len =
+                    FramedLogOptions::frame_len(buffer.len()).ok_or(LogError::Exhausted)?;
+                let length = u32::try_from(buffer.len()).map_err(|_| LogError::Exhausted)?;
+                let length_bytes = length.to_le_bytes();
+                let crc = crc32(&[length_bytes.as_slice(), &buffer]);
+                frame.clear();
+                frame.extend_from_slice(&length_bytes);
+                frame.extend_from_slice(&crc.to_le_bytes());
+                frame.extend_from_slice(&buffer);
+                out_file
+                    .write_all(&frame)
+                    .map_err(io_error("writing the replacement"))?;
+                info.note_frame(frame_len).ok_or(LogError::Exhausted)?;
+                expected_seq = expected_seq.checked_add(1).ok_or(LogError::Exhausted)?;
+                written = written.checked_add(1).ok_or(LogError::Exhausted)?;
+            }
+            seq = seq.saturating_add(1);
+        }
+    }
+    if written != expected_retained {
+        return Err(LogError::Gap);
+    }
+    out_file
+        .sync_data()
+        .map_err(io_error("syncing the replacement"))
 }
 
 fn write_replacement(

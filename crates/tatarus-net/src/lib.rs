@@ -41,6 +41,7 @@ pub mod dial;
 pub mod forwarded;
 pub mod headers;
 pub mod identity;
+pub mod ip_policy;
 pub mod peer;
 pub mod server;
 pub mod tls;
@@ -57,6 +58,7 @@ pub use dial::{DialPolicy, MAX_RESOLVED_ADDRESSES, RefusedAddressError};
 pub use forwarded::{ForwardedActor, ForwardedSvid, ForwardedSvidError};
 pub use headers::strip_untrusted_headers;
 pub use identity::{IdentityError, IdentityPart, IdentityPaths, IdentitySource, WorkloadIdentity};
+pub use ip_policy::{IpPolicy, is_globally_routable_ip};
 pub use peer::{PeerIdentity, PeerIdentityError};
 pub use server::{BoxError, ResponseBody, ServerLimits, ShutdownReport, serve};
 pub use tls::{

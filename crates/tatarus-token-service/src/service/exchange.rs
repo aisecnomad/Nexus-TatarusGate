@@ -99,6 +99,31 @@ pub enum ExchangeCaller {
         /// Request-bound SVID proof verified against [`tatarus_exchange_proof`].
         proof: ForwardedProof,
     },
+    /// A registered processing gateway authenticates with its own distinct workload SVID and
+    /// binds the child `cnf` to a separately attested egress gateway's public X.509-SVID
+    /// (`ActorProof::EndpointVouched`), avoiding cross-pod private key sharing.
+    GatewayForEgress {
+        /// Current mTLS peer of the processing gateway requesting the exchange.
+        peer: PeerIdentity,
+        /// Attested egress forwarding gateway certificate chain verified against this service's
+        /// trust bundle; its thumbprint becomes the child token's `cnf` (`x5t#S256`).
+        egress: ForwardedActor,
+        /// Upstream acting agent verified against this service's trust bundle.
+        actor: ForwardedActor,
+    },
+    /// As [`ExchangeCaller::GatewayForEgress`], paired with a request-bound, replay-protected
+    /// actor SVID proof (`ActorProof::AgentProven`).
+    GatewayForEgressWithProof {
+        /// Current mTLS peer of the processing gateway requesting the exchange.
+        peer: PeerIdentity,
+        /// Attested egress forwarding gateway certificate chain verified against this service's
+        /// trust bundle; its thumbprint becomes the child token's `cnf` (`x5t#S256`).
+        egress: ForwardedActor,
+        /// Upstream acting agent verified against this service's trust bundle.
+        actor: ForwardedActor,
+        /// Request-bound SVID proof verified against [`tatarus_exchange_proof`].
+        proof: ForwardedProof,
+    },
 }
 
 /// RFC 8693 Token Exchange request from an acting agent to call a downstream backend or agent (`RMP-031`, `RMP-045`).
@@ -168,10 +193,11 @@ struct ActiveMintSession<'a> {
     now: UnixMillis,
 }
 
-/// The exchange proof identifies the actor. The egress peer supplies the key
-/// binding, which can be different when a gateway forwards the request.
+/// The exchange proof identifies the actor. The egress certificate supplies
+/// the key binding, which can be a separately attested egress gateway when a
+/// processing gateway authenticates under its own distinct SVID.
 struct ExchangePeer<'a> {
-    egress_peer: &'a PeerIdentity,
+    egress_cert: Certificate<'a>,
     actor_cert: Certificate<'a>,
     actor_pod: &'a PodUid,
     forwarder: Option<(SpiffeId, PodUid)>,
@@ -307,14 +333,34 @@ impl TokenService {
         revocations: &RevocationSet,
         now: UnixMillis,
     ) -> Result<ResourceUri, MintError> {
-        let ExchangeCaller::GatewayWithProof { peer, actor, proof } = &request.caller else {
-            return Err(MintError::HighAssuranceRequiresFreshPop);
+        let (peer, egress, actor, proof) = match &request.caller {
+            ExchangeCaller::GatewayWithProof { peer, actor, proof } => (peer, None, actor, proof),
+            ExchangeCaller::GatewayForEgressWithProof {
+                peer,
+                egress,
+                actor,
+                proof,
+            } => (peer, Some(egress), actor, proof),
+            ExchangeCaller::Direct(_)
+            | ExchangeCaller::Gateway { .. }
+            | ExchangeCaller::GatewayForEgress { .. } => {
+                return Err(MintError::HighAssuranceRequiresFreshPop);
+            }
         };
         revocations.check_transport_peer(peer, peer_pod(peer, now)?)?;
         if !self.catalog.is_forwarding_gateway(peer.spiffe_id()) {
             return Err(MintError::UnregisteredEntry(
                 peer.spiffe_id().as_str().to_owned(),
             ));
+        }
+        if let Some(egress) = egress {
+            let egress_pod = peer_pod(egress, now)?;
+            revocations.check_transport_identity(egress.spiffe_id(), egress_pod)?;
+            if !self.catalog.is_forwarding_gateway(egress.spiffe_id()) {
+                return Err(MintError::UnregisteredEntry(
+                    egress.spiffe_id().as_str().to_owned(),
+                ));
+            }
         }
         peer_pod(actor, now)?;
         // A gateway cannot pair a signed body with another operation's bytes.
@@ -338,10 +384,13 @@ impl TokenService {
         proof_ctx: Option<(&IdentitySource, &dyn ReplayStoreAdapter)>,
         now: UnixMillis,
     ) -> Result<ExchangePeer<'a>, MintError> {
-        let (egress_peer, actor_cert, forwarder, actor_proof) = match &req.caller {
-            ExchangeCaller::Direct(peer) => {
-                (peer, Certificate::from(peer), None, ActorProof::AgentProven)
-            }
+        let (egress_cert, actor_cert, forwarder, actor_proof) = match &req.caller {
+            ExchangeCaller::Direct(peer) => (
+                Certificate::from(peer),
+                Certificate::from(peer),
+                None,
+                ActorProof::AgentProven,
+            ),
             ExchangeCaller::Gateway { peer, actor } => {
                 let gateway_pod = peer_pod(peer, now)?;
                 revocations.check_transport_peer(peer, gateway_pod)?;
@@ -351,9 +400,35 @@ impl TokenService {
                     ));
                 }
                 (
-                    peer,
+                    Certificate::from(peer),
                     Certificate::from(actor),
                     Some((peer.spiffe_id().clone(), gateway_pod.clone())),
+                    ActorProof::EndpointVouched,
+                )
+            }
+            ExchangeCaller::GatewayForEgress {
+                peer,
+                egress,
+                actor,
+            } => {
+                let processor_pod = peer_pod(peer, now)?;
+                revocations.check_transport_peer(peer, processor_pod)?;
+                if !self.catalog.is_forwarding_gateway(peer.spiffe_id()) {
+                    return Err(MintError::UnregisteredEntry(
+                        peer.spiffe_id().as_str().to_owned(),
+                    ));
+                }
+                let egress_pod = peer_pod(egress, now)?;
+                revocations.check_transport_identity(egress.spiffe_id(), egress_pod)?;
+                if !self.catalog.is_forwarding_gateway(egress.spiffe_id()) {
+                    return Err(MintError::UnregisteredEntry(
+                        egress.spiffe_id().as_str().to_owned(),
+                    ));
+                }
+                (
+                    Certificate::from(egress),
+                    Certificate::from(actor),
+                    Some((egress.spiffe_id().clone(), egress_pod.clone())),
                     ActorProof::EndpointVouched,
                 )
             }
@@ -382,18 +457,55 @@ impl TokenService {
                     )
                     .map_err(|e| MintError::InvalidActorProof(e.to_string()))?;
                 (
-                    peer,
+                    Certificate::from(peer),
                     Certificate::from(actor),
                     Some((peer.spiffe_id().clone(), gateway_pod.clone())),
+                    ActorProof::AgentProven,
+                )
+            }
+            ExchangeCaller::GatewayForEgressWithProof {
+                peer,
+                egress,
+                actor,
+                proof,
+            } => {
+                let target_uri_for_proof = self.forwarded_target(req, revocations, now)?;
+                let _processor_pod = peer_pod(peer, now)?;
+                let egress_pod = peer_pod(egress, now)?;
+                let Some((source, store)) = proof_ctx else {
+                    return Err(MintError::HighAssuranceRequiresFreshPop);
+                };
+                let actor_pod = peer_pod(actor, now)?;
+                let proof_req = ProofExchangeRequest::new(
+                    &target_uri_for_proof,
+                    &proof.method,
+                    &proof.body,
+                    &req.subject_token,
+                )
+                .map_err(|e: ProofError| MintError::InvalidActorProof(e.to_string()))?;
+                store
+                    .verify(
+                        source,
+                        actor.spiffe_id(),
+                        actor_pod,
+                        &proof.chain,
+                        &proof.compact_proof,
+                        &proof_req,
+                    )
+                    .map_err(|e| MintError::InvalidActorProof(e.to_string()))?;
+                (
+                    Certificate::from(egress),
+                    Certificate::from(actor),
+                    Some((egress.spiffe_id().clone(), egress_pod.clone())),
                     ActorProof::AgentProven,
                 )
             }
         };
 
         let actor_pod = peer_pod(actor_cert, now)?;
-        let _egress_pod = peer_pod(egress_peer, now)?;
+        let _egress_pod = peer_pod(egress_cert, now)?;
         Ok(ExchangePeer {
-            egress_peer,
+            egress_cert,
             actor_cert,
             actor_pod,
             forwarder,
@@ -875,9 +987,7 @@ impl TokenService {
             spiffe_id: actor_spiffe.clone(),
             entry: Some(tree.caller_agent.name),
             pod_uid: actor_pod.clone(),
-            key: Some(Confirmation::SvidThumbprint(
-                *peer.egress_peer.certificate_thumbprint(),
-            )),
+            key: Some(Confirmation::SvidThumbprint(*peer.egress_cert.thumbprint)),
             // Pass the proof through unchanged for the core mint's multi-hop rule.
             proof: actor_proof,
         };

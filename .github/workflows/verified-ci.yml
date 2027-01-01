@@ -135,7 +135,7 @@ jobs:
     uses: $/.github/workflows/engineering-distribution.yml
 
   fuzz-smoke:
-    name: Fuzz smoke (six parser targets)
+    name: Fuzz smoke (twelve parser targets)
     needs: inventory
     if: needs.inventory.outputs.has_fuzz == 'true'
     uses: $/.github/workflows/fuzz.yml
