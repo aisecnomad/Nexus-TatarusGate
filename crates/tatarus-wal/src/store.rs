@@ -729,6 +729,7 @@ impl WalStore {
             latest: u64,
             has_open_work: bool,
             has_terminal_outcome: bool,
+            seen_outcome_digests: HashSet<Sha256Digest>,
             outcomes: Vec<(Option<Resolution>, Outcome)>,
         }
 
@@ -792,22 +793,34 @@ impl WalStore {
                         | Statement::RevocationAccepted(_) => None,
                     };
                     let is_terminal = outcome.is_some_and(|(_, result)| result != Outcome::Unknown);
+                    let outcome_digest = outcome.map(|_| record.digest());
                     ops.entry(op_id.clone())
                         .and_modify(|life| {
                             life.earliest = life.earliest.min(entry.seq);
                             life.latest = life.latest.max(entry.seq);
                             life.has_open_work |= is_open;
                             life.has_terminal_outcome |= is_terminal;
-                            if let Some(outcome) = outcome {
+                            if let (Some(outcome), Some(digest)) = (outcome, outcome_digest)
+                                && life.seen_outcome_digests.insert(digest)
+                            {
                                 life.outcomes.push(outcome);
                             }
                         })
-                        .or_insert(OpLifecycle {
-                            earliest: entry.seq,
-                            latest: entry.seq,
-                            has_open_work: is_open,
-                            has_terminal_outcome: is_terminal,
-                            outcomes: outcome.into_iter().collect(),
+                        .or_insert_with(|| {
+                            let mut seen_outcome_digests = HashSet::new();
+                            let mut outcomes = Vec::new();
+                            if let (Some(outcome), Some(digest)) = (outcome, outcome_digest) {
+                                seen_outcome_digests.insert(digest);
+                                outcomes.push(outcome);
+                            }
+                            OpLifecycle {
+                                earliest: entry.seq,
+                                latest: entry.seq,
+                                has_open_work: is_open,
+                                has_terminal_outcome: is_terminal,
+                                seen_outcome_digests,
+                                outcomes,
+                            }
                         });
                 }
                 if !conflicting_positions.is_empty() {

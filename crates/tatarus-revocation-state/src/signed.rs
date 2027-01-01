@@ -271,12 +271,25 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
     /// On any error before publication, the current journal and head remain
     /// untouched, any existing file at `next_path` is untouched, and the
     /// staging file is removed best-effort. After publication, a later
-    /// failure leaves the published journal in place.
+    /// failure leaves the published journal in place and marks this writer
+    /// failed so subsequent writes and signed proofs require recovery.
     pub(crate) fn roll_over_into(
         &mut self,
         next_path: &Path,
         retained_payloads: Vec<T>,
     ) -> Result<(Head, Vec<Record<T>>)> {
+        self.roll_over_into_with_post_publish(next_path, retained_payloads, local_file::sync_parent)
+    }
+
+    fn roll_over_into_with_post_publish<F>(
+        &mut self,
+        next_path: &Path,
+        retained_payloads: Vec<T>,
+        post_publish: F,
+    ) -> Result<(Head, Vec<Record<T>>)>
+    where
+        F: FnOnce(&Path) -> Result<()>,
+    {
         use std::fs::{self, OpenOptions};
         use std::os::unix::fs::OpenOptionsExt;
 
@@ -307,6 +320,7 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
             .context("create compacted revocation journal staging file")?;
         drop(staged);
 
+        let mut published = false;
         let build = (|| -> Result<(File, Head, Vec<Record<T>>)> {
             let mut next_file = local_file::open_journal(&temp_path, false)?;
             next_file
@@ -355,9 +369,10 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
             // After this link exists the generation is durable. A later failure
             // must not delete it: recovery may already select that path.
             fs::hard_link(&temp_path, next_path).context("publish compacted revocation journal")?;
+            published = true;
             fs::remove_file(&temp_path)
                 .context("remove compacted revocation journal staging link")?;
-            local_file::sync_parent(next_path)?;
+            post_publish(next_path)?;
             Ok((next_file, next_head, next_records))
         })();
 
@@ -368,6 +383,9 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
                 Ok((previous_head, next_records))
             }
             Err(error) => {
+                if published {
+                    self.failed = true;
+                }
                 drop(fs::remove_file(&temp_path));
                 Err(error)
             }
@@ -475,5 +493,110 @@ fn scan<T: Serialize + DeserializeOwned>(
             .complete_bytes
             .checked_add(size as u64)
             .context("journal byte position overflow")?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    use anyhow::bail;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const TEST_DOMAIN: &str = "tatarusgate.revocation.test.v1";
+
+    #[test]
+    fn post_publication_rollover_failure_keeps_published_file_and_fences_old_writer() {
+        let dir = TempDir::new().expect("tempdir");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).expect("chmod 0700");
+        let gen0 = dir.path().join("gen0.ndjson");
+        let gen1 = dir.path().join("gen1.ndjson");
+        let key = SigningKey::generate(SignatureAlgorithm::Ed25519).expect("ed25519 key");
+        let pub_key = key.public_key();
+
+        let mut journal: Journal<String> =
+            Journal::open(&gen0, TEST_DOMAIN, "cluster-a", key, 16, true, |_| Ok(()))
+                .expect("open gen0");
+        journal.append("first".to_owned()).expect("append first");
+        journal.append("second".to_owned()).expect("append second");
+
+        let err = journal
+            .roll_over_into_with_post_publish(&gen1, vec!["second".to_owned()], |_| {
+                bail!("simulated post-publication parent sync failure")
+            })
+            .expect_err("post-publication failure must return Err");
+        assert!(
+            err.to_string()
+                .contains("simulated post-publication parent sync failure"),
+            "unexpected error: {err:#}"
+        );
+
+        // The published generation must stay durable and replayable on disk.
+        let mut published_file = local_file::open_journal(&gen1, false).expect("open gen1");
+        let mut replayed = Vec::new();
+        let head = replay(
+            &mut published_file,
+            TEST_DOMAIN,
+            "cluster-a",
+            &pub_key,
+            16,
+            |rec: Record<String>| {
+                replayed.push(rec.body.payload);
+                Ok(())
+            },
+        )
+        .expect("replay published gen1");
+        assert_eq!(head.sequence, 1);
+        assert_eq!(replayed, vec!["second".to_owned()]);
+
+        // The superseded writer must be fenced so it cannot accept divergent kills or sign proofs.
+        let append_err = journal
+            .append("divergent".to_owned())
+            .expect_err("fenced writer must refuse append");
+        assert!(
+            append_err
+                .to_string()
+                .contains("journal requires operator recovery"),
+            "unexpected append error: {append_err:#}"
+        );
+        let sign_err = journal
+            .signing_key()
+            .expect_err("fenced writer must refuse signing proofs");
+        assert!(
+            sign_err
+                .to_string()
+                .contains("journal requires operator recovery"),
+            "unexpected signing_key error: {sign_err:#}"
+        );
+    }
+
+    #[test]
+    fn pre_publication_rollover_collision_leaves_old_writer_healthy() {
+        let dir = TempDir::new().expect("tempdir");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).expect("chmod 0700");
+        let gen0 = dir.path().join("gen0.ndjson");
+        let existing = dir.path().join("existing.ndjson");
+        fs::write(&existing, b"sentinel").expect("write sentinel");
+        fs::set_permissions(&existing, Permissions::from_mode(0o600)).expect("chmod sentinel");
+
+        let key = SigningKey::generate(SignatureAlgorithm::Ed25519).expect("ed25519 key");
+        let mut journal: Journal<String> =
+            Journal::open(&gen0, TEST_DOMAIN, "cluster-a", key, 16, true, |_| Ok(()))
+                .expect("open gen0");
+        journal.append("first".to_owned()).expect("append first");
+
+        assert!(
+            journal
+                .roll_over_into(&existing, vec!["first".to_owned()])
+                .is_err()
+        );
+        assert_eq!(fs::read(&existing).expect("read sentinel"), b"sentinel");
+        // Because publication did not happen, the original writer remains healthy.
+        journal
+            .append("still-writable".to_owned())
+            .expect("old writer remains healthy on pre-publication refusal");
     }
 }
