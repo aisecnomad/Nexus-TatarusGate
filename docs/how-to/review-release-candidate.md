@@ -130,7 +130,10 @@ ssh-keygen -Y sign -n binary-rebuild-v1@tatarusgate -f "$BUILDER_SIGNER" "$OUT/b
 
 Keep the resulting `builder.sig` in `PROOFS`. Provision `TRUST` independently
 with `builder.pub`, `maintainer-1.pub` and `maintainer-2.pub`, each a dedicated
-OpenSSH Ed25519 key. Never read these pins from the artifact bundle. Check
+OpenSSH Ed25519 key. For production, follow the
+[FIDO2 enrollment procedure](verify-release-distribution.md#establish-trust-independently)
+for both maintainers and pin their `sk-ssh-ed25519@openssh.com` public keys.
+Never read these pins from the artifact bundle. Check
 that the two reviewers are different people. For production, confirm that
 the independent builder has separate administrators. A test-environment
 review may use a second clean build under the same administrator, with
@@ -194,7 +197,7 @@ independently.
 ```sh
 set -eu
 review_candidate() {
-  python3 -I -B "$POLICY/tools/traceability/release_candidate.py" "$1" \
+  python3 -I -B "$POLICY/tools/traceability/release_candidate.py" "$@" \
     --profile production \
     --tag "$TAG" --commit "$COMMIT" --binaries "$BINARIES" \
     --environment "$ENVIRONMENT" --deployment "$DEPLOYMENT" \
@@ -213,7 +216,9 @@ ssh-keygen -Y sign -n candidate-review-v3@tatarusgate -f "$REVIEWER_SIGNER" "$OU
 
 Store the signatures as `maintainer-1.sig` and `maintainer-2.sig` under
 `PROOFS` according to the protected key assignments. The verification service
-runs the same shell function with its own inputs and `review_candidate verify`.
+runs the same shell function with its own inputs. For production, run
+`review_candidate verify --custody hardware` and require `custody` to read
+`hardware`. Offline drills can run `review_candidate verify --custody rehearsal`.
 Require success and matching `profile` and `record_sha256` for each retained review.
 The result identifies the exact hashes to use downstream. Never reread a
 mutable staging path for publication.

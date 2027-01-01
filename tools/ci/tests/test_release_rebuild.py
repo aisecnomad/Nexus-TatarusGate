@@ -1,5 +1,6 @@
 """Exercise the independent source rebuild with real git archives and disposable SSH keys."""
 
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -9,10 +10,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_release_gate import envelope, good_statement, LOCK
 from test_release_on_main import git
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import release_rebuild  # noqa: E402
 
 COMMAND = Path(__file__).resolve().parents[1] / "release_rebuild.py"
 NAMESPACE = "source-rebuild-v1@tatarusgate"
@@ -147,3 +152,92 @@ class IndependentRebuild(unittest.TestCase):
             shutil.copy(COMMAND.parent / name, policy)
         self.run_cli("verify", *self.refs, *self.options, "--provenance", "provenance", expected=1,
                      command=policy / COMMAND.name, reason=b"fetch_slsa_verifier.sh")
+
+
+class SignatureKeyCustody(unittest.TestCase):
+    """The detached-signature check accepts one key of two forms, and refuses a
+    file-backed key wherever hardware custody is required."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.pub = self.root / "role.pub"
+        self.sig = self.root / "role.sig"
+        self.sig.write_bytes(b"detached signature")
+        self.record = b"record to sign"
+        # verify_detached writes into a fresh workspace every time it runs.
+        self.checked = 0
+
+    def check(self, hardware):
+        self.checked += 1
+        workspace = self.root / f"workspace-{self.checked}"
+        workspace.mkdir()
+        return release_rebuild.verify_detached(
+            self.pub, self.sig, workspace, self.record, NAMESPACE, hardware=hardware
+        )
+
+    @staticmethod
+    def key(algorithm, application=None):
+        """Build public wire-format fixtures only. No authenticator is required."""
+        def string(value):
+            return len(value).to_bytes(4, "big") + value
+
+        body = string(algorithm) + string(bytes(range(32)))
+        if application is not None:
+            body += string(application)
+        return algorithm + b" " + base64.b64encode(body)
+
+    def test_file_backed_key_is_refused_under_hardware_custody(self):
+        self.pub.write_bytes(self.key(b"ssh-ed25519") + b"\n")
+        with self.assertRaisesRegex(ValueError, "hardware-held FIDO2"):
+            self.check(hardware=True)
+
+    def test_openssh_recognizes_the_fido2_keys_accepted_under_both_custodies(self):
+        if not (shutil.which("ssh-keygen") or os.environ.get("CI")):
+            self.skipTest("ssh-keygen is not installed")
+        for application in (b"ssh:", b"ssh:review", b"ssh:reviewer"):
+            with self.subTest(application=application):
+                key = self.key(b"sk-ssh-ed25519@openssh.com", application)
+                self.pub.write_bytes(key + b" maintainer\n")
+                parsed = subprocess.run(["ssh-keygen", "-l", "-f", self.pub],
+                                        capture_output=True, check=True)
+                self.assertIn(b"ED25519-SK", parsed.stdout)
+                for hardware in (False, True):
+                    self.assertEqual(release_rebuild.canonical_ed25519(
+                        self.pub.read_bytes(), hardware), key)
+                    # The fixture has no private key. Real OpenSSH must still
+                    # reject the placeholder signature after the key check.
+                    with self.assertRaisesRegex(ValueError, "independent signature"):
+                        self.check(hardware)
+                    allowed = self.root / f"workspace-{self.checked}" / "allowed"
+                    self.assertEqual(allowed.read_bytes(), b"rebuild " + key + b"\n")
+
+    def test_any_other_key_form_is_refused_before_verification(self):
+        ordinary = self.key(b"ssh-ed25519")
+        sk = b"sk-ssh-ed25519@openssh.com"
+        fido = self.key(sk, b"ssh:")
+        for line in (
+            ordinary[:-1],
+            b"ecdsa-sha2-nistp256 " + b"A" * 80,
+            b"sk-ecdsa-sha2-nistp256@openssh.com " + b"A" * 140,
+            sk + b" " + b"A" * 60,
+            sk + b" " + b"A" * 50 + b"=" + b"A" * 49,
+            self.key(sk, b"ssh:" + b"x" * 400),
+            ordinary + b" second@key\n" + ordinary,
+            b"rebuild " + ordinary,
+            fido.replace(sk, b"ssh-ed25519-sk"),
+            sk + b" " + ordinary.split()[1],
+            self.key(sk),
+            self.key(sk, b""),
+            self.key(sk, b"ssh:review\0extra"),
+            self.key(b"ssh-ed25519", b"ssh:"),
+            fido[:-4],
+            fido + b"=",
+            sk + b" " + b"A" * 100,
+        ):
+            with self.subTest(line=line[:28]), patch.object(release_rebuild, "run") as run:
+                self.pub.write_bytes(line + b"\n")
+                with self.assertRaisesRegex(ValueError, "expected one trusted Ed25519"):
+                    self.check(hardware=False)
+                run.assert_not_called()

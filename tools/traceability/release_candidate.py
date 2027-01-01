@@ -52,11 +52,25 @@ def inventory(directory: Path, tag: str, commit: str) -> dict:
     }
 
 
-def verify_role(role: str, trusted: Path, proofs: Path, record: bytes, namespace: str) -> bytes:
+def add_custody_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--custody", choices=("rehearsal", "hardware"), default="rehearsal",
+        help="Require OpenSSH Ed25519 security keys for both reviewers in hardware mode.",
+    )
+
+
+def verify_role(role: str, trusted: Path, proofs: Path, record: bytes, namespace: str,
+                hardware: bool = False) -> bytes:
+    """Verify one role's detached signature against its dedicated trusted key.
+
+    With ``hardware`` the independently provisioned key must be the OpenSSH
+    Ed25519 security-key type.
+    """
     with TemporaryDirectory() as tmp:
         try:
             return rebuild.verify_detached(
-                trusted / f"{role}.pub", proofs / f"{role}.sig", Path(tmp), record, namespace
+                trusted / f"{role}.pub", proofs / f"{role}.sig", Path(tmp), record, namespace,
+                hardware=hardware,
             )
         except ValueError as error:
             raise ValueError(f"{role} signature check failed") from error
@@ -125,12 +139,13 @@ def check(args: argparse.Namespace) -> bytes:
         return reviewer_input
     keys = {builder}
     for role in ("maintainer-1", "maintainer-2"):
-        key = verify_role(role, args.trust, args.proofs, reviewer_input, REVIEW)
+        key = verify_role(role, args.trust, args.proofs, reviewer_input, REVIEW,
+                          hardware=args.custody == "hardware")
         if key in keys:
             raise ValueError("builder and maintainer keys must all be distinct")
         keys.add(key)
     return encode({
-        "gate": "binary-rebuild-and-review-only",
+        "gate": "binary-rebuild-and-review-only", "custody": args.custody,
         "profile": qualification,
         "record_sha256": hashlib.sha256(reviewer_input).hexdigest(),
         "build": build,
@@ -164,6 +179,8 @@ def main() -> int:
             sub.add_argument("--image-inventory", type=Path, required=True)
             sub.add_argument("--trust", type=Path, required=True)
             sub.add_argument("--proofs", type=Path, required=True)
+        if name == "verify":
+            add_custody_argument(sub)
     try:
         sys.stdout.buffer.write(check(parser.parse_args()))
     except (ValueError, OSError) as error:
