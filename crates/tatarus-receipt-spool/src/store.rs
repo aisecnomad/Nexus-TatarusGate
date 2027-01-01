@@ -45,8 +45,29 @@ pub(crate) struct Directory {
     ino: u64,
 }
 
+/// `Path` drops a trailing slash and a trailing `.` from its components, but
+/// `lstat` and `open` follow a symlink when the spelling ends in `/` or `/.`.
+/// Refuse those spellings so the final component is inspected as itself.
+fn path_spelling_is_plain(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || (bytes != b"/" && bytes.ends_with(b"/")) {
+        return false;
+    }
+    let absolute = bytes.first() == Some(&b'/');
+    bytes
+        .split(|byte| *byte == b'/')
+        .enumerate()
+        .all(|(index, segment)| {
+            if segment.is_empty() {
+                absolute && index == 0
+            } else {
+                segment != b"." && segment != b".."
+            }
+        })
+}
+
 fn check_spool_ancestors(path: &Path) -> Result<(), SpoolError> {
-    if path.as_os_str().is_empty()
+    if !path_spelling_is_plain(path)
         || path
             .components()
             .any(|part| part == std::path::Component::ParentDir)
@@ -1040,6 +1061,22 @@ mod tests {
         let traversal = outer.path().join("sub").join("..").join("spool");
         assert!(matches!(
             super::Directory::open(&traversal, true),
+            Err(SpoolError::NotPlain)
+        ));
+
+        let real = outer.path().join("real-spool");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let alias = outer.path().join("alias-spool");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let trailing = std::path::PathBuf::from(format!("{}/", alias.display()));
+        let dotted = alias.join(".");
+        assert!(matches!(
+            super::Directory::open(&trailing, true),
+            Err(SpoolError::NotPlain)
+        ));
+        assert!(matches!(
+            super::Directory::open(&dotted, true),
             Err(SpoolError::NotPlain)
         ));
 

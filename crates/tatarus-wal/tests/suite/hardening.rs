@@ -317,6 +317,24 @@ async fn framed_log_refuses_parent_traversal_and_writable_parent_directories() {
         Err(LogError::NotPlain)
     ));
 
+    // A trailing slash or `.` makes lstat follow the symlink, so the spelling
+    // itself must be refused before the directory is opened.
+    let real = outer.path().join("real-log");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let alias = outer.path().join("alias-log");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let trailing = std::path::PathBuf::from(format!("{}/", alias.display()));
+    let dotted = alias.join(".");
+    assert!(matches!(
+        FramedLog::open(&trailing, options, &mut |_, _| {}),
+        Err(LogError::NotPlain)
+    ));
+    assert!(matches!(
+        FramedLog::open(&dotted, options, &mut |_, _| {}),
+        Err(LogError::NotPlain)
+    ));
+
     let writable_parent = outer.path().join("shared");
     std::fs::create_dir(&writable_parent).unwrap();
     std::fs::set_permissions(&writable_parent, std::fs::Permissions::from_mode(0o770)).unwrap();

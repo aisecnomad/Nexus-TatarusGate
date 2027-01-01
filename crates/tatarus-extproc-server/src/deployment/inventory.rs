@@ -509,9 +509,7 @@ mod tests {
         release.wait().await;
 
         for handle in handles {
-            let Ok(out) = handle.await else {
-                continue;
-            };
+            let out = handle.await.expect("probe task joins");
             assert_eq!(out, Some(vec![Value::from("v1")]));
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);

@@ -752,8 +752,29 @@ fn check_plain(path: &Path, directory: bool) -> Result<fs::Metadata, LogError> {
     Ok(metadata)
 }
 
+/// `Path` drops a trailing slash and a trailing `.` from its components, but
+/// `lstat` and `open` follow a symlink when the spelling ends in `/` or `/.`.
+/// Refuse those spellings so the final component is inspected as itself.
+fn path_spelling_is_plain(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || (bytes != b"/" && bytes.ends_with(b"/")) {
+        return false;
+    }
+    let absolute = bytes.first() == Some(&b'/');
+    bytes
+        .split(|byte| *byte == b'/')
+        .enumerate()
+        .all(|(index, segment)| {
+            if segment.is_empty() {
+                absolute && index == 0
+            } else {
+                segment != b"." && segment != b".."
+            }
+        })
+}
+
 fn check_directory_ancestors(dir: &Path) -> Result<(), LogError> {
-    if dir.as_os_str().is_empty()
+    if !path_spelling_is_plain(dir)
         || dir
             .components()
             .any(|part| part == std::path::Component::ParentDir)

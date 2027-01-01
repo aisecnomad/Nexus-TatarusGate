@@ -775,6 +775,17 @@ fn journal_refuses_symlinked_directories_parent_traversal_and_writable_modes() {
     let head_link = outer.path().join("head-link");
     symlink(f.witness.path(), &head_link).unwrap();
 
+    // A trailing slash or `.` makes the open follow the symlink. Those
+    // spellings must be refused as well as the bare symlink path.
+    let trailing = std::path::PathBuf::from(format!("{}/", data_link.display()));
+    let dotted = data_link.join(".");
+    let mut cfg = f.config();
+    cfg.data_dir = &trailing;
+    assert!(DurableAuditLedger::open(cfg, floor).is_err());
+    let mut cfg = f.config();
+    cfg.data_dir = &dotted;
+    assert!(DurableAuditLedger::open(cfg, floor).is_err());
+
     // Symlinked data_dir or head_dir must be refused on both open and open_read_only.
     let mut cfg = f.config();
     cfg.data_dir = &data_link;
