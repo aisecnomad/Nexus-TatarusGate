@@ -1,5 +1,7 @@
 {{- include "tg.validate" . }}
 {{- $root := . }}
+{{- $spiffeCsi := $root.Values.spiffeCsi | default dict }}
+{{- $spiffeEnabled := $spiffeCsi.enabled | default false }}
 {{- $gwName := printf "%s-gateway" $root.Release.Name }}
 {{- $gwCtx := dict "root" $root "component" "gateway" }}
 ---
@@ -89,6 +91,9 @@ spec:
           volumeMounts:
             - {name: gateway-private, mountPath: /run/tatarus, readOnly: true}
             - {name: envoy-config, mountPath: /etc/tatarus, readOnly: true}
+            {{- if $spiffeEnabled }}
+            - {name: spiffe-workload-api, mountPath: {{ $spiffeCsi.mountPath | quote }}, readOnly: true}
+            {{- end }}
       volumes:
         - name: envoy-config
           configMap: {name: {{ $gwName }}-bootstrap}
@@ -103,6 +108,12 @@ spec:
             defaultMode: 0400
         - name: gateway-private
           emptyDir: {medium: Memory, sizeLimit: 4Mi}
+        {{- if $spiffeEnabled }}
+        - name: spiffe-workload-api
+          csi:
+            driver: {{ $spiffeCsi.driver | quote }}
+            readOnly: true
+        {{- end }}
 {{- $roles := list (dict "name" "processor" "binary" "tatarus-extproc-server" "port" 9443 "uid" 10011) (dict "name" "connector" "binary" "tatarus-connector" "port" 8443 "uid" 10012) (dict "name" "tokend" "binary" "tatarus-tokend" "port" 8443 "uid" 10014) (dict "name" "revocation" "binary" "tatarusctl" "port" 8443 "uid" 10015) }}
 {{- range $n := until 3 }}
 {{- $roles = append $roles (dict "name" "wal" "binary" "tatarus-wald" "port" 8443 "uid" (add 10020 $n) "ordinal" $n) }}
@@ -400,10 +411,11 @@ spec:
             {{- end }}
             {{- if $connector }}
             - {name: socket, mountPath: /run/backend, readOnly: true}
-            {{- else if $processor }}
-            - {name: state, mountPath: /var/lib/tatarus/private, subPath: private}
             {{- else }}
-            - {name: state, mountPath: /var/lib/tatarus}
+            - {name: state, mountPath: /var/lib/tatarus/private, subPath: private}
+            {{- end }}
+            {{- if $spiffeEnabled }}
+            - {name: spiffe-workload-api, mountPath: {{ $spiffeCsi.mountPath | quote }}, readOnly: true}
             {{- end }}
         {{- if $armed }}
         - name: opa
@@ -467,7 +479,7 @@ spec:
             - {name: ledger-data, mountPath: /var/lib/ledger/data/private, subPath: private}
             - {name: ledger-head, mountPath: /var/lib/ledger/head/private, subPath: private}
             {{- else }}
-            - {name: receipt-ledger-state, mountPath: /var/lib/tatarus/receipt-ledger}
+            - {name: receipt-ledger-state, mountPath: /var/lib/tatarus/receipt-ledger/private, subPath: private}
             {{- end }}
         {{- end }}
         {{- if $connector }}
@@ -591,6 +603,12 @@ spec:
         {{- if $claim }}
         - name: state
           persistentVolumeClaim: {claimName: {{ $claim | quote }}}
+        {{- end }}
+        {{- if $spiffeEnabled }}
+        - name: spiffe-workload-api
+          csi:
+            driver: {{ $spiffeCsi.driver | quote }}
+            readOnly: true
         {{- end }}
   {{- if or (not $claim) (and $armed (not $encrypted) (not $ledgerClaim)) }}
   volumeClaimTemplates:

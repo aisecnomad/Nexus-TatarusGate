@@ -944,4 +944,32 @@ mod tests {
         }
         assert_eq!(aliases, 15);
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+        #[test]
+        fn arbitrary_tokens_and_claim_bytes_never_panic_and_refuse_forgeries(
+            raw_token in "\\PC{0,256}",
+            raw_claims in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..256),
+            header in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..96),
+            sig in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..80),
+        ) {
+            DelegationClaims::from_json(&raw_claims).ok();
+
+            let key = SigningKey::generate(SignatureAlgorithm::Es256).unwrap();
+            let iss = claims().iss;
+            let keys = IssuerKeys::uncertified(iss, [(key.key_id(), key.public_key())]).unwrap();
+            let now = UnixMillis(1_700_000_000_000);
+
+            proptest::prop_assert!(verify(&raw_token, &keys, now).is_err());
+
+            let forged = format!(
+                "{}.{}.{}",
+                tatarus_crypto::b64url_encode(&header),
+                tatarus_crypto::b64url_encode(&raw_claims),
+                tatarus_crypto::b64url_encode(&sig),
+            );
+            proptest::prop_assert!(verify(&forged, &keys, now).is_err());
+        }
+    }
 }

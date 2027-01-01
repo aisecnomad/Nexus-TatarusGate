@@ -17,8 +17,7 @@
 //!
 //! Step 3 is one critical section, so concurrent calls cannot together pass a
 //! budget, a tree limit or a detector threshold that each of them alone would
-//! respect. A cumulative grant debit or a durable accounting sync can still
-//! wait under this lock.
+//! respect. A durable accounting sync can still wait under this lock.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -44,6 +43,21 @@ struct State {
     journal: Option<crate::accounting::LocalAccounting>,
     failed: bool,
     used: bool,
+}
+
+struct DebitPanicGuard<'a> {
+    shared: &'a SharedEngine,
+    armed: bool,
+}
+
+impl Drop for DebitPanicGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut state) = self.shared.engine.lock()
+        {
+            state.failed = true;
+        }
+    }
 }
 
 impl SharedEngine {
@@ -102,6 +116,9 @@ impl SharedEngine {
         mut replacement: DecisionEngine,
     ) -> Result<(), crate::AccountingError> {
         self.with(|current| {
+            if current.has_pending_debit() {
+                return Err(crate::AccountingError::Configuration);
+            }
             if current.accounting_id.is_some() {
                 replacement.restore_accounting(current.accounting_snapshot()?)?;
                 replacement.accounting_id.clone_from(&current.accounting_id);
@@ -208,11 +225,13 @@ impl SharedEngine {
     }
 
     /// Evaluates one call as [`DecisionEngine::evaluate_call`] does, without
-    /// holding up the others while `advisor` answers.
+    /// holding up the others while `advisor` or [`crate::GrantCounter::debit`]
+    /// answers.
     ///
-    /// The time is read from `clock` twice: when the call is judged, and
-    /// again under the lock when it is committed. Budgets, windows and limits
-    /// then see calls in the order in which they were counted.
+    /// The time is read from `clock` when the call is judged, and again under
+    /// the lock when it is committed. Budgets, windows and limits see calls in
+    /// the order in which they were counted, while external cumulative grant
+    /// debits execute outside the global mutex against fenced reservations.
     ///
     /// # Errors
     /// [`EnginePoisoned`] when the engine's state cannot be trusted. Nothing
@@ -225,7 +244,18 @@ impl SharedEngine {
     ) -> Result<EvaluationOutput, EnginePoisoned> {
         let evaluation = self.inspect(|engine| engine.begin(req))?;
         let judgement = evaluation.judge(req, advisor, clock.now());
-        self.with(|engine| engine.commit(req, judgement, clock.now()))
+        match self.with(|engine| engine.prepare_commit(req, judgement, clock.now()))? {
+            std::ops::ControlFlow::Break(output) => Ok(output),
+            std::ops::ControlFlow::Continue(pending) => {
+                let mut guard = DebitPanicGuard {
+                    shared: self,
+                    armed: true,
+                };
+                let debited = pending.execute_debit(&req.operation_id);
+                guard.armed = false;
+                self.with(|engine| engine.finish_grant_debit(req, *pending, debited, clock.now()))
+            }
+        }
     }
 
     /// Evaluate the buffered gateway path with a write fence per tenant and
@@ -243,7 +273,18 @@ impl SharedEngine {
     ) -> Result<EvaluationOutput, EnginePoisoned> {
         let evaluation = self.inspect(|engine| engine.begin(req))?;
         let judgement = evaluation.judge(req, advisor, clock.now());
-        self.with(|engine| engine.commit_gateway(req, judgement, clock.now()))
+        match self.with(|engine| engine.prepare_commit_gateway(req, judgement, clock.now()))? {
+            std::ops::ControlFlow::Break(output) => Ok(output),
+            std::ops::ControlFlow::Continue(pending) => {
+                let mut guard = DebitPanicGuard {
+                    shared: self,
+                    armed: true,
+                };
+                let debited = pending.execute_debit(&req.operation_id);
+                guard.armed = false;
+                self.with(|engine| engine.finish_grant_debit(req, *pending, debited, clock.now()))
+            }
+        }
     }
 
     /// Assesses a call through Gate 4, Cedar, and any configured advisor

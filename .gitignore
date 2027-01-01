@@ -27,7 +27,10 @@ __pycache__/
 *.profraw
 *.profdata
 /fuzz/artifacts/
-/fuzz/corpus/
+/fuzz/corpus/*
+!/fuzz/corpus/fuzz_*
+/fuzz/corpus/fuzz_*/*
+!/fuzz/corpus/fuzz_*/seed-*
 /fuzz/target/
 
 # Scratch files left by mutation testing must never be committed

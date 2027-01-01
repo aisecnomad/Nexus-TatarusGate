@@ -957,7 +957,63 @@ fn check_plain(path: &Path, directory: bool) -> Result<fs::Metadata, LogError> {
     Ok(metadata)
 }
 
+/// `Path` drops a trailing slash and a trailing `.` from its components, but
+/// `lstat` and `open` follow a symlink when the spelling ends in `/` or `/.`.
+/// Refuse those spellings so the final component is inspected as itself.
+fn path_spelling_is_plain(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || (bytes != b"/" && bytes.ends_with(b"/")) {
+        return false;
+    }
+    let absolute = bytes.first() == Some(&b'/');
+    bytes
+        .split(|byte| *byte == b'/')
+        .enumerate()
+        .all(|(index, segment)| {
+            if segment.is_empty() {
+                absolute && index == 0
+            } else {
+                segment != b"." && segment != b".."
+            }
+        })
+}
+
+fn check_directory_ancestors(dir: &Path) -> Result<(), LogError> {
+    if !path_spelling_is_plain(dir)
+        || dir
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(LogError::NotPlain);
+    }
+    let absolute = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(io_error("resolving the current directory"))?
+            .join(dir)
+    };
+    let euid = rustix::process::geteuid().as_raw();
+    for ancestor in absolute.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        let anc_meta = fs::symlink_metadata(ancestor)
+            .map_err(io_error("inspecting a log ancestor directory"))?;
+        if !anc_meta.file_type().is_dir() {
+            return Err(LogError::NotPlain);
+        }
+        let trusted_owner = anc_meta.uid() == 0 || anc_meta.uid() == euid;
+        let sticky_trusted = trusted_owner && (anc_meta.mode() & 0o1000 != 0);
+        if !trusted_owner || (anc_meta.mode() & 0o022 != 0 && !sticky_trusted) {
+            return Err(LogError::InsecurePermissions);
+        }
+    }
+    Ok(())
+}
+
 fn prepare_directory(dir: &Path) -> Result<(), LogError> {
+    check_directory_ancestors(dir)?;
     match fs::symlink_metadata(dir) {
         Ok(_) => check_plain(dir, true).map(drop),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -984,6 +1040,7 @@ fn prepare_directory(dir: &Path) -> Result<(), LogError> {
 /// releases it when the process ends, however it ends: a crashed process
 /// leaves nothing behind that blocks its successor.
 fn lock_directory(dir: &Path) -> Result<File, LogError> {
+    check_directory_ancestors(dir)?;
     let file = File::from(
         rustix::fs::open(
             dir,

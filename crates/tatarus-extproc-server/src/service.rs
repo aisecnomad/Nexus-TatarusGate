@@ -112,12 +112,176 @@ struct Denied {
     status: u16,
 }
 
+type CallJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct PoolState {
+    queue: std::collections::VecDeque<CallJob>,
+    alive: usize,
+    active_jobs: usize,
+    closed: bool,
+}
+
+struct PoolInner {
+    max_workers: usize,
+    state: std::sync::Mutex<PoolState>,
+    wake: std::sync::Condvar,
+}
+
+/// Bounded persistent OS worker pool for `run_call` so steady-state `Check`
+/// traffic reuses parked threads without `pthread_create` syscall churn while
+/// guaranteeing zero head-of-line queueing behind parked calls.
+struct CallWorkerPool {
+    inner: Arc<PoolInner>,
+}
+
+impl CallWorkerPool {
+    fn new(max_workers: usize) -> Self {
+        Self {
+            inner: Arc::new(PoolInner {
+                max_workers,
+                state: std::sync::Mutex::new(PoolState {
+                    queue: std::collections::VecDeque::new(),
+                    alive: 0,
+                    active_jobs: 0,
+                    closed: false,
+                }),
+                wake: std::sync::Condvar::new(),
+            }),
+        }
+    }
+
+    fn execute(&self, job: CallJob) -> std::io::Result<()> {
+        self.execute_with_spawner(job, |inner, initial| {
+            std::thread::Builder::new()
+                .name("tatarus-call".to_owned())
+                .spawn(move || call_worker_loop(&inner, initial))
+                .map(drop)
+        })
+    }
+
+    fn execute_with_spawner<F>(&self, job: CallJob, spawn: F) -> std::io::Result<()>
+    where
+        F: FnOnce(Arc<PoolInner>, CallJob) -> std::io::Result<()>,
+    {
+        if self.inner.max_workers == 0 {
+            return Err(std::io::Error::other(
+                "worker pool configured with zero workers",
+            ));
+        }
+        let mut pending_job = Some(job);
+        let spawn_now = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .map_err(|_| std::io::Error::other("worker pool lock poisoned"))?;
+            if state.closed {
+                return Err(std::io::Error::other("worker pool closed"));
+            }
+            let occupied_before = state.active_jobs;
+            state.active_jobs = state.active_jobs.saturating_add(1);
+            if state.alive > occupied_before || state.alive >= self.inner.max_workers {
+                if let Some(queued) = pending_job.take() {
+                    state.queue.push_back(queued);
+                }
+                false
+            } else {
+                state.alive = state.alive.saturating_add(1);
+                true
+            }
+        };
+        if !spawn_now {
+            self.inner.wake.notify_one();
+            return Ok(());
+        }
+        let Some(initial) = pending_job.take() else {
+            return Err(std::io::Error::other("missing initial worker job"));
+        };
+        let inner = Arc::clone(&self.inner);
+        if let Err(err) = spawn(inner, initial) {
+            // A spawn can fail after another caller has already queued work
+            // against the worker this attempt reserved. If no worker remains,
+            // drop that queued work so its callers observe a closed reply
+            // instead of waiting forever.
+            let orphaned = if let Ok(mut state) = self.inner.state.lock() {
+                state.alive = state.alive.saturating_sub(1);
+                state.active_jobs = state.active_jobs.saturating_sub(1);
+                if state.alive == 0 {
+                    let drained: Vec<CallJob> = state.queue.drain(..).collect();
+                    state.active_jobs = state.active_jobs.saturating_sub(drained.len());
+                    drained
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            drop(orphaned);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CallWorkerPool {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.closed = true;
+        }
+        self.inner.wake.notify_all();
+    }
+}
+
+fn call_worker_loop(inner: &PoolInner, initial: CallJob) {
+    struct AliveGuard<'a>(&'a PoolInner);
+    impl Drop for AliveGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut state) = self.0.state.lock() {
+                state.alive = state.alive.saturating_sub(1);
+            }
+        }
+    }
+
+    let finish_job = || {
+        if let Ok(mut state) = inner.state.lock() {
+            state.active_jobs = state.active_jobs.saturating_sub(1);
+        }
+    };
+
+    let _alive = AliveGuard(inner);
+    drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        initial,
+    )));
+    finish_job();
+
+    loop {
+        let next = {
+            let Ok(mut state) = inner.state.lock() else {
+                return;
+            };
+            while state.queue.is_empty() && !state.closed {
+                state = match inner.wake.wait(state) {
+                    Ok(guard) => guard,
+                    Err(_) => return,
+                };
+            }
+            state.queue.pop_front()
+        };
+        let Some(job) = next else {
+            return;
+        };
+        drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)));
+        finish_job();
+    }
+}
+
 /// The server. Cheap to clone; every clone serves the same calls.
 pub struct ProcessingServer<G: Gateway> {
     gateway: Arc<G>,
     pending: Arc<PendingCalls<Waiting<G>>>,
     denials: Arc<PendingCalls<Denied>>,
     workers: Arc<Semaphore>,
+    pool: Arc<CallWorkerPool>,
     settings: Arc<ServerSettings>,
 }
 
@@ -128,6 +292,7 @@ impl<G: Gateway> Clone for ProcessingServer<G> {
             pending: self.pending.clone(),
             denials: self.denials.clone(),
             workers: self.workers.clone(),
+            pool: self.pool.clone(),
             settings: self.settings.clone(),
         }
     }
@@ -156,11 +321,13 @@ impl<G: Gateway> ProcessingServer<G> {
             settings.max_in_flight.saturating_mul(DENIALS_PER_WORKER),
             settings.pending_lifetime,
         ));
+        let pool = Arc::new(CallWorkerPool::new(settings.max_in_flight));
         Self {
             gateway,
             pending,
             denials,
             workers: Arc::new(Semaphore::new(settings.max_in_flight)),
+            pool,
             settings: Arc::new(settings),
         }
     }
@@ -312,14 +479,12 @@ impl<G: Gateway> ProcessingServer<G> {
         let pending = self.pending.clone();
         let runtime = tokio::runtime::Handle::current();
         let wait = self.settings.pending_lifetime;
-        let spawned = std::thread::Builder::new()
-            .name("tatarus-call".to_owned())
-            .spawn(move || {
-                let _held = permit;
-                run_call(&*gateway, &pending, &runtime, input, reply, wait);
-            });
-        if let Err(error) = spawned {
-            tracing::error!(%error, "no thread for a call");
+        let dispatched = self.pool.execute(Box::new(move || {
+            let _held = permit;
+            run_call(&*gateway, &pending, &runtime, input, reply, wait);
+        }));
+        if let Err(error) = dispatched {
+            tracing::error!(%error, "no worker available for a call");
             return CheckOutcome::Deny(EnvoyImmediateResponse::from_refusal(Refusal::new(
                 Reason::DependencyUnavailable,
                 Stage::Admit,
@@ -1325,5 +1490,135 @@ impl<G: Gateway> Stream<G> {
         if let Some(sender) = self.sender.take() {
             sender.finish(status).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::mpsc::sync_channel;
+    use std::thread::ThreadId;
+    use std::time::Duration;
+
+    use super::CallWorkerPool;
+
+    #[test]
+    fn worker_pool_reuses_idle_threads_avoids_hol_blocking_and_survives_panics() {
+        let pool = CallWorkerPool::new(2);
+
+        // 1. Sequential jobs reuse the exact same OS worker thread.
+        let (tx1, rx1) = sync_channel::<ThreadId>(1);
+        assert!(
+            pool.execute(Box::new(move || {
+                assert!(tx1.send(std::thread::current().id()).is_ok());
+            }))
+            .is_ok()
+        );
+        let first_tid = rx1
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first worker reports its thread");
+        // Give the worker a moment to finish `finish_job()` and park on Condvar.
+        std::thread::sleep(Duration::from_millis(15));
+
+        let (tx2, rx2) = sync_channel::<ThreadId>(1);
+        assert!(
+            pool.execute(Box::new(move || {
+                assert!(tx2.send(std::thread::current().id()).is_ok());
+            }))
+            .is_ok()
+        );
+        let second_tid = rx2
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reused worker reports its thread");
+        assert_eq!(first_tid, second_tid);
+
+        // 2. While Worker 1 is parked on a long job, a concurrent job immediately
+        //    spawns Worker 2 instead of queueing behind Worker 1.
+        let (entered_tx, entered_rx) = sync_channel::<()>(1);
+        let (release_tx, release_rx) = sync_channel::<()>(1);
+        assert!(
+            pool.execute(Box::new(move || {
+                assert!(entered_tx.send(()).is_ok());
+                assert!(release_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+            }))
+            .is_ok()
+        );
+        assert!(entered_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+
+        let (concurrent_tx, concurrent_rx) = sync_channel::<ThreadId>(1);
+        assert!(
+            pool.execute(Box::new(move || {
+                assert!(concurrent_tx.send(std::thread::current().id()).is_ok());
+            }))
+            .is_ok()
+        );
+        let concurrent_tid = concurrent_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("concurrent worker reports its thread");
+        assert_ne!(concurrent_tid, first_tid);
+        assert!(release_tx.send(()).is_ok());
+
+        // 3. A panicking job does not kill the worker thread or wedge active_jobs.
+        assert!(
+            pool.execute(Box::new(|| {
+                std::panic::resume_unwind(Box::new("simulated call panic"));
+            }))
+            .is_ok()
+        );
+        let (after_tx, after_rx) = sync_channel::<bool>(1);
+        assert!(
+            pool.execute(Box::new(move || {
+                assert!(after_tx.send(true).is_ok());
+            }))
+            .is_ok()
+        );
+        assert_eq!(after_rx.recv_timeout(Duration::from_secs(2)), Ok(true));
+
+        // 4. If the only worker fails to spawn, work queued against that
+        //    reservation is dropped instead of left waiting for a worker.
+        let failing_pool = Arc::new(CallWorkerPool::new(1));
+        let (entered_tx, entered_rx) = sync_channel::<()>(1);
+        let (release_tx, release_rx) = sync_channel::<()>(1);
+        let spawn_pool = Arc::clone(&failing_pool);
+        let spawn_thread = std::thread::spawn(move || {
+            spawn_pool.execute_with_spawner(Box::new(|| {}), move |_inner, _job| {
+                entered_tx.send(()).expect("spawn attempt starts");
+                release_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("spawn attempt is released");
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated spawn failure",
+                ))
+            })
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first spawn is in flight");
+
+        let (queued_tx, queued_rx) = sync_channel::<()>(1);
+        assert!(
+            failing_pool
+                .execute(Box::new(move || {
+                    queued_tx
+                        .send(())
+                        .expect("queued job runs only if a worker starts");
+                }))
+                .is_ok()
+        );
+        release_tx.send(()).expect("release the failed spawn");
+        let spawn_err = spawn_thread
+            .join()
+            .expect("spawn thread joins")
+            .expect_err("spawn failure is returned");
+        assert_eq!(spawn_err.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(
+            queued_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "queued work must not run after the only worker fails to spawn"
+        );
+        let state = failing_pool.inner.state.lock().expect("pool lock");
+        assert_eq!(state.alive, 0);
+        assert_eq!(state.active_jobs, 0);
+        assert!(state.queue.is_empty());
     }
 }

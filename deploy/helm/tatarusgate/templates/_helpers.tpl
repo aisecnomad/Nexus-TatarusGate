@@ -274,6 +274,22 @@ or WAL reader. */ -}}
 {{- if eq $depNs $.Release.Namespace }}{{ fail (printf "externalDependencies.%s.namespaceLabels must not select the release namespace" $depName) }}{{ end -}}
 {{- end -}}
 {{- end -}}
+{{- $pdb := .Values.podDisruptionBudget | default dict -}}
+{{- if ($pdb.enabled | default false) -}}
+{{- $walMaxUnavail := 1 -}}
+{{- if hasKey $pdb "walMaxUnavailable" }}{{- $walMaxUnavail = int $pdb.walMaxUnavailable -}}{{- end -}}
+{{- if ne $walMaxUnavail 1 }}{{ fail "podDisruptionBudget.walMaxUnavailable must be 1 to preserve 2-of-3 WAL quorum without blocking drains" }}{{ end -}}
+{{- end -}}
+{{- $csi := .Values.spiffeCsi | default dict -}}
+{{- if ($csi.enabled | default false) -}}
+{{- $driver := $csi.driver | default "" -}}
+{{- if or (empty $driver) (gt (len $driver) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $driver)) }}{{ fail "spiffeCsi.driver must be a valid DNS-style CSI driver name" }}{{ end -}}
+{{- $mp := $csi.mountPath | default "" -}}
+{{- if or (empty $mp) (gt (len $mp) 255) (not (regexMatch "^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$" $mp)) (regexMatch "(^|/)\\.\\.?(/|$)" $mp) }}{{ fail "spiffeCsi.mountPath must be a normalized absolute POSIX path" }}{{ end -}}
+{{- range $res := list "/run/tatarus" "/etc/tatarus" "/var/lib/tatarus" "/var/lib/ledger" "/run/opa" "/run/receipt-ledger" "/run/backend" "/work" "/source" "/seed" "/usr" -}}
+{{- if or (eq $mp $res) (hasPrefix (printf "%s/" $res) $mp) (hasPrefix (printf "%s/" $mp) $res) }}{{ fail (printf "spiffeCsi.mountPath %s overlaps reserved runtime mount %s" $mp $res) }}{{ end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "tg.lockdown" -}}

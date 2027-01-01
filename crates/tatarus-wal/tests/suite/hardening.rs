@@ -303,3 +303,126 @@ async fn concurrent_readers_see_only_whole_consecutive_records_while_writers_rot
         assert_eq!(mine, (0..per_writer).collect::<Vec<_>>());
     }
 }
+
+#[tokio::test]
+async fn framed_log_refuses_parent_traversal_and_writable_parent_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let outer = TempDir::new().unwrap();
+    let options = FramedLogOptions::default();
+
+    let traversal = outer.path().join("sub").join("..").join("log");
+    assert!(matches!(
+        FramedLog::open(&traversal, options, &mut |_, _| {}),
+        Err(LogError::NotPlain)
+    ));
+
+    // A trailing slash or `.` makes lstat follow the symlink, so the spelling
+    // itself must be refused before the directory is opened.
+    let real = outer.path().join("real-log");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let alias = outer.path().join("alias-log");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let trailing = std::path::PathBuf::from(format!("{}/", alias.display()));
+    let dotted = alias.join(".");
+    assert!(matches!(
+        FramedLog::open(&trailing, options, &mut |_, _| {}),
+        Err(LogError::NotPlain)
+    ));
+    assert!(matches!(
+        FramedLog::open(&dotted, options, &mut |_, _| {}),
+        Err(LogError::NotPlain)
+    ));
+
+    let writable_parent = outer.path().join("shared");
+    std::fs::create_dir(&writable_parent).unwrap();
+    std::fs::set_permissions(&writable_parent, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(matches!(
+        FramedLog::open(&writable_parent.join("log"), options, &mut |_, _| {}),
+        Err(LogError::InsecurePermissions)
+    ));
+
+    std::fs::set_permissions(&writable_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (log, _) = FramedLog::open(&writable_parent.join("log"), options, &mut |_, _| {}).unwrap();
+    drop(log);
+}
+
+#[tokio::test]
+async fn wal_store_max_records_fails_closed_before_oom_while_allowing_duplicate_retries() {
+    let w = world();
+    let dir = TempDir::new().unwrap();
+    let (store, _) = WalStore::open(&dir.path().join("wal"), default_log_options()).unwrap();
+    let store = store.with_max_records(2);
+    assert_eq!(store.max_records(), Some(2));
+    assert_eq!(store.indexed_records(), 0);
+
+    let r1 = w.intent(1);
+    let r2 = w.intent(2);
+    let r3 = w.intent(3);
+
+    assert_eq!(store.append(&r1).await.unwrap().position, 1);
+    assert_eq!(store.append(&r2).await.unwrap().position, 2);
+    assert_eq!(store.indexed_records(), 2);
+
+    // Distinct 3rd record is refused deterministically with Exhausted.
+    assert!(matches!(
+        store.append(&r3).await,
+        Err(tatarus_wal::StoreError::Log(LogError::Exhausted))
+    ));
+    assert_eq!(store.indexed_records(), 2);
+
+    // Idempotent retry of already-committed record 1 still succeeds as duplicate.
+    let dup = store.append(&r1).await.unwrap();
+    assert!(dup.duplicate);
+    assert_eq!(dup.position, 1);
+}
+
+#[tokio::test]
+async fn wal_store_recovery_refuses_a_log_that_already_exceeds_max_records() {
+    let w = world();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("wal");
+    let (store, _) = WalStore::open(&path, default_log_options()).unwrap();
+    store.append(&w.intent(1)).await.unwrap();
+    store.append(&w.intent(2)).await.unwrap();
+    store.append(&w.intent(3)).await.unwrap();
+    drop(store);
+
+    assert!(matches!(
+        WalStore::open_for_bounded(
+            &path,
+            default_log_options(),
+            tatarus_wal::WalProfile::PRODUCTION,
+            Some(2)
+        ),
+        Err(tatarus_wal::StoreError::Log(LogError::Exhausted))
+    ));
+    let (reopened, _) = WalStore::open_for_bounded(
+        &path,
+        default_log_options(),
+        tatarus_wal::WalProfile::PRODUCTION,
+        Some(3),
+    )
+    .unwrap();
+    assert_eq!(reopened.indexed_records(), 3);
+}
+
+#[tokio::test]
+async fn framed_log_refuses_symlinked_ancestor_directories() {
+    use std::os::unix::fs::symlink;
+
+    let outer = TempDir::new().unwrap();
+    let real = outer.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = outer.path().join("link");
+    symlink(&real, &link).unwrap();
+    assert!(matches!(
+        FramedLog::open(
+            &link.join("log"),
+            FramedLogOptions::default(),
+            &mut |_, _| {}
+        ),
+        Err(LogError::NotPlain)
+    ));
+}

@@ -81,9 +81,23 @@ impl GuardMode {
 pub(super) struct Storage<'a> {
     guard: GuardMode,
     file: File,
+    data_dir: File,
+    head_dir: File,
+    data_path: std::path::PathBuf,
+    head_path: std::path::PathBuf,
+    data_meta: fs::Metadata,
+    head_meta: fs::Metadata,
     key: &'a Secret<32>,
     binding: Sha256Digest,
     pub(super) head: JournalHead,
+}
+
+impl Storage<'_> {
+    fn revalidate_directories(&self) -> Result<(), Error> {
+        same_directory(&self.data_path, &self.data_dir, &self.data_meta)?;
+        same_directory(&self.head_path, &self.head_dir, &self.head_meta)?;
+        Ok(())
+    }
 }
 
 impl<'a> Storage<'a> {
@@ -94,6 +108,7 @@ impl<'a> Storage<'a> {
         mut apply: impl FnMut(Event) -> Result<(), Error>,
     ) -> Result<(), Error> {
         use std::os::unix::fs::FileExt as _;
+        self.revalidate_directories()?;
         let expected = self.head;
         let is_exclusive = matches!(self.guard, GuardMode::Exclusive(_));
         let pin = self.guard.highest()?.ok_or(Error::Mismatch)?;
@@ -184,18 +199,112 @@ impl<'a> Storage<'a> {
         }
         Ok(())
     }
+}
 
+fn check_dir_ancestors(path: &std::path::Path) -> Result<(), Error> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let euid = rustix::process::geteuid().as_raw();
+    for ancestor in absolute.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        let meta = fs::symlink_metadata(ancestor)?;
+        if !meta.file_type().is_dir() {
+            return Err(Error::Mismatch);
+        }
+        let trusted_owner = meta.uid() == 0 || meta.uid() == euid;
+        let sticky_trusted = trusted_owner && meta.mode() & 0o1000 != 0;
+        if !trusted_owner || (meta.mode() & 0o022 != 0 && !sticky_trusted) {
+            return Err(Error::Mismatch);
+        }
+    }
+    Ok(())
+}
+
+/// `Path` drops a trailing slash and a trailing `.` from its components, but
+/// `lstat` and `open` follow a symlink when the spelling ends in `/` or `/.`.
+/// Refuse those spellings so the final component is inspected as itself.
+fn path_spelling_is_plain(path: &std::path::Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || (bytes != b"/" && bytes.ends_with(b"/")) {
+        return false;
+    }
+    let absolute = bytes.first() == Some(&b'/');
+    bytes
+        .split(|byte| *byte == b'/')
+        .enumerate()
+        .all(|(index, segment)| {
+            if segment.is_empty() {
+                absolute && index == 0
+            } else {
+                segment != b"." && segment != b".."
+            }
+        })
+}
+
+fn open_verified_dir(path: &std::path::Path) -> Result<(File, fs::Metadata), Error> {
+    if !path_spelling_is_plain(path)
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(Error::Mismatch);
+    }
+    check_dir_ancestors(path)?;
+    let dir = File::from(
+        rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?,
+    );
+    let meta = dir.metadata()?;
+    let euid = rustix::process::geteuid().as_raw();
+    if !meta.is_dir() || meta.uid() != euid || meta.mode() & 0o022 != 0 {
+        return Err(Error::Mismatch);
+    }
+    Ok((dir, meta))
+}
+
+fn same_directory(
+    path: &std::path::Path,
+    held: &File,
+    expected: &fs::Metadata,
+) -> Result<(), Error> {
+    let (reopened, meta) = open_verified_dir(path)?;
+    if meta.dev() != expected.dev() || meta.ino() != expected.ino() {
+        return Err(Error::Mismatch);
+    }
+    let held_meta = held.metadata()?;
+    if held_meta.dev() != expected.dev() || held_meta.ino() != expected.ino() {
+        return Err(Error::Mismatch);
+    }
+    drop(reopened);
+    Ok(())
+}
+
+impl<'a> Storage<'a> {
     pub(super) fn open(config: &JournalConfig<'a>, create: bool) -> Result<Self, Error> {
+        let (data_dir, data) = open_verified_dir(config.data_dir)?;
+        let (head_dir, head) = open_verified_dir(config.head_dir)?;
+        if data.dev() == head.dev() && data.ino() == head.ino() {
+            return Err(Error::Mismatch);
+        }
         // Lock both directories. Another process cannot point a second checkpoint at
         // this journal, or replace the writer's data while retaining its checkpoint.
         let writer = VersionGuard::open(&config.data_dir.join("audit-writer"))?;
         let commit = VersionGuard::open(&config.head_dir.join("audit-head"))?;
-        let data = fs::metadata(config.data_dir)?;
-        let head = fs::metadata(config.head_dir)?;
-        if data.dev() == head.dev() && data.ino() == head.ino() {
-            return Err(Error::Mismatch);
-        }
-        let path = config.data_dir.join("audit.log");
+        // Verify directory identity did not change while acquiring advisory locks.
+        same_directory(config.data_dir, &data_dir, &data)?;
+        same_directory(config.head_dir, &head_dir, &head)?;
         let binding = sha256(&frame_fields(&[
             KIND.as_bytes(),
             config.identity.as_str().as_bytes(),
@@ -213,30 +322,21 @@ impl<'a> Storage<'a> {
             flags |= rustix::fs::OFlags::CREATE | rustix::fs::OFlags::EXCL;
         }
         let file = File::from(
-            rustix::fs::open(&path, flags, rustix::fs::Mode::from_raw_mode(0o600))
-                .map_err(std::io::Error::from)?,
+            rustix::fs::openat(
+                &data_dir,
+                "audit.log",
+                flags,
+                rustix::fs::Mode::from_raw_mode(0o600),
+            )
+            .map_err(std::io::Error::from)?,
         );
         let meta = file.metadata()?;
-        if !meta.is_file()
-            || meta.nlink() != 1
-            || meta.mode() & 0o077 != 0
-            || meta.uid() != data.uid()
-        {
+        let euid = rustix::process::geteuid().as_raw();
+        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.uid() != euid {
             return Err(Error::Mismatch);
         }
         if create {
-            let dir = File::from(
-                rustix::fs::open(
-                    config.data_dir,
-                    rustix::fs::OFlags::RDONLY
-                        | rustix::fs::OFlags::DIRECTORY
-                        | rustix::fs::OFlags::NOFOLLOW
-                        | rustix::fs::OFlags::CLOEXEC,
-                    rustix::fs::Mode::empty(),
-                )
-                .map_err(std::io::Error::from)?,
-            );
-            dir.sync_all()?;
+            data_dir.sync_all()?;
         }
         Ok(Self {
             guard: GuardMode::Exclusive(Box::new(ExclusiveGuards {
@@ -244,6 +344,12 @@ impl<'a> Storage<'a> {
                 commit,
             })),
             file,
+            data_dir,
+            head_dir,
+            data_path: config.data_dir.to_path_buf(),
+            head_path: config.head_dir.to_path_buf(),
+            data_meta: data,
+            head_meta: head,
             key: config.key,
             binding,
             head: JournalHead {
@@ -254,14 +360,13 @@ impl<'a> Storage<'a> {
     }
 
     pub(super) fn open_read_only(config: &JournalConfig<'a>) -> Result<Self, Error> {
-        let data = fs::metadata(config.data_dir)?;
-        let head = fs::metadata(config.head_dir)?;
+        let (data_dir, data) = open_verified_dir(config.data_dir)?;
+        let (head_dir, head) = open_verified_dir(config.head_dir)?;
         if data.dev() == head.dev() && data.ino() == head.ino() {
             return Err(Error::Mismatch);
         }
         let commit_path = config.head_dir.join("audit-head");
         let _ = VersionGuard::read_highest(&commit_path, KIND, "tip")?;
-        let path = config.data_dir.join("audit.log");
         let binding = sha256(&frame_fields(&[
             KIND.as_bytes(),
             config.identity.as_str().as_bytes(),
@@ -272,20 +377,23 @@ impl<'a> Storage<'a> {
             | rustix::fs::OFlags::NONBLOCK
             | rustix::fs::OFlags::CLOEXEC;
         let file = File::from(
-            rustix::fs::open(&path, flags, rustix::fs::Mode::empty())
+            rustix::fs::openat(&data_dir, "audit.log", flags, rustix::fs::Mode::empty())
                 .map_err(std::io::Error::from)?,
         );
         let meta = file.metadata()?;
-        if !meta.is_file()
-            || meta.nlink() != 1
-            || meta.mode() & 0o077 != 0
-            || meta.uid() != data.uid()
-        {
+        let euid = rustix::process::geteuid().as_raw();
+        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.uid() != euid {
             return Err(Error::Mismatch);
         }
         Ok(Self {
             guard: GuardMode::ReadOnly { commit_path },
             file,
+            data_dir,
+            head_dir,
+            data_path: config.data_dir.to_path_buf(),
+            head_path: config.head_dir.to_path_buf(),
+            data_meta: data,
+            head_meta: head,
             key: config.key,
             binding,
             head: JournalHead {
@@ -334,6 +442,7 @@ impl<'a> Storage<'a> {
     }
 
     pub(super) fn append(&mut self, plain: &[u8]) -> Result<(), Error> {
+        self.revalidate_directories()?;
         if self.file.metadata()?.len() != self.head.bytes {
             return Err(Error::Mismatch);
         }
@@ -360,6 +469,7 @@ impl<'a> Storage<'a> {
         floor: JournalHead,
         mut apply: impl FnMut(Event) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.revalidate_directories()?;
         let (bytes, digest) = self.guard.highest()?.ok_or(Error::Mismatch)?;
         let size = self.file.metadata()?.len();
         if floor.bytes == 0 || bytes < floor.bytes || size < bytes {
