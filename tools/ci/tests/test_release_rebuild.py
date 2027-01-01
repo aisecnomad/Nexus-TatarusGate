@@ -14,6 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_release_gate import envelope, good_statement, LOCK
 from test_release_on_main import git
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import release_rebuild  # noqa: E402
+
 COMMAND = Path(__file__).resolve().parents[1] / "release_rebuild.py"
 NAMESPACE = "source-rebuild-v1@tatarusgate"
 
@@ -147,3 +150,78 @@ class IndependentRebuild(unittest.TestCase):
             shutil.copy(COMMAND.parent / name, policy)
         self.run_cli("verify", *self.refs, *self.options, "--provenance", "provenance", expected=1,
                      command=policy / COMMAND.name, reason=b"fetch_slsa_verifier.sh")
+
+
+class SignatureKeyCustody(unittest.TestCase):
+    """The detached-signature check accepts one key of two forms, and refuses a
+    file-backed key wherever hardware custody is required."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.pub = self.root / "role.pub"
+        self.sig = self.root / "role.sig"
+        self.sig.write_bytes(b"detached signature")
+        self.record = b"record to sign"
+        # verify_detached writes into a fresh workspace every time it runs.
+        self.checked = 0
+
+    def check(self, hardware):
+        self.checked += 1
+        workspace = self.root / f"workspace-{self.checked}"
+        workspace.mkdir()
+        return release_rebuild.verify_detached(
+            self.pub, self.sig, workspace, self.record, NAMESPACE, hardware=hardware
+        )
+
+    def test_file_backed_key_is_refused_under_hardware_custody(self):
+        self.pub.write_bytes(b"ssh-ed25519 " + b"A" * 68 + b"\n")
+        with self.assertRaisesRegex(ValueError, "hardware-held FIDO2"):
+            self.check(hardware=True)
+
+    def test_fido2_form_passes_the_shape_check_under_both_custodies(self):
+        import base64
+        import struct
+        from unittest.mock import patch
+
+        # Wire-valid OpenSSH sk-ssh-ed25519@openssh.com public key blob (74 bytes
+        # with default "ssh:" application string -> 100 base64 characters).
+        blob = (
+            struct.pack(">I", 26)
+            + b"sk-ssh-ed25519@openssh.com"
+            + struct.pack(">I", 32)
+            + bytes(range(32))
+            + struct.pack(">I", 4)
+            + b"ssh:"
+        )
+        expected_key = b"sk-ssh-ed25519@openssh.com " + base64.b64encode(blob)
+        self.pub.write_bytes(expected_key + b" reviewer@example\n")
+        for hardware in (False, True):
+            with self.subTest(hardware=hardware):
+                with patch.object(release_rebuild, "run") as mock_run:
+                    returned = self.check(hardware=hardware)
+                self.assertEqual(returned, expected_key)
+                mock_run.assert_called_once()
+                call_args = mock_run.call_args.args
+                self.assertEqual(call_args[1:4], ("ssh-keygen", "-Y", "verify"))
+        with self.assertRaisesRegex(ValueError, "independent signature"):
+            self.check(hardware=False)
+        with self.assertRaisesRegex(ValueError, "independent signature"):
+            self.check(hardware=True)
+
+    def test_any_other_key_form_is_refused(self):
+        for line in (
+            b"ssh-ed25519 " + b"A" * 67 + b"\n",  # truncated body
+            b"ecdsa-sha2-nistp256 " + b"A" * 80 + b"\n",
+            b"sk-ecdsa-sha2-nistp256@openssh.com " + b"A" * 140 + b"\n",
+            b"ssh-ed25519-sk " + b"A" * 99 + b"=\n",  # CLI flag name, not OpenSSH key type
+            b"ssh-ed25519 " + b"A" * 68 + b" second@key\n" + b"ssh-ed25519 " + b"A" * 68 + b"\n",
+            b"rebuild ssh-ed25519 " + b"A" * 68 + b"\n",  # allowed-signers line
+            b"sk-ssh-ed25519@openssh.com " + b"A" * 60 + b"\n",  # FIDO2 body too short
+            b"sk-ssh-ed25519@openssh.com " + b"A" * 50 + b"=" + b"A" * 49 + b"\n",  # interior '='
+        ):
+            with self.subTest(line=line[:36]):
+                self.pub.write_bytes(line)
+                with self.assertRaisesRegex(ValueError, "expected one trusted Ed25519"):
+                    self.check(hardware=False)

@@ -171,7 +171,7 @@ def prepare_package(args: argparse.Namespace) -> None:
         signing.authorize_services(argparse.Namespace(
             tag=args.tag, commit=args.commit, input_commit=args.input_commit,
             request_sha256=args.service_request_sha256, binaries=staged / "binaries",
-            trust=args.trust, output=services,
+            trust=args.trust, output=services, custody=args.custody,
         ))
         reviewed = services / "reviewed"
         for name in candidate.BINARIES:
@@ -209,7 +209,7 @@ def authorize(args: argparse.Namespace) -> None:
         signing.authorize_services(argparse.Namespace(
             tag=args.tag, commit=args.commit, input_commit=args.input_commit,
             request_sha256=args.service_request_sha256, binaries=args.binaries,
-            trust=trust, output=services,
+            trust=trust, output=services, custody=args.custody,
         ))
         reviewed = services / "reviewed"
         service_request = dist.load_object(reviewed / "request.json")
@@ -227,7 +227,8 @@ def authorize(args: argparse.Namespace) -> None:
         record = approved_request(approvals / REQUEST, args.request_sha256, request)
         reviewer_keys = set()
         for role in signing.REVIEWERS:
-            key = candidate.verify_role(role, trust, approvals, record, IMAGE_REQUEST_NAMESPACE)
+            key = candidate.verify_role(role, trust, approvals, record, IMAGE_REQUEST_NAMESPACE,
+                                         hardware=args.custody == "hardware")
             if key in reviewer_keys:
                 raise ValueError("container signing reviewers must be distinct")
             reviewer_keys.add(key)
@@ -239,6 +240,7 @@ def authorize(args: argparse.Namespace) -> None:
 def verify_signed_archives(
     images_dir: Path, signatures_dir: Path, trust: Path, *, tag: str, commit: str,
     approved: Path, request_sha256: str, proofs: Path | None = None,
+    hardware: bool = False,
 ) -> dict:
     """Verify the protected request, OCI graph, inventories and all fifteen signatures."""
     signing.exact(signatures_dir, BUNDLES)
@@ -280,7 +282,8 @@ def verify_signed_archives(
     if proofs is not None:
         keys: set[bytes] = set()
         for role in ("builder", "maintainer-1", "maintainer-2"):
-            key = candidate.verify_role(role, trust, proofs, record, IMAGE_REVIEW_NAMESPACE)
+            key = candidate.verify_role(role, trust, proofs, record, IMAGE_REVIEW_NAMESPACE,
+                                        hardware=role != "builder" and hardware)
             if key in keys:
                 raise ValueError("builder and maintainer keys must all be distinct")
             keys.add(key)
@@ -288,6 +291,7 @@ def verify_signed_archives(
     return {
         "gate": "signed-container-distribution-only" if proofs is not None else "awaiting-distribution-review",
         "record_sha256": hashlib.sha256(record).hexdigest(),
+        "custody": "hardware" if hardware else "rehearsal",
         "multi_party_verified": proofs is not None,
         "distribution": record_obj,
     }
@@ -309,12 +313,18 @@ def main(argv: list[str] | None = None) -> int:
         prepare.add_argument("--" + field, type=Path, required=True)
     for field in ("tag", "commit", "input-commit", "service-request-sha256"):
         prepare.add_argument("--" + field, required=True)
+    prepare.add_argument("--custody", choices=("rehearsal", "hardware"), default="rehearsal")
 
     authorize_cmd = sub.add_parser("authorize")
     for field in ("images", "binaries", "trust", "output"):
         authorize_cmd.add_argument("--" + field, type=Path, required=True)
     for field in ("tag", "commit", "input-commit", "service-request-sha256", "request-sha256"):
         authorize_cmd.add_argument("--" + field, required=True)
+    # Release authorization: `hardware` refuses a reviewer key that is not
+    # held by a FIDO2 authenticator; the default `rehearsal` accepts the
+    # file-backed keys the offline drills use.
+    authorize_cmd.add_argument("--custody", choices=("rehearsal", "hardware"),
+                               default="rehearsal")
 
     p_arch = sub.add_parser("verify-archive")
     p_arch.add_argument("--images", type=Path, required=True)
@@ -325,6 +335,7 @@ def main(argv: list[str] | None = None) -> int:
     p_arch.add_argument("--request", type=Path, required=True)
     p_arch.add_argument("--request-sha256", required=True)
     p_arch.add_argument("--proofs", type=Path)
+    p_arch.add_argument("--custody", choices=("rehearsal", "hardware"), default="rehearsal")
 
     args = parser.parse_args(argv)
     try:
@@ -348,7 +359,7 @@ def main(argv: list[str] | None = None) -> int:
                 tag=args.tag,
                 commit=args.commit,
                 approved=args.request, request_sha256=args.request_sha256,
-                proofs=args.proofs,
+                proofs=args.proofs, hardware=args.custody == "hardware",
             )
             sys.stdout.buffer.write(candidate.encode(out))
     except (OSError, ValueError, tarfile.TarError, KeyError, TypeError, RecursionError, EOFError) as error:
