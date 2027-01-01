@@ -1,9 +1,13 @@
 # Continuous fuzzing for the untrusted parse surfaces.
 #
-# Six libFuzzer targets (fuzz/fuzz_targets/) drive the code that first
+# Twelve libFuzzer targets (fuzz/fuzz_targets/) drive the code that first
 # touches untrusted bytes: canonical-JSON parsing and canonicalisation
-# (tatarus-canon), JSON-Schema compile and validate (tatarus-schema), and
-# MCP SSE streams, client requests, and tool-call responses (tatarus-mcp). Their bounds are
+# (tatarus-canon), JSON-Schema compile and validate (tatarus-schema),
+# MCP SSE streams, client requests, and tool-call responses (tatarus-mcp),
+# Envoy forwarded peer certificates and protobuf frames (tatarus-extproc-server),
+# delegation token verification (tatarus-token), WAL records (tatarus-wal),
+# content inspection fast-path and streaming filters (tatarus-inspection), and
+# Registry pinning/validation (tatarus-registry). Their bounds are
 # the same limits the gateway applies; a crash, a hang or a stack overflow
 # is a finding, a clean refusal is not.
 #
@@ -32,6 +36,11 @@ on:
       - crates/tatarus-canon/**
       - crates/tatarus-schema/**
       - crates/tatarus-mcp/**
+      - crates/tatarus-extproc-server/**
+      - crates/tatarus-token/**
+      - crates/tatarus-wal/**
+      - crates/tatarus-inspection/**
+      - crates/tatarus-registry/**
   schedule:
     # Weekly, Saturday early morning UTC.
     - cron: '41 2 * * 6'
@@ -58,7 +67,7 @@ defaults:
 
 jobs:
   fuzz:
-    name: cargo-fuzz (canon, schema, mcp)
+    name: cargo-fuzz (twelve parser targets)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -102,11 +111,11 @@ jobs:
             echo "::error::Invalid fuzz budget seconds: $BUDGET_SECONDS (must be 1..3600)" >&2
             exit 1
           fi
-          for target in fuzz_canon_parse fuzz_schema_compile fuzz_schema_validate fuzz_mcp_sse fuzz_mcp_request fuzz_mcp_response; do
+          for target in fuzz_canon_parse fuzz_schema_compile fuzz_schema_validate fuzz_mcp_sse fuzz_mcp_request fuzz_mcp_response fuzz_extproc_peer_cert fuzz_extproc_proto fuzz_token_verify fuzz_wal_record fuzz_inspection_fast_path fuzz_registry_envelope; do
             case "$target" in
-              fuzz_schema_compile) max_len=131072 ;;
-              fuzz_mcp_response)   max_len=4198400 ;;
-              *)                   max_len=1052672 ;;
+              fuzz_schema_compile|fuzz_extproc_peer_cert|fuzz_token_verify|fuzz_wal_record|fuzz_inspection_fast_path) max_len=131072 ;;
+              fuzz_mcp_response) max_len=4198400 ;;
+              *) max_len=1052672 ;;
             esac
             cargo +nightly-2026-12-06 fuzz run "$target" -- \
               -max_total_time="$BUDGET_SECONDS" -max_len="$max_len" -timeout=5 -rss_limit_mb=4096

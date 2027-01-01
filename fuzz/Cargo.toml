@@ -19,13 +19,20 @@ cargo-fuzz = true
 # other dependency in this repository (see docs/how-to/add-a-dependency.md).
 http = { version = "=1.6.0", default-features = false, features = ["std"] }
 libfuzzer-sys = "=0.4.13"
+prost = { version = "=0.14.6", default-features = false, features = ["std", "derive"] }
 
 # The crates under test, from this checkout. `cargo fuzz` compiles them with
 # `--cfg fuzzing` and sanitizer coverage; their own limits bound every input.
 tatarus-canon = { path = "../crates/tatarus-canon" }
 tatarus-core = { path = "../crates/tatarus-core" }
-tatarus-schema = { path = "../crates/tatarus-schema" }
+tatarus-crypto = { path = "../crates/tatarus-crypto" }
+tatarus-extproc-server = { path = "../crates/tatarus-extproc-server" }
+tatarus-inspection = { path = "../crates/tatarus-inspection" }
 tatarus-mcp = { path = "../crates/tatarus-mcp" }
+tatarus-registry = { path = "../crates/tatarus-registry" }
+tatarus-schema = { path = "../crates/tatarus-schema" }
+tatarus-token = { path = "../crates/tatarus-token" }
+tatarus-wal = { path = "../crates/tatarus-wal" }
 
 # One binary per target. `cargo fuzz run <name>` selects one; the names match
 # the targets listed in .github/workflows/fuzz.yml.
@@ -67,6 +74,48 @@ bench = false
 [[bin]]
 name = "fuzz_mcp_response"
 path = "fuzz_targets/fuzz_mcp_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_extproc_peer_cert"
+path = "fuzz_targets/fuzz_extproc_peer_cert.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_extproc_proto"
+path = "fuzz_targets/fuzz_extproc_proto.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_token_verify"
+path = "fuzz_targets/fuzz_token_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_wal_record"
+path = "fuzz_targets/fuzz_wal_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_inspection_fast_path"
+path = "fuzz_targets/fuzz_inspection_fast_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_registry_envelope"
+path = "fuzz_targets/fuzz_registry_envelope.rs"
 test = false
 doc = false
 bench = false
