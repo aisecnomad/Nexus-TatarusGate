@@ -188,6 +188,24 @@ impl SharedEngine {
         self.with(|engine| engine.commit(req, judgement, clock.now()))
     }
 
+    /// Evaluate the buffered gateway path with a write fence per tenant and
+    /// delegation tree. Previous open calls block a write before any budget
+    /// reservation or grant debit. The check and new reservation share one
+    /// lock, including when calls finished policy evaluation concurrently.
+    ///
+    /// # Errors
+    /// [`EnginePoisoned`] when the state or its durable snapshot is unavailable.
+    pub fn evaluate_gateway_call(
+        &self,
+        req: &EngineCallRequest<'_>,
+        advisor: &mut dyn PolicyAdvisorPort,
+        clock: &dyn Clock,
+    ) -> Result<EvaluationOutput, EnginePoisoned> {
+        let evaluation = self.inspect(|engine| engine.begin(req))?;
+        let judgement = evaluation.judge(req, advisor, clock.now());
+        self.with(|engine| engine.commit_gateway(req, judgement, clock.now()))
+    }
+
     /// Assesses a call through Gate 4, Cedar, and any configured advisor
     /// without reserving budgets, debiting grant counters, or opening an
     /// operation. Used by the processor's write-authority control plane to

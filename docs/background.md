@@ -142,19 +142,3 @@ One Engine evaluates the same rules across four deployment modes. High-impact re
 | **Tool hook** | Yes (local host) | Advisory only | Claude Code, Codex CLI, Cursor, IDE agents |
 
 > **Deployment prerequisites (Assumed):** The gateway governs only traffic that crosses a PEP. Operators must [isolate the backend](deployment.md#network-security), enforce default-deny egress, and keep backend credentials out of agent workloads.
-
-## Proposed editions
-
-This table describes the longer-term design. Neither edition has shipped.
-
-| Feature | Core (MIT) | Enterprise |
-|---------|:----------:|:----------:|
-| Engine, Cedar policy, eight-gate lifecycle | &#x2713; | &#x2713; |
-| Signed receipts, receipt chain, reconciliation | &#x2713; | &#x2713; |
-| Kill switch (single cluster) | &#x2713; | &#x2713; |
-| Token Service, delegation, SPIFFE identity | &#x2713; | &#x2713; |
-| Fast-path inspection, human approval | &#x2713; | &#x2713; |
-| Multi-cluster revocation (global tier) | — | &#x2713; |
-| Deep-path auditor | Open-weight auditor | Customer-supplied auditor model |
-| MNPI barriers and processing domains | — | &#x2713; |
-| Native Token Vault, admin console | — | &#x2713; |

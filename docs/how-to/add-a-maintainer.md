@@ -11,8 +11,8 @@ protection already enforced (no force-push, no deletion, CodeQL thresholds,
 Copilot review, the strict required `Verified CI` check).
 
 Apply it only after the second maintainer holds write access. With a single
-maintainer the gate would make every merge impossible; the script below
-refuses to run in that state.
+maintainer the gate would make every merge impossible. Both `--apply` and
+`--check` fail in that state. A preview remains available.
 
 ## Preview the change
 
@@ -26,7 +26,8 @@ With no arguments the script also previews. It reads the target ruleset,
 validates its source and ID, checks the proposed configuration against both
 policy checkers and prints just the two settings that would change. A plan
 always has `applied: false`. An empty change list means the settings already
-meet the baseline. Run `--check` for a verdict on the current ruleset.
+meet the baseline. Run `--check` to verify both current maintainer access
+and the live ruleset.
 A successful plan cannot be used as evidence of live enforcement.
 
 ## Prerequisites
@@ -55,23 +56,20 @@ From a clean checkout of `main`:
      --jq '{enforcement, bypass_actors, review: [.rules[] | select(.type == "pull_request") | .parameters]}'
    ```
 
-2. **Preview the change with the independent maintainer's login.** Replace
-   the placeholder with the accepted collaborator's GitHub login.
+2. **Preview the change.** Confirm the second maintainer's identity and
+   accepted direct write access separately in GitHub.
 
    ```bash
-   export REVIEWER=SECOND_MAINTAINER_LOGIN
    tools/governance/apply-review-gate.sh --plan
    ```
 
-   The plan lists the matching account on stderr and prints the proposed
-   ruleset JSON on stdout. It reads every page of direct collaborators and
-   verifies that the named account can push, has type `User`, and differs
-   from the authenticated operator. Confirm separately who controls that
-   account. The plan makes only read requests to GitHub.
+   Check the repository, ruleset ID and proposed changes. This read-only
+   preview examines the ruleset alone. It does not list collaborators or
+   select a reviewer.
 
-3. **Turn on the gate.** Keep `REVIEWER` exported. The script checks its
-   current access again and exports the current ruleset to a
-   snapshot first — keep that file; it is the rollback path.
+3. **Turn on the gate.** The script checks direct collaborators and
+   exports the current ruleset before applying the changes. Keep the
+   snapshot for rollback.
 
    ```bash
    tools/governance/apply-review-gate.sh --apply
@@ -95,8 +93,17 @@ From a clean checkout of `main`:
    `docs/governance/recommended-ruleset.json` and passes
    `tools/ci/check_main_ruleset.py`, the checker that page prescribes.
 
-4. **Spot-check in the UI.** `Settings → Rules → Rulesets → main` should show
-   one approving review, stale-review dismissal, last-push approval, thread
+4. **Recheck access and enforcement.** Run this read-only check again
+   whenever maintainer access changes.
+
+   ```bash
+   tools/governance/apply-review-gate.sh --check
+   ```
+
+   The command needs access to the direct collaborator list and the
+   ruleset including bypass actors. An unavailable list or an incomplete
+   API request fails the check. Confirm in `Settings → Rules → Rulesets → main`
+   that GitHub requires at least one approval, stale-review dismissal, last-push approval, thread
    resolution, CodeQL, code quality, Copilot review, and the strict
    `Verified CI` required check.
 

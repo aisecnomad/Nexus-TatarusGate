@@ -69,8 +69,11 @@ def expected(role: str, container: str, values: dict, release: str) -> list[str]
     if not isinstance(budget, str):
         raise ValueError("revocationJournalBudget must be a string")
     if container == "stage-inputs":
-        args = ["stage-runtime", "--copy-dir", "/source/identity:/work/identity",
-                "--copy-dir", "/source/config:/work/config"]
+        args = ["stage-runtime"]
+        if role == "processor":
+            args += ["--require-pod-name", f"{release}-processor-0"]
+        args += ["--copy-dir", "/source/identity:/work/identity",
+                 "--copy-dir", "/source/config:/work/config"]
         if role != "connector":
             args += ["--mkdir", "0700:/var/lib/tatarus/private"]
         if role == "processor":

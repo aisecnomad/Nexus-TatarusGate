@@ -32,6 +32,9 @@ pub struct RouteResponse {
     context: ContextCell,
     /// Set when a receipt could not be written after the backend had answered.
     unrecorded: bool,
+    /// The committed or rejected result, pending receipt and WAL confirmation.
+    pending_write: Option<(OperationId, Outcome)>,
+    receipt_ack: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl std::fmt::Debug for RouteResponse {
@@ -61,6 +64,8 @@ impl RouteResponse {
             shared,
             context,
             unrecorded: false,
+            pending_write: None,
+            receipt_ack: None,
         }
     }
 
@@ -168,17 +173,31 @@ impl ResponseHooks for RouteResponse {
         let outcome: Outcome = Self::outcome(&read, response.status, context.write)
             .ok_or(PortFailure::Malformed)?
             .into();
-        let _closed = self
-            .shared
-            .with_engine(|engine| engine.close_operation(operation, outcome, None))
-            .map_err(|_| PortFailure::Unavailable)?;
+        if context.write {
+            // Retain the existing open operation through both recording
+            // steps. A crash or dropped future must leave the fence in place.
+            self.pending_write = Some((operation.clone(), outcome));
+        } else {
+            let _closed = self
+                .shared
+                .with_engine(|engine| engine.close_operation(operation, outcome, None))
+                .map_err(|_| PortFailure::Unavailable)?;
+        }
         // The backend effect is already committed. A receipt that cannot be
         // written must not become a retryable 503: the response is released
         // and marked unrecorded, the same signal the WAL path uses.
         let recorded = match self.shared.receipt_spool() {
-            Ok(Some(spool)) => spool
-                .record_settled(operation, outcome, self.shared.now())
-                .is_ok(),
+            Ok(Some(spool)) => {
+                let now = self.shared.now();
+                match spool.record_tracked(operation, outcome, now, context.write) {
+                    Ok(Some(ack)) => {
+                        self.receipt_ack = Some(Mutex::new(ack));
+                        true
+                    }
+                    Ok(None) => !context.write,
+                    Err(_) => false,
+                }
+            }
             Ok(None) => true,
             Err(_) => false,
         };
@@ -208,6 +227,33 @@ impl ResponseHooks for RouteResponse {
             operation: operation.clone(),
             answer,
         })
+    }
+
+    fn write_settlement(&mut self, durable: bool) -> Option<Box<dyn FnOnce() -> bool + Send>> {
+        let (operation, outcome) = self.pending_write.take()?;
+        let shared = Arc::clone(&self.shared);
+        let recorded = !self.unrecorded;
+        let ack = self.receipt_ack.take();
+        Some(Box::new(move || {
+            // No engine lock while waiting for the writer. Only embedded
+            // deployments without a receipt spool have no confirmation.
+            let wait = shared.config().intent_wait;
+            let synced = ack.is_none_or(|ack| {
+                ack.into_inner()
+                    .is_ok_and(|rx| rx.recv_timeout(wait).is_ok())
+            });
+            if durable && recorded && synced {
+                let tenant = shared.tenant();
+                let closed = shared.with_engine(|engine| {
+                    engine.close_tenant_operation(tenant, &operation, outcome, None)
+                });
+                if matches!(closed, Ok(true)) {
+                    return true;
+                }
+            }
+            shared.report_unresolved(&operation);
+            false
+        }))
     }
 
     fn receipt_unrecorded(&self) -> bool {

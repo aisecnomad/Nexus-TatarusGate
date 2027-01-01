@@ -1152,3 +1152,51 @@ async fn curated_derivation_from_scratchpad_origin_needs_promotion_not_derivatio
         Err(Error::Denied)
     ));
 }
+
+#[tokio::test]
+async fn promotion_preview_tracks_text_while_arguments_bind_revision_and_destination() {
+    use tatarus_approval::PreviewBinding;
+    use tatarus_memory::PromotionBinding;
+
+    let rig = Rig::new();
+    let guard = rig.guard();
+    let scratch = rig.scratch();
+    let destination = derived_key(&rig, 21);
+    guard
+        .write(&rig.session(), scratch.clone(), source(), "Reviewed note")
+        .await
+        .unwrap();
+    let mut record = rig.store.get(&scratch).await.unwrap().unwrap();
+    let first = PromotionBinding::for_record(&record, &destination).unwrap();
+    let expected = PreviewBinding::Digest {
+        digest: sha256(br#"{"text":"Reviewed note"}"#),
+        enforced_at_commit: true,
+    };
+    assert!(first.preview == expected);
+
+    let retry = PromotionBinding::for_record(&record, &destination).unwrap();
+    assert!(retry.arguments == first.arguments);
+    assert!(retry.preview == first.preview);
+    let other = derived_key(&rig, 22);
+    let moved = PromotionBinding::for_record(&record, &other).unwrap();
+    assert!(moved.arguments != first.arguments);
+    assert!(moved.preview == first.preview);
+
+    // Reissue the same text with a shorter retention period.
+    let expiry = record.provenance.expires_at;
+    record.provenance.expires_at = expiry.minus(Duration::from_secs(1));
+    let revised = PromotionBinding::for_record(&record, &destination).unwrap();
+    assert!(revised.arguments != first.arguments);
+    assert!(revised.preview == first.preview);
+
+    // An incomplete refresh must never preview text against the old digest.
+    record.text.push('!');
+    assert!(matches!(
+        PromotionBinding::for_record(&record, &destination),
+        Err(Error::Hidden)
+    ));
+    record.provenance.digest = sha256(record.text.as_bytes());
+    let refreshed = PromotionBinding::for_record(&record, &destination).unwrap();
+    assert!(refreshed.preview != revised.preview);
+    assert!(refreshed.arguments != revised.arguments);
+}

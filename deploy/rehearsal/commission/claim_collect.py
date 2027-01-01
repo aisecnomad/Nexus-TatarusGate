@@ -64,7 +64,7 @@ def rc4(observed):
 def rc5(read, annotation, checks):
     data = {
         "operations": {"read": read, "annotation": annotation},
-        "checks": _checks(checks, refused=("changed_body", "changed_destination", "changed_operation")),
+        "checks": _checks(checks, refused=review.DISPATCH_DENIALS),
     }
     review.dispatch(data)
     return data
@@ -94,7 +94,7 @@ def rc7(operation, pending, recovered, checks, backend_effects, missing_before, 
         "missing_before": missing_before,
         "missing_after": missing_after,
         "checks": _checks(checks, allowed=("caller_notified", "restart_reconciled"),
-                          refused=("without_intent_quorum",)),
+                          refused=review.RECOVERY_DENIALS),
     }
     review.recovery(data)
     return data
