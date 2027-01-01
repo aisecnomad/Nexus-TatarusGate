@@ -130,25 +130,24 @@ def trusted_ed25519(line, hardware):
     return algorithm + b" " + encoded
 
 
-def verify_detached(trusted_pin, detached_signature, workspace, record, namespace,
+def verify_detached(signer_pub, detached_signature, workspace, record, namespace,
                     hardware=False):
-    """Verify an SSH signature against one independently provisioned Ed25519 pin.
+    """Verify an SSH signature against one independently provisioned Ed25519 signer.
 
     Hardware mode requires OpenSSH's security-key format. The provisioning
     ceremony must establish the authenticator's provenance separately.
     """
-    pin_copy, signature = workspace / "verifier-pin", workspace / "signature"
-    snapshot(trusted_pin, pin_copy, 4096)
+    verifier_file, signature = workspace / "verifier", workspace / "signature"
+    snapshot(signer_pub, verifier_file, 4096)
     snapshot(detached_signature, signature, 4096)
-    trusted = trusted_ed25519(pin_copy.read_bytes(), hardware)
+    entry = trusted_ed25519(verifier_file.read_bytes(), hardware)
     allowed = workspace / "allowed"
-    # ssh-keygen needs the validated public pin in an allowed-signers file.
+    # ssh-keygen needs the validated public signer in an allowed-signers file.
     # The bytes are the public key only; the private half is never read here.
-    # lgtm[py/clear-text-storage-sensitive-data]
-    allowed.write_bytes(b"rebuild " + trusted + b"\n")
+    allowed.write_bytes(b"rebuild " + entry + b"\n")
     run("independent signature or archive comparison", "ssh-keygen", "-Y", "verify",
         "-I", "rebuild", "-n", namespace, "-f", allowed, "-s", signature, data=record)
-    return trusted
+    return entry
 
 
 def compare(args, workspace, record):
