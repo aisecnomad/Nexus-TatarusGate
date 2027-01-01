@@ -50,6 +50,13 @@ impl World {
         )
     }
 
+    fn resolution(&self, n: u8, result: Outcome, way: Resolution) -> VerifiedRecord {
+        let mut out = outcome(&engine(), n, NOW, result);
+        out.resolved_by = Some(way);
+        self.pki
+            .verified(&self.engine, &Statement::Outcome(DispatchOutcome { ..out }))
+    }
+
     fn resolved_outcome(&self, n: u8, result: Outcome) -> VerifiedRecord {
         let mut out = outcome(&engine(), n, NOW, result);
         out.resolved_by = Some(Resolution::StatusLookup);
@@ -426,4 +433,93 @@ async fn dropping_compaction_future_keeps_disk_and_index_consistent() {
     assert_eq!(reopened.last_position(), 6);
     assert_eq!(reopened.position_of(&r5.digest()), Some(5));
     assert_eq!(reopened.position_of(&r6.digest()), Some(6));
+}
+
+#[tokio::test]
+async fn compact_through_keeps_conflicting_terminal_resolutions() {
+    let w = world();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("wal");
+    let store = open(&path);
+
+    assert_eq!(store.append(&w.intent(1)).await.unwrap().position, 1);
+    assert_eq!(
+        store
+            .append(&w.outcome(1, Outcome::Unknown))
+            .await
+            .unwrap()
+            .position,
+        2
+    );
+    assert_eq!(
+        store
+            .append(&w.resolution(1, Outcome::Committed, Resolution::StatusLookup))
+            .await
+            .unwrap()
+            .position,
+        3
+    );
+    assert_eq!(
+        store
+            .append(&w.resolution(1, Outcome::NotSent, Resolution::Resend))
+            .await
+            .unwrap()
+            .position,
+        4
+    );
+
+    let report = store.compact_through(4).await.unwrap();
+    assert_eq!(report.records_removed, 0);
+    assert_eq!(store.positions_for_operation(&op(1)), vec![1, 2, 3, 4]);
+}
+
+#[tokio::test]
+async fn compact_through_reclaims_settled_operation_with_repeated_outcome_copies() {
+    #[derive(serde::Serialize)]
+    struct RawStoredEntry<'a> {
+        envelope: &'a tatarus_crypto::dsse::Envelope,
+        node_chain: &'a tatarus_trust::NodeChain,
+    }
+
+    fn raw_entry_bytes(record: &VerifiedRecord) -> Vec<u8> {
+        let chain = record.record().chain().unwrap();
+        tatarus_canon::canonical_bytes_of(&RawStoredEntry {
+            envelope: record.record().envelope(),
+            node_chain: chain,
+        })
+        .unwrap()
+    }
+
+    let w = world();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("wal");
+
+    let r1 = w.intent(1);
+    let r2 = w.outcome(1, Outcome::Unknown);
+    let r3 = w.resolution(1, Outcome::Committed, Resolution::StatusLookup);
+    let r5 = w.intent(2);
+
+    {
+        let (log, _) =
+            tatarus_wal::framed::FramedLog::open(&path, default_log_options(), &mut |_, _| {})
+                .unwrap();
+        log.append(raw_entry_bytes(&r1)).await.unwrap();
+        log.append(raw_entry_bytes(&r2)).await.unwrap();
+        log.append(raw_entry_bytes(&r3)).await.unwrap();
+        // Second physical copy of the identical StatusLookup(Committed) outcome record.
+        log.append(raw_entry_bytes(&r3)).await.unwrap();
+        log.append(raw_entry_bytes(&r5)).await.unwrap();
+    }
+
+    let (store, open_report) = WalStore::open(&path, default_log_options()).unwrap();
+    assert_eq!(open_report.repeated_entries, 1);
+    assert_eq!(open_report.conflicting_entries, 0);
+
+    let report = store.compact_through(4).await.unwrap();
+    assert_eq!(report.compacted_through, 4);
+    assert_eq!(report.records_removed, 4);
+    assert_eq!(report.first_position, 5);
+    assert_eq!(report.last_position, 5);
+    assert!(store.positions_for_operation(&op(1)).is_empty());
+    assert_eq!(store.positions_for_operation(&op(2)), vec![5]);
 }
