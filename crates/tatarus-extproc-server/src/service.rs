@@ -1490,9 +1490,9 @@ mod tests {
             }))
             .is_ok()
         );
-        let Ok(first_tid) = rx1.recv_timeout(Duration::from_secs(2)) else {
-            return;
-        };
+        let first_tid = rx1
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first worker reports its thread");
         // Give the worker a moment to finish `finish_job()` and park on Condvar.
         std::thread::sleep(Duration::from_millis(15));
 
@@ -1503,9 +1503,9 @@ mod tests {
             }))
             .is_ok()
         );
-        let Ok(second_tid) = rx2.recv_timeout(Duration::from_secs(2)) else {
-            return;
-        };
+        let second_tid = rx2
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reused worker reports its thread");
         assert_eq!(first_tid, second_tid);
 
         // 2. While Worker 1 is parked on a long job, a concurrent job immediately
@@ -1528,9 +1528,9 @@ mod tests {
             }))
             .is_ok()
         );
-        let Ok(concurrent_tid) = concurrent_rx.recv_timeout(Duration::from_secs(2)) else {
-            return;
-        };
+        let concurrent_tid = concurrent_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("concurrent worker reports its thread");
         assert_ne!(concurrent_tid, first_tid);
         assert!(release_tx.send(()).is_ok());
 
