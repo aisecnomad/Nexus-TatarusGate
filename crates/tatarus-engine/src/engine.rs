@@ -407,7 +407,6 @@ pub(crate) type CommitStep = ControlFlow<EvaluationOutput, Box<PendingGrantDebit
 pub(crate) struct PendingGrantDebit {
     counter: Arc<dyn GrantCounter>,
     grant_digest: Sha256Digest,
-    charges: Vec<GrantDebit>,
     debit_now: UnixMillis,
     reservation: Reservation,
     rules: Arc<Rules>,
@@ -422,7 +421,7 @@ impl PendingGrantDebit {
         self.counter.debit(
             self.grant_digest,
             operation_id,
-            &self.charges,
+            &self.call.charges,
             self.debit_now,
         )
     }
@@ -1045,13 +1044,7 @@ impl DecisionEngine {
         judgement: Judgement,
         now: UnixMillis,
     ) -> EvaluationOutput {
-        match self.prepare_commit(req, judgement, now) {
-            Break(output) => output,
-            Continue(pending) => {
-                let debited = pending.execute_debit(&req.operation_id);
-                self.finish_grant_debit(req, *pending, debited, now)
-            }
-        }
+        self.commit_attempt(req, judgement, now, false)
     }
 
     /// First locked phase of commit: reserves budget, checks behaviour and
@@ -1198,7 +1191,6 @@ impl DecisionEngine {
                 return Continue(Box::new(PendingGrantDebit {
                     counter: Arc::clone(counter),
                     grant_digest,
-                    charges: call.charges.clone(),
                     debit_now: now,
                     reservation,
                     rules,
@@ -1811,9 +1803,20 @@ impl DecisionEngine {
         Continue(())
     }
 
+    // A reservation is durable before the external debit begins, but no
+    // caller may close it until the decision has actually been published.
+    fn debit_in_progress(&self, reservation: Reservation) -> bool {
+        self.open_operations
+            .values()
+            .any(|open| open.pending_debit && open.reservation == reservation)
+    }
+
     /// Gate 8 settlement of exact call usage (`MED-167`). Closing the operation also
     /// ends its call for the behaviour detector.
     pub fn settle_call(&mut self, reservation: Reservation, actual_units: u64) -> bool {
+        if self.debit_in_progress(reservation) {
+            return false;
+        }
         let before = self.budgets.mutation_seq();
         let ok = self.budgets.settle(reservation, actual_units);
         if self.budgets.mutation_seq() != before {
@@ -1826,6 +1829,9 @@ impl DecisionEngine {
     /// Releases a budget reservation when a call is rejected or never dispatched
     /// (`LIFE-147`), and ends its call for the behaviour detector.
     pub fn release_rejected_call(&mut self, reservation: Reservation) -> bool {
+        if self.debit_in_progress(reservation) {
+            return false;
+        }
         self.forget_operations_of(reservation, true);
         let before = self.budgets.mutation_seq();
         let released = self.budgets.release(reservation);
@@ -2096,6 +2102,27 @@ mod tests {
         let res = engine
             .reserve_budget_key(&key, &tree_1, 100, OutageShare::CONNECTED, t0)
             .unwrap();
+        // Raw reservation handles must obey the same fence as tenant closure.
+        let op = (
+            key.tenant_id.clone(),
+            super::OperationId::from_random([9; 16]),
+        );
+        engine.open_operations.insert(
+            op.clone(),
+            super::OpenOperation {
+                reservation: res,
+                tree: tree_1.clone(),
+                task_grant: None,
+                pending_debit: true,
+            },
+        );
+        let pending_stamp = engine.accounting_stamp();
+        assert!(!engine.settle_call(res, 100));
+        assert!(!engine.release_rejected_call(res));
+        assert_eq!(engine.budgets().reserved_units(res), Some(100));
+        assert_eq!(engine.accounting_stamp(), pending_stamp);
+        engine.open_operations.remove(&op);
+
         assert!(engine.settle_call(res, 100));
         let stamp_settled = engine.accounting_stamp();
 

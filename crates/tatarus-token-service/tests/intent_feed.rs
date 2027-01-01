@@ -425,20 +425,35 @@ fn apply_page_observed_emits_only_authenticated_intents_and_terminal_outcomes() 
     // 2. Authenticated Outcome::Unknown (non-terminal) must emit ZERO TerminalOutcome observations.
     let unknown = outcome_wire(Outcome::Unknown, 3);
 
-    // 3. Authenticated terminal Outcome::Committed MUST emit VerifiedFeedObservation::TerminalOutcome.
-    let committed = outcome_wire(Outcome::Committed, 4);
+    // A valid signature alone cannot grant the right to report an outcome.
+    let stranger = spiffe("finance", "specialist-agent");
+    let ungranted = t.wal.wire(
+        &stranger,
+        &Statement::Outcome(DispatchOutcome {
+            operation_id: op(1),
+            node: stranger.clone(),
+            time: at(61),
+            outcome: Outcome::Committed,
+            backend_reference: None,
+            response_withheld: false,
+            resolved_by: None,
+        }),
+        4,
+    );
+
+    let committed = outcome_wire(Outcome::Committed, 5);
 
     let page = ReadResponse {
-        records: vec![intent_rec, forged, unknown, committed],
-        next_after: 4,
-        last_position: 4,
+        records: vec![intent_rec, forged, unknown, ungranted, committed],
+        next_after: 5,
+        last_position: 5,
     };
     let (report, observations) = t
         .feed
         .apply_page_observed(page, &mut t.svc, at(61))
         .unwrap();
     assert_eq!(report.intents_stored, 1);
-    assert_eq!(report.records_unverified, 1);
+    assert_eq!(report.records_unverified, 2);
     assert_eq!(observations.len(), 2);
     assert!(matches!(
         &observations[0],
@@ -451,10 +466,51 @@ fn apply_page_observed_emits_only_authenticated_intents_and_terminal_outcomes() 
     assert!(matches!(
         &observations[1],
         VerifiedFeedObservation::TerminalOutcome {
-            position: 4,
+            position: 5,
             operation,
             persons_decision: false,
             ..
         } if *operation == op(1)
+    ));
+}
+
+#[test]
+fn one_replica_without_a_reservation_cannot_confirm_a_terminal_outcome() {
+    use tatarus_net::Address;
+    use tatarus_token_service::VerifiedFeedObservation;
+    use tatarus_wal::{QuorumSet, ReplicaSpec};
+
+    let mut t = Feed::new();
+    let peers = [7001, 7002, 7003].map(|port| ReplicaSpec {
+        address: Address::new("127.0.0.1", port).unwrap(),
+        identity: spiffe("tatarus-system", &format!("wal-{port}")),
+    });
+    let members = QuorumSet::new(peers.to_vec(), 2).unwrap();
+    let mut feed =
+        IntentFeed::for_quorum_member(t.wal.roots(), grants(), &members, &peers[0]).unwrap();
+    let outcome = t.wal.wire(
+        &engine(),
+        &Statement::Outcome(DispatchOutcome {
+            operation_id: op(1),
+            node: engine(),
+            time: at(61),
+            outcome: Outcome::Committed,
+            backend_reference: None,
+            response_withheld: false,
+            resolved_by: None,
+        }),
+        2,
+    );
+    let page = ReadResponse {
+        records: vec![t.intent(1, at(60), 1), outcome],
+        next_after: 2,
+        last_position: 2,
+    };
+    let (report, observations) = feed.apply_page_observed(page, &mut t.svc, at(61)).unwrap();
+    assert_eq!(report.pending_quorum, 1);
+    assert_eq!(report.outcomes_ignored, 1);
+    assert!(matches!(
+        observations.as_slice(),
+        [VerifiedFeedObservation::Intent { position: 1, .. }]
     ));
 }

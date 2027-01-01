@@ -72,6 +72,16 @@ pub enum VerifiedFeedObservation {
         /// Verified writer identity that dispatched the intent.
         writer: Writer,
     },
+    /// A second, contradictory intent. Retain the evidence even if an outcome
+    /// arrives before the service forgets this operation.
+    Conflict {
+        /// Monotonic WAL position on this replica.
+        position: u64,
+        /// Operation for which no intent may be used.
+        operation: OperationId,
+        /// The service's retention horizon for the conflicting operation.
+        until: UnixMillis,
+    },
     /// An authenticated, non-contradicted **terminal** outcome (`outcome != Outcome::Unknown`)
     /// that reached quorum (or single-replica durability) at WAL `position`.
     TerminalOutcome {
@@ -335,35 +345,16 @@ impl IntentFeed {
                     None => service.register_durable_intent(intent, now).map(Some),
                 };
                 match registration {
-                    Ok(None) => {
-                        report.pending_quorum = report.pending_quorum.saturating_add(1);
-                        observations.push(VerifiedFeedObservation::Intent {
-                            position: wire.position,
-                            operation: operation_of(intent),
-                            deadline: intent.statement().call_deadline,
-                            writer: intent.writer().clone(),
-                        });
-                    }
+                    Ok(None) => report.pending_quorum = report.pending_quorum.saturating_add(1),
                     Ok(Some(IntentRegistration::Stored)) => {
                         report.intents_stored = report.intents_stored.saturating_add(1);
-                        observations.push(VerifiedFeedObservation::Intent {
-                            position: wire.position,
-                            operation: operation_of(intent),
-                            deadline: intent.statement().call_deadline,
-                            writer: intent.writer().clone(),
-                        });
                     }
                     Ok(Some(IntentRegistration::AlreadyHeld)) => {
                         report.intents_already_held = report.intents_already_held.saturating_add(1);
-                        observations.push(VerifiedFeedObservation::Intent {
-                            position: wire.position,
-                            operation: operation_of(intent),
-                            deadline: intent.statement().call_deadline,
-                            writer: intent.writer().clone(),
-                        });
                     }
                     Ok(Some(IntentRegistration::Expired)) => {
                         report.intents_expired = report.intents_expired.saturating_add(1);
+                        continue;
                     }
                     Err(MintError::TooManyIntents(operation)) => {
                         // The record is not the service's yet: stop before it, so that the
@@ -372,8 +363,24 @@ impl IntentFeed {
                         report.next_after = self.cursor;
                         return Ok((report, observations));
                     }
-                    Err(error) => report.intents_refused.push((operation_of(intent), error)),
+                    Err(error) => {
+                        if matches!(error, MintError::ConflictingIntent(_)) {
+                            observations.push(VerifiedFeedObservation::Conflict {
+                                position: wire.position,
+                                operation: operation_of(intent),
+                                until: crate::service::contradiction_kept_until(now),
+                            });
+                        }
+                        report.intents_refused.push((operation_of(intent), error));
+                        continue;
+                    }
                 }
+                observations.push(VerifiedFeedObservation::Intent {
+                    position: wire.position,
+                    operation: operation_of(intent),
+                    deadline: intent.statement().call_deadline,
+                    writer: intent.writer().clone(),
+                });
             }
             for outcome in &sorted.outcomes {
                 let registration = match &self.member {
@@ -382,37 +389,34 @@ impl IntentFeed {
                     }
                     None => Some(service.register_durable_outcome(outcome)),
                 };
-                let is_terminal = outcome.statement().outcome != Outcome::Unknown;
                 match registration {
-                    None => report.pending_quorum = report.pending_quorum.saturating_add(1),
+                    None => {
+                        report.pending_quorum = report.pending_quorum.saturating_add(1);
+                        continue;
+                    }
                     Some(OutcomeRegistration::Applied { .. }) => {
                         report.outcomes_applied = report.outcomes_applied.saturating_add(1);
-                        if is_terminal {
-                            observations.push(VerifiedFeedObservation::TerminalOutcome {
-                                position: wire.position,
-                                operation: outcome.statement().operation_id.clone(),
-                                writer: outcome.writer().clone(),
-                                persons_decision: outcome.statement().is_persons_decision(),
-                            });
-                        }
                     }
                     Some(OutcomeRegistration::NoReservation) => {
                         report.outcomes_ignored = report.outcomes_ignored.saturating_add(1);
-                        // Read-only / non-cumulative calls hold no reservation in TokenService
-                        // yet still emit an authenticated terminal DispatchOutcome; emit it so
-                        // the cursor window can retire matching-writer live intents safely.
-                        if is_terminal {
-                            observations.push(VerifiedFeedObservation::TerminalOutcome {
-                                position: wire.position,
-                                operation: outcome.statement().operation_id.clone(),
-                                writer: outcome.writer().clone(),
-                                persons_decision: outcome.statement().is_persons_decision(),
-                            });
+                        // Without a reservation the service does not collect votes.
+                        // On a replicated feed one such observation cannot prove quorum.
+                        if self.member.is_some() {
+                            continue;
                         }
                     }
                     Some(OutcomeRegistration::Contradicted) => {
                         report.outcomes_ignored = report.outcomes_ignored.saturating_add(1);
+                        continue;
                     }
+                }
+                if outcome.statement().outcome != Outcome::Unknown {
+                    observations.push(VerifiedFeedObservation::TerminalOutcome {
+                        position: wire.position,
+                        operation: outcome.statement().operation_id.clone(),
+                        writer: outcome.writer().clone(),
+                        persons_decision: outcome.statement().is_persons_decision(),
+                    });
                 }
             }
             self.cursor = wire.position;

@@ -6,14 +6,15 @@
 //! time, and every other call would wait for an answer that has nothing to do
 //! with it.
 //!
-//! [`SharedEngine`] takes the lock twice for each call, and never while the
-//! call waits for anything:
+//! [`SharedEngine`] releases the lock across policy and grant-counter calls.
 //!
 //! 1. A short hold copies a pointer to the rules in force.
 //! 2. Gate 4, the record check, Cedar and the advisor run without the lock.
 //! 3. A second hold reserves the budget, counts the call and opens the
 //!    operation. It first refuses a permit that no longer counts: the rules
 //!    were replaced, the operation was used, or the grant ended.
+//! 4. If needed, charge the grant counter outside the lock, then acquire
+//!    the lock again to check the rules and grant window before returning.
 //!
 //! Step 3 is one critical section, so concurrent calls cannot together pass a
 //! budget, a tree limit or a detector threshold that each of them alone would
@@ -110,7 +111,8 @@ impl SharedEngine {
     /// An incompatible replacement leaves the existing engine in service.
     ///
     /// # Errors
-    /// Refuses incompatible accounting settings or an unavailable engine.
+    /// Refuses incompatible settings, an unavailable engine, or pending debits.
+    /// In-place policy swaps can proceed while a debit is pending.
     pub fn replace_engine(
         &self,
         mut replacement: DecisionEngine,
@@ -244,18 +246,8 @@ impl SharedEngine {
     ) -> Result<EvaluationOutput, EnginePoisoned> {
         let evaluation = self.inspect(|engine| engine.begin(req))?;
         let judgement = evaluation.judge(req, advisor, clock.now());
-        match self.with(|engine| engine.prepare_commit(req, judgement, clock.now()))? {
-            std::ops::ControlFlow::Break(output) => Ok(output),
-            std::ops::ControlFlow::Continue(pending) => {
-                let mut guard = DebitPanicGuard {
-                    shared: self,
-                    armed: true,
-                };
-                let debited = pending.execute_debit(&req.operation_id);
-                guard.armed = false;
-                self.with(|engine| engine.finish_grant_debit(req, *pending, debited, clock.now()))
-            }
-        }
+        let step = self.with(|engine| engine.prepare_commit(req, judgement, clock.now()))?;
+        self.finish_commit(req, step, clock)
     }
 
     /// Evaluate the buffered gateway path with a write fence per tenant and
@@ -273,7 +265,18 @@ impl SharedEngine {
     ) -> Result<EvaluationOutput, EnginePoisoned> {
         let evaluation = self.inspect(|engine| engine.begin(req))?;
         let judgement = evaluation.judge(req, advisor, clock.now());
-        match self.with(|engine| engine.prepare_commit_gateway(req, judgement, clock.now()))? {
+        let step =
+            self.with(|engine| engine.prepare_commit_gateway(req, judgement, clock.now()))?;
+        self.finish_commit(req, step, clock)
+    }
+
+    fn finish_commit(
+        &self,
+        req: &EngineCallRequest<'_>,
+        step: crate::engine::CommitStep,
+        clock: &dyn Clock,
+    ) -> Result<EvaluationOutput, EnginePoisoned> {
+        match step {
             std::ops::ControlFlow::Break(output) => Ok(output),
             std::ops::ControlFlow::Continue(pending) => {
                 let mut guard = DebitPanicGuard {

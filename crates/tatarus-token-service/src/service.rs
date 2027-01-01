@@ -74,6 +74,7 @@ pub use renewal::RenewalRequest;
 pub use revocation::{RevocationSelector, RevocationSet};
 pub use root::RootMintRequest;
 pub use sessions::{ENDED_SESSION_RETENTION, EdgeSession, SessionSweep};
+pub(crate) use store::contradiction_kept_until;
 pub use store::{
     IntentRegistration, MAX_INTENT_CALL_WINDOW, MAX_INTENTS_ON_RECORD, OutcomeRegistration,
     StoreSize, TxnRecord,

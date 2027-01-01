@@ -129,7 +129,7 @@ struct PoolInner {
 
 /// Bounded persistent OS worker pool for `run_call` so steady-state `Check`
 /// traffic reuses parked threads without `pthread_create` syscall churn while
-/// guaranteeing zero head-of-line queueing behind parked calls.
+/// growing up to the admission limit when existing workers are occupied.
 struct CallWorkerPool {
     inner: Arc<PoolInner>,
 }
@@ -1504,9 +1504,10 @@ mod tests {
 
     #[test]
     fn worker_pool_reuses_idle_threads_avoids_hol_blocking_and_survives_panics() {
-        let pool = CallWorkerPool::new(2);
+        let pool = CallWorkerPool::new(1);
 
-        // 1. Sequential jobs reuse the exact same OS worker thread.
+        // 1. Sequential jobs reuse the same worker even if the first job is
+        // still returning when the second is submitted.
         let (tx1, rx1) = sync_channel::<ThreadId>(1);
         assert!(
             pool.execute(Box::new(move || {
@@ -1517,8 +1518,6 @@ mod tests {
         let first_tid = rx1
             .recv_timeout(Duration::from_secs(2))
             .expect("first worker reports its thread");
-        // Give the worker a moment to finish `finish_job()` and park on Condvar.
-        std::thread::sleep(Duration::from_millis(15));
 
         let (tx2, rx2) = sync_channel::<ThreadId>(1);
         assert!(
@@ -1534,28 +1533,33 @@ mod tests {
 
         // 2. While Worker 1 is parked on a long job, a concurrent job immediately
         //    spawns Worker 2 instead of queueing behind Worker 1.
-        let (entered_tx, entered_rx) = sync_channel::<()>(1);
+        let parallel = CallWorkerPool::new(2);
+        let (entered_tx, entered_rx) = sync_channel::<ThreadId>(1);
         let (release_tx, release_rx) = sync_channel::<()>(1);
         assert!(
-            pool.execute(Box::new(move || {
-                assert!(entered_tx.send(()).is_ok());
-                assert!(release_rx.recv_timeout(Duration::from_secs(5)).is_ok());
-            }))
-            .is_ok()
+            parallel
+                .execute(Box::new(move || {
+                    assert!(entered_tx.send(std::thread::current().id()).is_ok());
+                    assert!(release_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+                }))
+                .is_ok()
         );
-        assert!(entered_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        let busy_tid = entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("busy worker starts");
 
         let (concurrent_tx, concurrent_rx) = sync_channel::<ThreadId>(1);
         assert!(
-            pool.execute(Box::new(move || {
-                assert!(concurrent_tx.send(std::thread::current().id()).is_ok());
-            }))
-            .is_ok()
+            parallel
+                .execute(Box::new(move || {
+                    assert!(concurrent_tx.send(std::thread::current().id()).is_ok());
+                }))
+                .is_ok()
         );
         let concurrent_tid = concurrent_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("concurrent worker reports its thread");
-        assert_ne!(concurrent_tid, first_tid);
+        assert_ne!(concurrent_tid, busy_tid);
         assert!(release_tx.send(()).is_ok());
 
         // 3. A panicking job does not kill the worker thread or wedge active_jobs.
@@ -1565,17 +1569,19 @@ mod tests {
             }))
             .is_ok()
         );
-        let (after_tx, after_rx) = sync_channel::<bool>(1);
+        let (after_tx, after_rx) = sync_channel::<ThreadId>(1);
         assert!(
             pool.execute(Box::new(move || {
-                assert!(after_tx.send(true).is_ok());
+                assert!(after_tx.send(std::thread::current().id()).is_ok());
             }))
             .is_ok()
         );
-        assert_eq!(after_rx.recv_timeout(Duration::from_secs(2)), Ok(true));
+        assert_eq!(after_rx.recv_timeout(Duration::from_secs(2)), Ok(first_tid));
+    }
 
-        // 4. If the only worker fails to spawn, work queued against that
-        //    reservation is dropped instead of left waiting for a worker.
+    #[test]
+    fn failed_spawn_drops_queued_jobs() {
+        // If the only worker fails to spawn, queued callers must be notified.
         let failing_pool = Arc::new(CallWorkerPool::new(1));
         let (entered_tx, entered_rx) = sync_channel::<()>(1);
         let (release_tx, release_rx) = sync_channel::<()>(1);
@@ -1612,9 +1618,9 @@ mod tests {
             .expect("spawn thread joins")
             .expect_err("spawn failure is returned");
         assert_eq!(spawn_err.kind(), std::io::ErrorKind::WouldBlock);
-        assert!(
-            queued_rx.recv_timeout(Duration::from_millis(200)).is_err(),
-            "queued work must not run after the only worker fails to spawn"
+        assert_eq!(
+            queued_rx.recv_timeout(Duration::from_secs(2)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         );
         let state = failing_pool.inner.state.lock().expect("pool lock");
         assert_eq!(state.alive, 0);
