@@ -814,7 +814,7 @@ class TheReleaseStepsAreExactlyThese(unittest.TestCase):
         # the semantic and signer tests in test_release_signing.py.
         service_jobs = {
             "service-build": "62dafe0d44f366e360b4c3eeb4300460e9ee2f452044dddd6e61d9b5f276bd7b",
-            "service-authorization": "d427f11ce7332762b2d55d9c21b55a69866d8cc1487ecd9ee47d4c1985d3f15d",
+            "service-authorization": "233d39dd2d4071795aa5649f7bc56021c667e63eca47cf5d986e60b57bd198ce",
             "service-provenance": "9ff6bd19f4193107480f763f431da4753322eb546a92a51ef039e329c4fa30d8",
             "service-signatures": "6a27f6fb76157ae0851386d44bc529124ebb82638b62177d21db6536503e6450",
             "service-verification": "be850c068af564070735a0e35b21c34527817a0a7568995c259ab6daa79bedfc",
