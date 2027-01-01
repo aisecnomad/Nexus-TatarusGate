@@ -479,7 +479,7 @@ spec:
             - {name: ledger-data, mountPath: /var/lib/ledger/data/private, subPath: private}
             - {name: ledger-head, mountPath: /var/lib/ledger/head/private, subPath: private}
             {{- else }}
-            - {name: receipt-ledger-state, mountPath: /var/lib/tatarus/receipt-ledger}
+            - {name: receipt-ledger-state, mountPath: /var/lib/tatarus/receipt-ledger/private, subPath: private}
             {{- end }}
         {{- end }}
         {{- if $connector }}
