@@ -603,6 +603,9 @@ fn the_deadline_holds_and_a_late_answer_is_not_used() {
     );
     assert!(started.elapsed() < Duration::from_millis(150));
     fake.release();
+    // A probe runs in the same worker queue. Wait for earlier reads and
+    // their cleanup to finish before measuring the next scripted lease.
+    vault.probe(PROBE).unwrap();
 
     // No time at all: nothing is asked.
     let reads = fake.reads();
@@ -620,7 +623,7 @@ fn the_deadline_holds_and_a_late_answer_is_not_used() {
     let revoked_before = fake.revoked_leases().len();
     fake.next(Script::Late(Duration::from_millis(400)));
     assert_eq!(refusal(fetch(&mut vault)), VaultError::Timeout);
-    std::thread::sleep(Duration::from_millis(800));
+    vault.probe(PROBE).unwrap();
     let late = fake.issued();
     assert_eq!(
         late.len().checked_sub(issued),
@@ -642,10 +645,18 @@ fn the_deadline_holds_and_a_late_answer_is_not_used() {
     // Without `update` on `sys/leases/revoke`, the server rejects the cleanup
     // with 403 and the late lease stays live until its TTL; re-allowing the
     // path restores synchronous cleanup on the next late lease.
+    let revoke_attempts = || {
+        fake.seen()
+            .iter()
+            .filter(|seen| seen.method == Method::PUT && seen.path == "/v1/sys/leases/revoke")
+            .count()
+    };
+    let prior_attempts = revoke_attempts();
     fake.deny("sys/leases/revoke");
     fake.next(Script::Late(Duration::from_millis(400)));
     assert_eq!(refusal(fetch(&mut vault)), VaultError::Timeout);
-    std::thread::sleep(Duration::from_millis(800));
+    vault.probe(PROBE).unwrap();
+    assert_eq!(revoke_attempts(), prior_attempts + 1);
     assert_eq!(
         fake.revoked_leases().len(),
         revoked_after.len(),
@@ -858,7 +869,10 @@ fn a_lease_that_expires_before_handoff_is_refused() {
         refusal(fetch(&mut vault)),
         VaultError::NonCompliantCredential(CredentialError::AlreadyExpired)
     );
+    vault.probe(PROBE).unwrap();
     assert_eq!(fake.reads(), 1);
+    assert_eq!(fake.revoked_leases().len(), 1);
+    assert!(fake.live_leases().is_empty());
 }
 
 #[test]
@@ -1221,11 +1235,8 @@ fn a_403_blocks_the_model_cache_while_a_retry_drains_a_late_lease() {
         served(on_model_route(&mut broker, &mut vault)),
         Err(VaultError::SecretNotFound)
     );
-    let deadline = Instant::now() + PROBE;
-    while fake.revoked_leases().is_empty() {
-        assert!(Instant::now() < deadline, "late retry was not revoked");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    vault.probe(PROBE).unwrap();
+    assert_eq!(fake.revoked_leases().len(), 1);
     assert_eq!(fake.live_leases(), prior);
 }
 
@@ -1763,15 +1774,12 @@ fn a_leased_reply_whose_credential_field_is_rejected_still_revokes_its_lease() {
         VaultError::NonCompliantCredential(CredentialError::InvalidSecretValue)
     );
     release.send(()).unwrap();
-    let deadline = Instant::now() + PROBE;
-    while !fake
-        .revoked_leases()
-        .iter()
-        .any(|id| id == "database/creds/billing/missing-pw-1")
-    {
-        assert!(Instant::now() < deadline, "rejected lease was not revoked");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    vault.probe(PROBE).unwrap();
+    assert!(
+        fake.revoked_leases()
+            .iter()
+            .any(|id| id == "database/creds/billing/missing-pw-1")
+    );
     assert!(
         !fake
             .live_leases()
