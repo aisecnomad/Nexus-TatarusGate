@@ -373,7 +373,7 @@ impl<X: ExchangeSource> Deployment<X> {
         backend_namespace: &tatarus_core::Namespace,
     ) -> Option<Sha256Digest> {
         self.shared
-            .with_engine(|engine| engine.policy_version_for(actor_namespace, backend_namespace))
+            .inspect_engine(|engine| engine.policy_version_for(actor_namespace, backend_namespace))
             .ok()
             .flatten()
     }

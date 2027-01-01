@@ -120,6 +120,40 @@ impl Directory {
         self.components.last().map_or(&self.root, |part| &part.file)
     }
 
+    /// Inspect an optional regular file inside the held directory without resolving
+    /// the directory pathname again or following a symlink at `name`.
+    pub(super) fn stat_optional_entry(&self, name: &str) -> Result<Option<rustix::fs::Stat>> {
+        self.check()?;
+        match statat(self.file(), name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(Some(stat)),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(error) => Err(std::io::Error::from(error).into()),
+        }
+    }
+
+    /// Verify through held component descriptors that neither directory equals
+    /// or contains the other.
+    pub(super) fn ensure_disjoint(&self, other: &Self) -> Result<()> {
+        let chain = |dir: &Self| -> Result<Vec<(u64, u64)>> {
+            let mut nodes = Vec::with_capacity(dir.components.len().saturating_add(1));
+            let root = dir.root.metadata()?;
+            nodes.push((root.dev(), root.ino()));
+            for part in &dir.components {
+                let meta = part.file.metadata()?;
+                nodes.push((meta.dev(), meta.ino()));
+            }
+            Ok(nodes)
+        };
+        let left = chain(self)?;
+        let right = chain(other)?;
+        let prefix_len = left.len().min(right.len());
+        ensure!(
+            left.get(..prefix_len) != right.get(..prefix_len),
+            "audit data and independent head directories must be disjoint"
+        );
+        Ok(())
+    }
+
     /// Publish through the held parent, never by resolving an absolute path
     /// again. linkat is exclusive and cannot overwrite any existing output.
     pub(super) fn publish(
@@ -291,5 +325,28 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![OsStr::new("receipts.json")]);
+    }
+
+    #[test]
+    fn disjoint_and_optional_entry_checks_use_pinned_descriptors() {
+        let root = private();
+        let data = root.path().join("data");
+        let nested = data.join("head");
+        let sibling = root.path().join("sibling");
+        for dir in [&data, &nested, &sibling] {
+            fs::create_dir(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let data_dir = Directory::open(&data, Access::Private).unwrap();
+        let nested_dir = Directory::open(&nested, Access::Private).unwrap();
+        let sibling_dir = Directory::open(&sibling, Access::Private).unwrap();
+        assert!(data_dir.ensure_disjoint(&data_dir).is_err());
+        assert!(data_dir.ensure_disjoint(&nested_dir).is_err());
+        assert!(nested_dir.ensure_disjoint(&data_dir).is_err());
+        assert!(data_dir.ensure_disjoint(&sibling_dir).is_ok());
+
+        assert!(data_dir.stat_optional_entry("audit.log").unwrap().is_none());
+        fs::write(data.join("audit.log"), b"entry").unwrap();
+        assert!(data_dir.stat_optional_entry("audit.log").unwrap().is_some());
     }
 }

@@ -852,6 +852,29 @@ impl VersionGuard {
             .map(|entry| (entry.version, entry.digest)))
     }
 
+    /// Reads the highest committed version and digest for `kind` and `scope`
+    /// directly from the atomically renamed state file at `path` without
+    /// creating or locking `.lock`.
+    ///
+    /// # Errors
+    /// Returns [`RollbackError`] if `kind` or `scope` is invalid, the directory
+    /// or state file fails private ownership/permission checks, or the state
+    /// file is malformed.
+    pub fn read_highest(
+        path: &Path,
+        kind: &str,
+        scope: &str,
+    ) -> Result<Option<(u64, Sha256Digest)>, RollbackError> {
+        check_name(kind)?;
+        check_name(scope)?;
+        let _ = sibling(path, ".lock")?;
+        check_directory(&directory_of(path))?;
+        let entries = load(path)?;
+        Ok(entries
+            .get(&(kind.to_owned(), scope.to_owned()))
+            .map(|entry| (entry.version, entry.digest)))
+    }
+
     /// Writes `entries` as the new state: a temporary file, flushed to disk,
     /// renamed over the state file, and the directory flushed.
     ///

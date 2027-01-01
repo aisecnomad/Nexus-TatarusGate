@@ -63,6 +63,7 @@ pub(crate) struct LocalAccounting {
     lock: File,
     committed: Option<File>,
     digest: Option<Sha256Digest>,
+    stamp: Option<u64>,
 }
 
 impl LocalAccounting {
@@ -83,6 +84,7 @@ impl LocalAccounting {
             lock,
             committed: None,
             digest: None,
+            stamp: None,
         };
         engine.accounting_id = Some(Arc::clone(&journal.id));
         if initialize {
@@ -124,7 +126,9 @@ impl LocalAccounting {
             let state: AccountingSnapshot =
                 serde_json::from_slice(payload).map_err(|_| AccountingError::Invalid)?;
             engine.restore_accounting(state)?;
+            let stamp = engine.accounting_stamp();
             journal.digest = Some(digest);
+            journal.stamp = (stamp != 0).then_some(stamp);
             journal.committed = Some(file);
         }
         journal.check_current()?;
@@ -147,9 +151,9 @@ impl LocalAccounting {
         Ok(())
     }
 
-    pub(crate) fn persist(&mut self, engine: &DecisionEngine) -> Result<(), AccountingError> {
-        // A raw engine swap inside SharedEngine::with must never overwrite the
-        // committed counters with those of a newly constructed engine.
+    pub(crate) fn check_fenced(&self, engine: &DecisionEngine) -> Result<(), AccountingError> {
+        // A raw engine swap inside SharedEngine::with must never overwrite or
+        // serve under committed counters belonging to another engine instance.
         if !engine
             .accounting_id
             .as_ref()
@@ -160,11 +164,21 @@ impl LocalAccounting {
         // A removed or replaced marker fences even the process that still
         // holds the old inode's lock. Recheck the full directory chain too.
         self.check_current()?;
+        engine.check_accounting_supported()
+    }
+
+    pub(crate) fn persist(&mut self, engine: &DecisionEngine) -> Result<(), AccountingError> {
+        self.check_fenced(engine)?;
+        let stamp = engine.accounting_stamp();
+        if stamp != 0 && self.stamp == Some(stamp) {
+            return Ok(());
+        }
         let state = engine.accounting_snapshot()?;
         let mut output = BoundedBytes(Vec::new());
         serde_json::to_writer(&mut output, &state).map_err(|_| AccountingError::Size)?;
         let digest = sha256(&output.0);
         if self.digest == Some(digest) {
+            self.stamp = (stamp != 0).then_some(stamp);
             return Ok(());
         }
         // The previous process may have died before rename. Its incomplete
@@ -186,6 +200,7 @@ impl LocalAccounting {
         self.check_directory_and_lock()?;
         check_same_file(&self.directory_file, STATE, &next)?;
         self.digest = Some(digest);
+        self.stamp = (stamp != 0).then_some(stamp);
         self.committed = Some(next);
         Ok(())
     }

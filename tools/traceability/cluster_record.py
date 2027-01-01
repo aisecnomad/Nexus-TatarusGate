@@ -179,7 +179,9 @@ def kubelet_versions(document) -> list[str]:
 def image_digest(reference) -> str | None:
     """Return the digest in repository@sha256:... A tag alone can name other bytes tomorrow."""
     match = IMAGE.fullmatch(reference) if isinstance(reference, str) else None
-    return match[1] if match else None
+    if match is None or match[1] == "sha256:" + "0" * 64:
+        return None
+    return match[1]
 
 
 def workload(pod: dict, release: str) -> str | None:

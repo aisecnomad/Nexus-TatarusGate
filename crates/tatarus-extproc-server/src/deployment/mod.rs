@@ -277,6 +277,14 @@ impl Shared {
         Ok(self.engine.with(f)?)
     }
 
+    /// Reads the Decision Engine without persisting accounting state.
+    pub(crate) fn inspect_engine<T>(
+        &self,
+        f: impl FnOnce(&DecisionEngine) -> T,
+    ) -> Result<T, LockPoisoned> {
+        Ok(self.engine.inspect(f)?)
+    }
+
     pub(crate) fn with_replica<T>(&self, f: impl FnOnce(&Replica) -> T) -> Result<T, LockPoisoned> {
         let guard = self.replica.lock().map_err(|_| LockPoisoned)?;
         Ok(f(&guard))
@@ -728,7 +736,7 @@ impl<X: ExchangeSource> Deployment<X> {
     /// Use this when the result has no `Default` or when an unavailable
     /// engine must be distinguished from a valid result.
     pub fn try_with_engine<T>(&self, f: impl FnOnce(&DecisionEngine) -> T) -> Option<T> {
-        self.shared.with_engine(|engine| f(engine)).ok()
+        self.shared.inspect_engine(f).ok()
     }
 
     /// Reads the Decision Engine, for instance its budget ledger.
@@ -740,9 +748,7 @@ impl<X: ExchangeSource> Deployment<X> {
     where
         T: Default,
     {
-        self.shared
-            .with_engine(|engine| f(engine))
-            .unwrap_or_default()
+        self.shared.inspect_engine(f).unwrap_or_default()
     }
 
     /// How many slots `route` has taken in the current rate window.

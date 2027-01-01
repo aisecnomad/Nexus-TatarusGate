@@ -167,7 +167,26 @@ impl<'a> DurableAuditLedger<'a> {
     /// Refuses unavailable state, journal authentication or head mismatch, sequence
     /// gaps, and output errors. No record is silently omitted after a failure.
     pub fn write_receipt_stream(&self, output: &mut impl std::io::Write) -> Result<(), Error> {
+        self.write_receipt_stream_bounded(output, usize::MAX, usize::MAX)
+    }
+
+    /// Stream original signed enrolments and receipts as the reconciliation JSON array,
+    /// enforcing explicit `max_events` and `max_bytes` ceilings before writing.
+    ///
+    /// # Errors
+    /// Returns [`AuditStorageError::Limit`] if the exported event count or JSON byte
+    /// length exceeds `max_events` or `max_bytes`, or any [`Self::write_receipt_stream`]
+    /// error on storage/verification failure.
+    pub fn write_receipt_stream_bounded(
+        &self,
+        output: &mut impl std::io::Write,
+        max_events: usize,
+        max_bytes: usize,
+    ) -> Result<(), Error> {
         self.ready()?;
+        if max_bytes < 3 {
+            return Err(Error::Limit);
+        }
         #[derive(Serialize)]
         #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
         enum Item<'b> {
@@ -176,14 +195,27 @@ impl<'a> DurableAuditLedger<'a> {
         }
         let mut seen = std::collections::BTreeMap::<NodeInstanceId, u64>::new();
         let mut first = true;
+        let mut emitted_events = 0_usize;
+        // Reserve 1 byte for "[" and 2 bytes for "]\n".
+        let mut written_bytes = 3_usize;
         output.write_all(b"[")?;
         self.storage.visit(|event| {
             let mut write = |item: Item<'_>| -> Result<(), Error> {
+                if emitted_events >= max_events {
+                    return Err(Error::Limit);
+                }
+                emitted_events = emitted_events.saturating_add(1);
+                let sep = usize::from(!first);
+                let bytes =
+                    tatarus_canon::canonical_bytes_of(&item).map_err(|_| Error::Encoding)?;
+                written_bytes = written_bytes
+                    .checked_add(sep)
+                    .and_then(|n| n.checked_add(bytes.len()))
+                    .filter(|n| *n <= max_bytes)
+                    .ok_or(Error::Limit)?;
                 if !first {
                     output.write_all(b",")?;
                 }
-                let bytes =
-                    tatarus_canon::canonical_bytes_of(&item).map_err(|_| Error::Encoding)?;
                 output.write_all(&bytes)?;
                 first = false;
                 Ok(())
@@ -253,6 +285,45 @@ impl<'a> DurableAuditLedger<'a> {
     /// A surplus tail requires explicit operator recovery.
     pub fn open(config: JournalConfig<'a>, minimum: JournalHead) -> Result<Self, Error> {
         Self::restore(config, minimum, false)
+    }
+
+    /// Open and verify the committed prefix up to the independent commit head in
+    /// read-only mode without acquiring the writer lock, tolerating an in-flight
+    /// uncommitted tail frame from a concurrent live writer.
+    ///
+    /// # Errors
+    /// Refuses missing, truncated, rewritten, unauthorized, or below-`minimum` history.
+    pub fn open_read_only(config: JournalConfig<'a>, minimum: JournalHead) -> Result<Self, Error> {
+        let storage = Storage::open_read_only(&config)?;
+        let mut state = Self {
+            ledger: AuditLedger::with_limits(config.identity, config.limits),
+            storage,
+            roots: config.roots,
+            members: config.members,
+            unavailable: false,
+            history: replicas::History::default(),
+        };
+        state.storage.replay(minimum, |event| {
+            event.replay(
+                &mut state.ledger,
+                state.roots,
+                state.members,
+                &mut state.history,
+            )
+        })?;
+        for (instance, node) in &state.ledger.nodes {
+            for cp in &node.checkpoints {
+                state.ledger.verify_stored_checkpoint(
+                    instance,
+                    cp.payload.checkpoint_seq,
+                    state.roots,
+                )?;
+            }
+            for cp in &node.quarantined_checkpoints {
+                cp.verify_statement(state.roots)?;
+            }
+        }
+        Ok(state)
     }
 
     /// Remove only an uncommitted suffix after the operator has verified the exact

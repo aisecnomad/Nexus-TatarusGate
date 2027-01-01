@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::grant::{self, GrantCounter, GrantDebit, RecordCheck};
@@ -937,6 +938,27 @@ struct OpenOperation {
     task_grant: Option<TaskGrantReservation>,
 }
 
+static NEXT_ACCOUNTING_STAMP: AtomicU64 = AtomicU64::new(1);
+
+fn next_accounting_stamp() -> u64 {
+    let mut current = NEXT_ACCOUNTING_STAMP.load(Ordering::Relaxed);
+    loop {
+        if current == 0 {
+            return 0;
+        }
+        let next = current.checked_add(1).unwrap_or(0);
+        match NEXT_ACCOUNTING_STAMP.compare_exchange_weak(
+            current,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return current,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 /// Phase 2 Local Decision Engine (`engine` component).
 ///
 /// A decision has two parts. *Judging* the call (Gate 4, the record check,
@@ -965,6 +987,10 @@ pub struct DecisionEngine {
     behaviour: BehaviourMonitor,
     /// Explicit bounded task grants per `(tenant_id, Txn)` (`#238`, `RC-4`).
     task_grants: TaskGrantTracker,
+    /// Globally unique, monotonic stamp bumped whenever persisted accounting
+    /// state (or the engine instance itself) changes. `0` indicates counter
+    /// saturation and disables the stamp cache without ever colliding.
+    accounting_stamp: u64,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -987,7 +1013,15 @@ pub(crate) struct AccountingSnapshot {
 }
 
 impl DecisionEngine {
-    pub(crate) fn accounting_snapshot(&self) -> Result<AccountingSnapshot, crate::AccountingError> {
+    pub(crate) const fn accounting_stamp(&self) -> u64 {
+        self.accounting_stamp
+    }
+
+    fn bump_accounting_stamp(&mut self) {
+        self.accounting_stamp = next_accounting_stamp();
+    }
+
+    pub(crate) fn check_accounting_supported(&self) -> Result<(), crate::AccountingError> {
         // The older library-only task tracker has no durable grant recovery.
         // Refuse this combination rather than silently restore its allowance.
         if self.task_grants.has_grants()
@@ -998,6 +1032,11 @@ impl DecisionEngine {
         {
             return Err(crate::AccountingError::Configuration);
         }
+        Ok(())
+    }
+
+    pub(crate) fn accounting_snapshot(&self) -> Result<AccountingSnapshot, crate::AccountingError> {
+        self.check_accounting_supported()?;
         Ok(AccountingSnapshot {
             version: 1,
             budgets: self.budgets.snapshot(),
@@ -1027,6 +1066,7 @@ impl DecisionEngine {
         if self.task_grants.has_grants() {
             return Err(crate::AccountingError::Configuration);
         }
+        self.bump_accounting_stamp();
         if state.version != 1 || state.finalized.len() > MAX_FINALIZED_TENANTS {
             return Err(crate::AccountingError::Invalid);
         }
@@ -1048,6 +1088,9 @@ impl DecisionEngine {
                 })
                 .collect(),
         )?;
+        if self.open_operations.len() != self.budgets.reservation_count() {
+            return Err(crate::AccountingError::Invalid);
+        }
         self.open_by_tree.clear();
         let mut claimed = BTreeSet::new();
         for ((tenant, _), open) in &self.open_operations {
@@ -1076,7 +1119,11 @@ impl DecisionEngine {
             last_active_seq: seq,
         } in state.finalized
         {
-            if order.len() > MAX_FINALIZED_OPERATIONS_PER_TENANT || seq > state.finalized_seq {
+            if order.is_empty()
+                || order.len() > MAX_FINALIZED_OPERATIONS_PER_TENANT
+                || seq == 0
+                || seq > state.finalized_seq
+            {
                 return Err(crate::AccountingError::Invalid);
             }
             self.finalized_total = self
@@ -1126,6 +1173,7 @@ impl DecisionEngine {
             finalized_seq: 0,
             behaviour: BehaviourMonitor::with_default_profile(),
             task_grants: TaskGrantTracker::new(),
+            accounting_stamp: next_accounting_stamp(),
         }
     }
 
@@ -1144,6 +1192,7 @@ impl DecisionEngine {
     }
 
     fn record_finalized(&mut self, tenant_id: String, tree: Txn, operation: OperationId) {
+        self.bump_accounting_stamp();
         self.finalized_seq = self.finalized_seq.saturating_add(1);
         let seq = self.finalized_seq;
 
@@ -1224,12 +1273,14 @@ impl DecisionEngine {
         grant: VerifiedTaskGrant,
         now: UnixMillis,
     ) -> Result<(), TaskGrantError> {
+        self.bump_accounting_stamp();
         self.task_grants.register(grant, now)
     }
 
     /// Requires every evaluated call to match a registered [`VerifiedTaskGrant`]
     /// (`#238`). When `true`, calls without a grant are deterministically denied.
     pub fn set_require_task_grants(&mut self, required: bool) {
+        self.bump_accounting_stamp();
         self.task_grants.set_require_grants(required);
     }
 
@@ -1250,6 +1301,7 @@ impl DecisionEngine {
         profile: Profile,
     ) -> Result<Self, BehaviourMonitorError> {
         self.behaviour = BehaviourMonitor::new(profile)?;
+        self.bump_accounting_stamp();
         Ok(self)
     }
 
@@ -1258,6 +1310,7 @@ impl DecisionEngine {
     #[must_use]
     pub fn with_behaviour_monitor(mut self, monitor: BehaviourMonitor) -> Self {
         self.behaviour = monitor;
+        self.bump_accounting_stamp();
         self
     }
 
@@ -1829,6 +1882,24 @@ impl Rules {
 }
 
 impl DecisionEngine {
+    fn reserve_budget_key(
+        &mut self,
+        key: &BudgetKey,
+        txn: &Txn,
+        estimated_units: u64,
+        outage_share: OutageShare,
+        now: UnixMillis,
+    ) -> Result<Reservation, BudgetDenyReason> {
+        let before = self.budgets.mutation_seq();
+        let outcome = self
+            .budgets
+            .reserve(key, txn, estimated_units, outage_share, now);
+        if self.budgets.mutation_seq() != before {
+            self.bump_accounting_stamp();
+        }
+        outcome
+    }
+
     // Gate 5c (RMP-053, LIFE-199, DEP-246).
     fn reserve_budget(
         &mut self,
@@ -1840,7 +1911,7 @@ impl DecisionEngine {
             subject: req.sub.clone(),
             pod: req.pod.clone(),
         };
-        match self.budgets.reserve(
+        match self.reserve_budget_key(
             &key,
             req.txn,
             req.estimated_budget_units,
@@ -1873,6 +1944,7 @@ impl DecisionEngine {
         let Ok(tree_id) = tree_identity(self.policy_store().trust_domain(), req.txn) else {
             return Break(req.deny(Reason::PolicyError, Stage::Authorize));
         };
+        self.bump_accounting_stamp();
         let call_record = CallRecord {
             tree_id,
             backend: Some(req.tool.backend.clone()),
@@ -1911,7 +1983,11 @@ impl DecisionEngine {
     /// Gate 8 settlement of exact call usage (`MED-167`). Closing the operation also
     /// ends its call for the behaviour detector.
     pub fn settle_call(&mut self, reservation: Reservation, actual_units: u64) -> bool {
+        let before = self.budgets.mutation_seq();
         let ok = self.budgets.settle(reservation, actual_units);
+        if self.budgets.mutation_seq() != before {
+            self.bump_accounting_stamp();
+        }
         self.forget_dead_operations(reservation);
         ok
     }
@@ -1920,7 +1996,12 @@ impl DecisionEngine {
     /// (`LIFE-147`), and ends its call for the behaviour detector.
     pub fn release_rejected_call(&mut self, reservation: Reservation) -> bool {
         self.forget_operations_of(reservation, true);
-        self.budgets.release(reservation)
+        let before = self.budgets.mutation_seq();
+        let released = self.budgets.release(reservation);
+        if self.budgets.mutation_seq() != before {
+            self.bump_accounting_stamp();
+        }
+        released
     }
 
     /// Drops the operation mapping of `reservation` once the ledger no longer holds it,
@@ -1933,6 +2014,7 @@ impl DecisionEngine {
     }
 
     fn end_call(&mut self, tenant_id: &str, tree: &Txn) {
+        self.bump_accounting_stamp();
         let key = (tenant_id.to_owned(), tree.clone());
         if let Some(count) = self.open_by_tree.get_mut(&key) {
             *count = count.saturating_sub(1);
@@ -1988,6 +2070,7 @@ impl DecisionEngine {
         let Some(reservation) = self.open_operations.get(&key).map(|o| o.reservation) else {
             return false;
         };
+        let before = self.budgets.mutation_seq();
         let ok = match outcome {
             Outcome::NotSent | Outcome::Rejected => self.budgets.release(reservation),
             Outcome::Committed | Outcome::Unknown => {
@@ -1997,6 +2080,9 @@ impl DecisionEngine {
                 self.budgets.settle(reservation, units)
             }
         };
+        if self.budgets.mutation_seq() != before {
+            self.bump_accounting_stamp();
+        }
         if self.budgets.reserved_units(reservation).is_none()
             && let Some(closed) = self.open_operations.remove(&key)
         {
@@ -2129,5 +2215,83 @@ mod tests {
         assert!(!engine.is_finalized("churn-1", &tree_a, &op1));
         assert!(engine.is_finalized("churn-overflow", &tree_a, &op1));
         assert_eq!(engine.finalized_total, MAX_FINALIZED_TENANTS + 1);
+    }
+
+    #[test]
+    fn reserve_budget_preserves_accounting_stamp_on_non_mutating_denial() {
+        use super::{BudgetKey, BudgetLedger, DecisionEngine, PolicyStore, Txn};
+        use crate::budget::{BudgetDenyReason, BudgetPolicy, OutageShare};
+        use std::time::Duration;
+        use tatarus_core::{Subject, TrustDomain, UnixMillis};
+        use tatarus_policy::{
+            ANNOTATION_SEMANTICS, BASE_SCHEMA, BundleSource, BundleVersion, PlatformFloor,
+            PolicySchema,
+        };
+
+        let schema = PolicySchema::parse(BASE_SCHEMA).unwrap();
+        let floor = PlatformFloor::load(&BundleSource {
+            policies: "",
+            version: BundleVersion(1),
+            schema: &schema,
+            annotation_semantics: ANNOTATION_SEMANTICS,
+        })
+        .unwrap();
+        let store =
+            PolicyStore::new(TrustDomain::parse("corp.example").unwrap(), floor, []).unwrap();
+        let mut engine = DecisionEngine::new(
+            store,
+            BudgetLedger::new(BudgetPolicy {
+                unit_cap: 100,
+                txn_call_cap: 1,
+                window_secs: 60,
+            }),
+        );
+        let key = BudgetKey {
+            tenant_id: "tenant-a".to_owned(),
+            subject: Subject::parse("usr_0000000000000001").unwrap(),
+            pod: None,
+        };
+        let tree_1 = Txn::from_random([1; 16]);
+        let tree_2 = Txn::from_random([2; 16]);
+        let t0 = UnixMillis(1_800_000_000_000);
+
+        let res = engine
+            .reserve_budget_key(&key, &tree_1, 100, OutageShare::CONNECTED, t0)
+            .unwrap();
+        assert!(engine.settle_call(res, 100));
+        let stamp_settled = engine.accounting_stamp();
+
+        // Refused tree-cap retry without expired entries must NOT bump accounting_stamp.
+        assert!(matches!(
+            engine.reserve_budget_key(&key, &tree_1, 10, OutageShare::CONNECTED, t0),
+            Err(BudgetDenyReason::TxnCallCapExhausted { .. })
+        ));
+        assert_eq!(engine.accounting_stamp(), stamp_settled);
+
+        // Refused unit-cap retry within the active window must NOT bump accounting_stamp.
+        assert!(matches!(
+            engine.reserve_budget_key(&key, &tree_2, 10, OutageShare::CONNECTED, t0),
+            Err(BudgetDenyReason::IdentityBudgetExhausted { .. })
+        ));
+        assert_eq!(engine.accounting_stamp(), stamp_settled);
+
+        // Refused settlement on an unknown reservation handle must NOT bump accounting_stamp.
+        assert!(!engine.settle_call(res, 10));
+        assert!(!engine.release_rejected_call(res));
+        assert_eq!(engine.accounting_stamp(), stamp_settled);
+
+        // Rolling an elapsed window mutates persisted state even when the call still denies,
+        // so accounting_stamp MUST advance.
+        assert!(matches!(
+            engine.reserve_budget_key(
+                &key,
+                &tree_2,
+                200,
+                OutageShare::CONNECTED,
+                t0.plus(Duration::from_secs(61)),
+            ),
+            Err(BudgetDenyReason::IdentityBudgetExhausted { .. })
+        ));
+        assert_ne!(engine.accounting_stamp(), stamp_settled);
     }
 }

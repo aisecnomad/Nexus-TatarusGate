@@ -78,6 +78,47 @@ struct Anchor {
     not_after: UnixMillis,
 }
 
+#[derive(Clone, Copy)]
+struct VerifiedChainCache {
+    leaf_thumbprint: Sha256Digest,
+    chain_digest: Sha256Digest,
+    valid_from: UnixMillis,
+    valid_until: UnixMillis,
+}
+
+/// Read a public certificate chain or trust bundle PEM file, permitting symlinked
+/// Kubernetes Secret projections while verifying the opened target is a regular
+/// file owned by root or the receiver without group/other write permissions.
+fn read_identity_pem(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let file = std::fs::File::from(rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?);
+    let meta = file.metadata()?;
+    let uid = rustix::process::geteuid().as_raw();
+    ensure!(
+        meta.is_file() && (meta.uid() == 0 || meta.uid() == uid) && meta.mode() & 0o022 == 0,
+        "audit identity PEM target must be a regular root/receiver-owned file protected from group/other writes"
+    );
+    let expected = usize::try_from(meta.len())?;
+    ensure!(
+        expected > 0 && expected <= max_bytes,
+        "audit identity PEM is empty or exceeds its size limit"
+    );
+    let mut bytes = Vec::with_capacity(expected);
+    file.take(u64::try_from(expected)?.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() == expected,
+        "audit identity PEM changed while being read"
+    );
+    Ok(bytes)
+}
+
 /// A file-backed key holder whose current certificate is separately checked
 /// against deployment-pinned CA bytes. IdentitySource alone does not verify
 /// the issuer of its own configured certificate.
@@ -88,6 +129,7 @@ pub(super) struct LiveIdentity {
     trust_bundle: PathBuf,
     bundle_pin: Sha256Digest,
     anchors: Vec<Anchor>,
+    verified_cache: std::sync::Mutex<Option<VerifiedChainCache>>,
 }
 
 fn pem_certificates(
@@ -121,7 +163,7 @@ impl LiveIdentity {
         let bundle_pin = pem
             .trust_bundle_sha256
             .context("live audit identity requires trust_bundle_sha256")?;
-        let bundle = read_private(&pem.trust_bundle, 1024 * 1024)?;
+        let bundle = read_identity_pem(&pem.trust_bundle, 1024 * 1024)?;
         ensure!(
             sha256(&bundle) == bundle_pin,
             "audit SVID trust bundle differs from its configured digest"
@@ -217,6 +259,7 @@ impl LiveIdentity {
             trust_bundle: pem.trust_bundle.clone(),
             bundle_pin,
             anchors,
+            verified_cache: std::sync::Mutex::new(None),
         });
         identity.check_at(clock.now())?;
         Ok(identity)
@@ -241,24 +284,39 @@ impl LiveIdentity {
         );
         // The independently pinned bundle authorizes issuers. The reloader's
         // own mutable bundle is never treated as a new authority implicitly.
-        let bundle = read_private(&self.trust_bundle, 1024 * 1024)?;
+        let bundle = read_identity_pem(&self.trust_bundle, 1024 * 1024)?;
         ensure!(
             sha256(&bundle) == self.bundle_pin,
             "audit SVID trust bundle changed without a reviewed pin update"
         );
-        let bytes = read_private(&self.certificate_chain, 1024 * 1024)?;
+        let bytes = read_identity_pem(&self.certificate_chain, 1024 * 1024)?;
+        let chain_digest = sha256(&bytes);
+        let leaf_thumbprint = *current.certificate_thumbprint();
+        if let Ok(guard) = self.verified_cache.lock()
+            && let Some(cached) = *guard
+            && cached.leaf_thumbprint == leaf_thumbprint
+            && cached.chain_digest == chain_digest
+            && cached.valid_from <= now
+            && now < cached.valid_until
+        {
+            return Ok(());
+        }
         let chain = pem_certificates(&bytes, tatarus_net::identity::MAX_CHAIN_CERTIFICATES)?;
         let (leaf, intermediates) = chain.split_first().context("audit SVID chain is empty")?;
         ensure!(
-            sha256(leaf.as_ref()) == *current.certificate_thumbprint(),
+            sha256(leaf.as_ref()) == leaf_thumbprint,
             "audit PEM chain differs from the installed key-holding generation"
         );
         let mut roots = rustls::RootCertStore::empty();
+        let mut earliest_anchor_expiry = current.not_after();
+        let mut latest_anchor_start = current.not_before();
         for anchor in &self.anchors {
             if anchor.not_before <= now && now < anchor.not_after {
                 roots
                     .add(anchor.der.clone())
                     .context("audit trust anchor is unusable")?;
+                earliest_anchor_expiry = earliest_anchor_expiry.min(anchor.not_after);
+                latest_anchor_start = latest_anchor_start.max(anchor.not_before);
             }
         }
         ensure!(
@@ -280,6 +338,14 @@ impl LiveIdentity {
                 UnixTime::since_unix_epoch(std::time::Duration::from_secs(seconds)),
             )
             .context("audit SVID is not issued by the pinned trust bundle")?;
+        if let Ok(mut guard) = self.verified_cache.lock() {
+            *guard = Some(VerifiedChainCache {
+                leaf_thumbprint,
+                chain_digest,
+                valid_from: latest_anchor_start,
+                valid_until: earliest_anchor_expiry,
+            });
+        }
         Ok(())
     }
 }
@@ -314,9 +380,67 @@ fn absolute(path: &Path) -> bool {
         && !path.as_os_str().as_encoded_bytes().contains(&0)
 }
 
+fn validate_enrolments(
+    enrolments: &[Enrolment],
+    members: &BTreeSet<NodeInstanceId>,
+    roots: &TrustRoots,
+    now: UnixMillis,
+) -> Result<()> {
+    let mut current = BTreeSet::new();
+    for entry in enrolments {
+        ensure!(
+            members.contains(&entry.stream) && current.insert(entry.stream.clone()),
+            "current audit enrolments must name distinct roster members"
+        );
+        let key = verify_node_chain(&entry.chain, roots, now)?;
+        ensure!(
+            key.class() == WorkingKeyClass::NodeAudit
+                && key.public_key().algorithm() == SignatureAlgorithm::Ed25519,
+            "audit enrolment requires an Ed25519 NodeAudit key"
+        );
+        ensure!(
+            key.subject() == &entry.stream.node_id
+                && key.pod_uid() == entry.stream.pod_uid.as_ref(),
+            "audit enrolment does not name its configured stream"
+        );
+    }
+    Ok(())
+}
+
 impl Loaded {
     pub(super) fn load(path: &Path, live: bool) -> Result<Self> {
         Self::load_at(path, live, SystemClock.now())
+    }
+
+    /// Reload and validate only updated `enrolments` from `path` against the
+    /// receiver's immutable startup `identity`, `partition`, `members`, and `roots`
+    /// (invoked on `SIGHUP`).
+    pub(super) fn reload_enrolments(&self, path: &Path, now: UnixMillis) -> Result<Vec<NodeChain>> {
+        self.directories.check()?;
+        ensure!(
+            absolute(path),
+            "audit configuration requires an absolute path"
+        );
+        let reloaded: File = parse_as(&read_private(path, 4 * 1024 * 1024)?, &LIMITS)?;
+        ensure!(
+            reloaded.schema == "tatarusgate/audit-receiver/v1"
+                && reloaded.identity == self.file.identity
+                && reloaded.partition == self.file.partition
+                && reloaded.trust_roots_sha256 == self.file.trust_roots_sha256
+                && reloaded.enrolments.len() <= self.members.len(),
+            "SIGHUP reload cannot change receiver identity, partition, or trust roots"
+        );
+        let reloaded_members: BTreeSet<_> = reloaded.members.iter().cloned().collect();
+        ensure!(
+            reloaded_members == self.members && reloaded_members.len() == reloaded.members.len(),
+            "SIGHUP reload cannot alter the partition member roster"
+        );
+        validate_enrolments(&reloaded.enrolments, &self.members, &self.roots, now)?;
+        Ok(reloaded
+            .enrolments
+            .into_iter()
+            .map(|entry| entry.chain)
+            .collect())
     }
 
     pub(super) fn load_at(path: &Path, live: bool, now: UnixMillis) -> Result<Self> {
@@ -396,31 +520,26 @@ impl Loaded {
                 "hardware paths must be absolute without traversal"
             );
         }
-        use std::os::unix::fs::MetadataExt as _;
-        let mut directories = vec![
-            Directory::open(&file.data_dir, Access::Private)?,
-            Directory::open(&file.head_dir, Access::Private)?,
-        ];
-        // Enforce the declared input ceiling before journal replay allocates
-        // decoded state, including offline export and a reduced capacity plan.
-        match std::fs::symlink_metadata(file.data_dir.join("audit.log")) {
-            Ok(metadata) => ensure!(
-                metadata.is_file()
-                    && metadata.uid() == uid
-                    && metadata.nlink() == 1
-                    && metadata.mode() & 0o077 == 0
-                    && metadata.len() <= file.max_journal_bytes,
+        let data_dir = Directory::open(&file.data_dir, Access::Private)?;
+        let head_dir = Directory::open(&file.head_dir, Access::Private)?;
+        data_dir.ensure_disjoint(&head_dir)?;
+        // Enforce the declared input ceiling through the held directory fd before
+        // journal replay allocates decoded state, including offline export and a
+        // reduced capacity plan.
+        if let Some(stat) = data_dir.stat_optional_entry("audit.log")? {
+            let is_regular = rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                == rustix::fs::FileType::RegularFile;
+            let len = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
+            ensure!(
+                is_regular
+                    && stat.st_uid == uid
+                    && stat.st_nlink == 1
+                    && stat.st_mode & 0o077 == 0
+                    && len <= file.max_journal_bytes,
                 "audit journal file is unsafe or exceeds its configured byte ceiling"
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            );
         }
-        let data = std::fs::canonicalize(&file.data_dir)?;
-        let head = std::fs::canonicalize(&file.head_dir)?;
-        ensure!(
-            data != head && !data.starts_with(&head) && !head.starts_with(&data),
-            "audit data and independent head directories must be disjoint"
-        );
+        let mut directories = vec![data_dir, head_dir];
         let parent = file.socket.parent().context("audit socket has no parent")?;
         directories.push(Directory::open(parent, Access::Socket)?);
         let directories = Arc::new(Directories(directories));
@@ -471,24 +590,7 @@ impl Loaded {
             None
         };
         let manager = if live {
-            let mut current = BTreeSet::new();
-            for entry in &file.enrolments {
-                ensure!(
-                    members.contains(&entry.stream) && current.insert(entry.stream.clone()),
-                    "current audit enrolments must name distinct roster members"
-                );
-                let key = verify_node_chain(&entry.chain, &roots, now)?;
-                ensure!(
-                    key.class() == WorkingKeyClass::NodeAudit
-                        && key.public_key().algorithm() == SignatureAlgorithm::Ed25519,
-                    "audit enrolment requires an Ed25519 NodeAudit key"
-                );
-                ensure!(
-                    key.subject() == &entry.stream.node_id
-                        && key.pod_uid() == entry.stream.pod_uid.as_ref(),
-                    "audit enrolment does not name its configured stream"
-                );
-            }
+            validate_enrolments(&file.enrolments, &members, &roots, now)?;
             let hardware = file
                 .checkpoint_key
                 .as_ref()
@@ -545,16 +647,31 @@ impl Loaded {
         journal: &mut DurableAuditLedger<'_>,
         clock: &dyn Clock,
     ) -> Result<()> {
+        let chains: Vec<_> = self
+            .file
+            .enrolments
+            .iter()
+            .map(|entry| entry.chain.clone())
+            .collect();
+        self.register_chains(journal, &chains, clock.now())
+    }
+
+    pub(super) fn register_chains(
+        &self,
+        journal: &mut DurableAuditLedger<'_>,
+        chains: &[NodeChain],
+        now: UnixMillis,
+    ) -> Result<()> {
         self.directories.check()?;
         ensure!(
             journal.head()?.bytes <= self.file.max_journal_bytes,
             "audit journal exceeds its configured byte budget"
         );
-        for entry in &self.file.enrolments {
+        for chain in chains {
             self.directories.check()?;
             // An identical active chain is a no-op write. Reserving another
-            // frame for it would refuse restart while pending retries still fit.
-            let writes = !journal.records_active_chain(&entry.chain)?;
+            // frame for it would refuse restart or SIGHUP reload while pending retries still fit.
+            let writes = !journal.records_active_chain(chain)?;
             let frames = super::pending_checkpoint_count(journal, &self.members)?
                 .checked_add(usize::from(writes))
                 .context("audit enrolment frame count overflow")?;
@@ -562,7 +679,7 @@ impl Loaded {
                 .context(
                     "audit enrolment lacks journal capacity including pending retry headroom",
                 )?;
-            journal.register_node_chain(entry.chain.clone(), clock.now())?;
+            journal.register_node_chain(chain.clone(), now)?;
         }
         self.directories.check()?;
         ensure!(
@@ -893,5 +1010,154 @@ mod tests {
         assert!(!data.path().join("audit.log").exists());
         assert!(!head.path().join("audit-head").exists());
         assert!(fs::metadata(path).unwrap().is_file());
+    }
+
+    #[test]
+    fn symlinked_secret_identity_projections_verify_target_safety_and_cache_renewals() {
+        use std::os::unix::fs::symlink;
+
+        let files = Files::new();
+        let projected = private_directory();
+        let target_cert = projected.path().join("..data-identity.crt");
+        let target_bundle = projected.path().join("..data-bundle.pem");
+        let cert_bytes = fs::read(&files.pem.certificate_chain).unwrap();
+        let bundle_bytes = fs::read(&files.pem.trust_bundle).unwrap();
+        write_private(&target_cert, &cert_bytes);
+        write_private(&target_bundle, &bundle_bytes);
+        fs::remove_file(&files.pem.certificate_chain).unwrap();
+        fs::remove_file(&files.pem.trust_bundle).unwrap();
+        symlink(&target_cert, &files.pem.certificate_chain).unwrap();
+        symlink(&target_bundle, &files.pem.trust_bundle).unwrap();
+
+        let authenticated = files.load().unwrap();
+        // Repeated validity checks hit the verified-chain cache cleanly.
+        assert!(authenticated.valid_at(files.clock.now()));
+        assert!(authenticated.valid_at(files.clock.now()));
+
+        // Group/world-writable symlink target must immediately fail closed.
+        fs::set_permissions(&target_cert, fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(!authenticated.valid_at(files.clock.now()));
+        assert!(files.load().is_err());
+        fs::set_permissions(&target_cert, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(authenticated.valid_at(files.clock.now()));
+    }
+
+    #[test]
+    fn reload_enrolments_admits_rotated_node_chain_and_refuses_roster_or_partition_tampering() {
+        use super::super::test_world::{AuditTestWorld, T0, default_pod_uid, spiffe};
+        use tatarus_trust::TrustRootsDocument;
+
+        let world = AuditTestWorld::new();
+        let data = private_directory();
+        let head = private_directory();
+        let stream = NodeInstanceId::new(spiffe("processor"), Some(default_pod_uid()));
+        let (_, _, first_enrolled) = world.enrol_node("processor", T0);
+        let roots = TrustRootsDocument::new(
+            world.roots.trust_domain().clone(),
+            world.roots.version(),
+            world.roots.custody(),
+            world.roots.roots().to_vec(),
+            world.roots.signers().to_vec(),
+        )
+        .to_canonical_bytes()
+        .unwrap();
+        let roots_file = data.path().join("roots.json");
+        let key_file = data.path().join("journal.key");
+        write_private(&roots_file, &roots);
+        write_private(&key_file, &[9; 32]);
+
+        let make_config = |partition: &str,
+                           members: Vec<NodeInstanceId>,
+                           chain: NodeChain|
+         -> serde_json::Value {
+            serde_json::json!({
+                "schema":"tatarusgate/audit-receiver/v1",
+                "socket":data.path().join("receiver.sock"),
+                "processor_uid":rustix::process::geteuid().as_raw().saturating_add(1),
+                "identity":world.ledger_id,
+                "partition":partition,
+                "data_dir":data.path(),
+                "head_dir":head.path(),
+                "sealing_key":key_file,
+                "trust_roots":roots_file,
+                "trust_roots_sha256":sha256(&roots),
+                "minimum_head":null,
+                "max_journal_bytes":256 * 1024 * 1024_u64,
+                "memory_budget_bytes":3 * 1024 * 1024 * 1024_u64,
+                "max_receipts":1000,
+                "max_checkpoints":1000,
+                "members":members,
+                "enrolments":[{"stream":stream, "chain":chain}]
+            })
+        };
+
+        let cfg_path = data.path().join("receiver.json");
+        write_private(
+            &cfg_path,
+            &canonical_bytes_of(&make_config(
+                "receipts",
+                vec![stream.clone()],
+                first_enrolled.chain,
+            ))
+            .unwrap(),
+        );
+        let loaded = Loaded::load_at(&cfg_path, false, T0).unwrap();
+        let mut journal = DurableAuditLedger::create(loaded.journal_config()).unwrap();
+        loaded
+            .register_chains(
+                &mut journal,
+                &[loaded.file.enrolments.first().unwrap().chain.clone()],
+                T0,
+            )
+            .unwrap();
+
+        // Rotate the NodeAudit key on the same stream and reload via SIGHUP path.
+        let t1 = T0.plus(Duration::from_secs(30));
+        let (_, rotated_signer, rotated_enrolled) = world.enrol_node("processor", t1);
+        write_private(
+            &cfg_path,
+            &canonical_bytes_of(&make_config(
+                "receipts",
+                vec![stream.clone()],
+                rotated_enrolled.chain.clone(),
+            ))
+            .unwrap(),
+        );
+        let chains = loaded.reload_enrolments(&cfg_path, t1).unwrap();
+        assert_eq!(chains.len(), 1);
+        loaded.register_chains(&mut journal, &chains, t1).unwrap();
+        let receipt = tatarus_audit_ledger::SignedReceipt::sign(
+            super::super::test_world::sample_receipt_body(&spiffe("processor"), 1, t1, None, None),
+            None,
+            &rotated_signer,
+        )
+        .unwrap()
+        .0;
+        journal.append_receipt(receipt, t1).unwrap();
+
+        // Partition tampering on SIGHUP must be refused.
+        write_private(
+            &cfg_path,
+            &canonical_bytes_of(&make_config(
+                "other-partition",
+                vec![stream.clone()],
+                rotated_enrolled.chain.clone(),
+            ))
+            .unwrap(),
+        );
+        assert!(loaded.reload_enrolments(&cfg_path, t1).is_err());
+
+        // Roster expansion on SIGHUP must be refused.
+        let extra = NodeInstanceId::new(spiffe("second"), Some(default_pod_uid()));
+        write_private(
+            &cfg_path,
+            &canonical_bytes_of(&make_config(
+                "receipts",
+                vec![stream.clone(), extra],
+                rotated_enrolled.chain,
+            ))
+            .unwrap(),
+        );
+        assert!(loaded.reload_enrolments(&cfg_path, t1).is_err());
     }
 }

@@ -11,7 +11,11 @@ mod directories;
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
-use std::sync::{Arc, mpsc};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -111,7 +115,7 @@ enum Command {
         #[arg(long)]
         config: std::path::PathBuf,
     },
-    /// With the writer stopped, export original signed receipts for independent WAL reconciliation.
+    /// Export original signed receipts for independent WAL reconciliation (opens journal read-only).
     Export {
         /// Owner-private configuration with the independently retained minimum head.
         #[arg(long)]
@@ -119,8 +123,14 @@ enum Command {
         /// New file in an existing owner-private directory. Existing files are preserved.
         #[arg(long)]
         output: std::path::PathBuf,
+        /// Maximum number of enrolment and receipt events emitted in one export (`1..=1_000_000`).
+        #[arg(long, default_value_t = 100_000)]
+        max_events: usize,
+        /// Maximum encoded byte length of the exported JSON array (`3..=536_870_912`).
+        #[arg(long, default_value_t = 256 * 1024 * 1024)]
+        max_export_bytes: usize,
     },
-    /// With the writer stopped, verify the prior minimum and print the current committed head.
+    /// Verify the prior minimum and print the current committed head (opens journal read-only).
     InspectHead {
         /// Owner-private configuration with an independently retained minimum head.
         #[arg(long)]
@@ -408,6 +418,39 @@ impl Receiver<'_> {
     }
 }
 
+enum Control {
+    Request(Job),
+    Wake,
+}
+
+/// Lock-free coalescing signal for `SIGHUP` enrolment reloads.
+///
+/// `pending` latches across a full request queue so a reload is never dropped
+/// under backpressure, while `wake_queued` bounds unread `Control::Wake` items
+/// in `jobs` to at most one so wakeups never displace admitted requests.
+#[derive(Default)]
+struct ReloadSignal {
+    pending: AtomicBool,
+    wake_queued: AtomicBool,
+}
+
+impl ReloadSignal {
+    fn request(&self, jobs: &mpsc::SyncSender<Control>) {
+        self.pending.store(true, Ordering::Release);
+        if !self.wake_queued.swap(true, Ordering::AcqRel) && jobs.try_send(Control::Wake).is_err() {
+            self.wake_queued.store(false, Ordering::Release);
+        }
+    }
+
+    fn clear_wake(&self) {
+        self.wake_queued.store(false, Ordering::Release);
+    }
+
+    fn take_pending(&self) -> bool {
+        self.pending.swap(false, Ordering::AcqRel)
+    }
+}
+
 struct Job {
     bytes: Bytes,
     deadline: Instant,
@@ -416,7 +459,7 @@ struct Job {
 
 #[derive(Clone)]
 struct Worker {
-    jobs: mpsc::SyncSender<Job>,
+    jobs: mpsc::SyncSender<Control>,
     admission: Arc<tokio::sync::Semaphore>,
 }
 
@@ -449,11 +492,11 @@ impl Worker {
         let (reply, answer) = oneshot::channel();
         if self
             .jobs
-            .try_send(Job {
+            .try_send(Control::Request(Job {
                 bytes,
                 deadline,
                 reply,
-            })
+            }))
             .is_err()
         {
             return empty_response(StatusCode::SERVICE_UNAVAILABLE);
@@ -474,6 +517,9 @@ impl Worker {
         }
     }
 }
+
+const MAX_EXPORT_EVENTS_CEILING: usize = 1_000_000;
+const MAX_EXPORT_BYTES_CEILING: usize = 512 * 1024 * 1024;
 
 /// Run explicit initialization, validation, or the separate durable receiver process.
 ///
@@ -502,7 +548,12 @@ pub async fn run(args: Args) -> Result<()> {
             Ok(())
         }
         Command::Serve { config } => serve(config).await,
-        Command::Export { config, output } => export(&config, &output),
+        Command::Export {
+            config,
+            output,
+            max_events,
+            max_export_bytes,
+        } => export_bounded(&config, &output, max_events, max_export_bytes),
         Command::InspectHead { config } => {
             let loaded = Loaded::load(&config, false)?;
             let minimum = loaded
@@ -510,7 +561,7 @@ pub async fn run(args: Args) -> Result<()> {
                 .minimum_head
                 .context("head inspection requires an independently retained minimum_head")?;
             loaded.directories.check()?;
-            let journal = DurableAuditLedger::open(loaded.journal_config(), minimum)?;
+            let journal = DurableAuditLedger::open_read_only(loaded.journal_config(), minimum)?;
             let mut bytes = canonical_bytes_of(&journal.head()?)?;
             loaded.directories.check()?;
             bytes.push(b'\n');
@@ -520,7 +571,25 @@ pub async fn run(args: Args) -> Result<()> {
     }
 }
 
+#[cfg(test)]
 fn export(config: &std::path::Path, output: &std::path::Path) -> Result<()> {
+    export_bounded(config, output, 100_000, 256 * 1024 * 1024)
+}
+
+fn export_bounded(
+    config: &std::path::Path,
+    output: &std::path::Path,
+    max_events: usize,
+    max_export_bytes: usize,
+) -> Result<()> {
+    ensure!(
+        (1..=MAX_EXPORT_EVENTS_CEILING).contains(&max_events),
+        "audit export --max-events must be between 1 and {MAX_EXPORT_EVENTS_CEILING}"
+    );
+    ensure!(
+        (3..=MAX_EXPORT_BYTES_CEILING).contains(&max_export_bytes),
+        "audit export --max-export-bytes must be between 3 and {MAX_EXPORT_BYTES_CEILING}"
+    );
     let loaded = Loaded::load(config, false)?;
     let minimum = loaded
         .file
@@ -537,12 +606,12 @@ fn export(config: &std::path::Path, output: &std::path::Path) -> Result<()> {
     );
     let directory = directories::Directory::open(parent, directories::Access::Private)?;
     loaded.directories.check()?;
-    let journal = DurableAuditLedger::open(loaded.journal_config(), minimum)?;
+    let journal = DurableAuditLedger::open_read_only(loaded.journal_config(), minimum)?;
     directory.publish(
         output.file_name().context("export has no filename")?,
         |file| {
             loaded.directories.check()?;
-            journal.write_receipt_stream(file)?;
+            journal.write_receipt_stream_bounded(file, max_events, max_export_bytes)?;
             loaded.directories.check()?;
             Ok(())
         },
@@ -550,6 +619,11 @@ fn export(config: &std::path::Path, output: &std::path::Path) -> Result<()> {
 }
 
 async fn serve(path: std::path::PathBuf) -> Result<()> {
+    // Install SIGHUP before starting the writer thread so an early reload signal
+    // cannot terminate the process via the kernel default action.
+    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let loaded = Loaded::load(&path, true)?;
     let identity = loaded
         .identity
@@ -567,7 +641,13 @@ async fn serve(path: std::path::PathBuf) -> Result<()> {
         gid: None,
     };
     let socket = loaded.file.socket.clone();
-    let (jobs, inbox) = mpsc::sync_channel::<Job>(1);
+    let config_path = path;
+    // Two slots cover the Semaphore(2)-admitted requests; the third holds the
+    // single coalesced Control::Wake token bounded by ReloadSignal::wake_queued.
+    let (jobs, inbox) = mpsc::sync_channel::<Control>(3);
+    let reload_jobs = jobs.clone();
+    let reload_signal = Arc::new(ReloadSignal::default());
+    let writer_reload_signal = Arc::clone(&reload_signal);
     let (ready, started) = oneshot::channel::<Result<()>>();
     let thread = std::thread::Builder::new()
         .name("durable-audit-ledger".into())
@@ -612,10 +692,24 @@ async fn serve(path: std::path::PathBuf) -> Result<()> {
                 return;
             };
             loop {
+                if writer_reload_signal.take_pending() {
+                    let now = SystemClock.now();
+                    let reload = loaded
+                        .reload_enrolments(&config_path, now)
+                        .and_then(|chains| {
+                            loaded.register_chains(&mut receiver.journal, &chains, now)
+                        });
+                    if let Err(error) = reload {
+                        tracing::warn!(error = %error, "audit enrolment SIGHUP reload refused");
+                    }
+                }
                 match inbox.recv_timeout(next_retry.saturating_duration_since(Instant::now())) {
-                    Ok(job) => {
+                    Ok(Control::Request(job)) => {
                         let result = receiver.apply(&job.bytes, job.deadline);
                         let _sent = job.reply.send(result);
+                    }
+                    Ok(Control::Wake) => {
+                        writer_reload_signal.clear_wake();
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -642,12 +736,15 @@ async fn serve(path: std::path::PathBuf) -> Result<()> {
     let listener = UdsListener::bind(&socket, SocketMode::OwnerAndGroup)?;
     directories.check()?;
     let reloader = identity.source().spawn_reloader(Duration::from_secs(1));
+    let sighup_task = tokio::spawn(async move {
+        while hangup.recv().await.is_some() {
+            reload_signal.request(&reload_jobs);
+        }
+    });
     let worker = Worker {
         jobs,
         admission: Arc::new(tokio::sync::Semaphore::new(2)),
     };
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let limits = ServerLimits {
         max_connections: 4,
         max_connections_per_peer: 4,
@@ -669,6 +766,7 @@ async fn serve(path: std::path::PathBuf) -> Result<()> {
     )
     .await;
     reloader.abort();
+    sighup_task.abort();
     served?;
     drop(worker);
     // In-flight requests are drained by serve_uds. Do not hang the async
@@ -1704,7 +1802,7 @@ mod tests {
         )
         .unwrap()
         .0;
-        let (jobs, inbox) = mpsc::sync_channel::<Job>(1);
+        let (jobs, inbox) = mpsc::sync_channel::<Control>(1);
         let (ready, started) = oneshot::channel();
         // Only the custody provider and clock are fixtures. The HTTP handler,
         // Unix peer checks, bounded queues and encrypted journal are production code.
@@ -1713,7 +1811,7 @@ mod tests {
             journal.register_node_chain(enrolled.chain, T0).unwrap();
             let mut receiver = f.receiver(journal);
             ready.send(()).unwrap();
-            while let Ok(job) = inbox.recv() {
+            while let Ok(Control::Request(job)) = inbox.recv() {
                 let result = receiver.apply(&job.bytes, job.deadline);
                 let _sent = job.reply.send(result);
             }
@@ -1835,5 +1933,199 @@ mod tests {
                 .chain_len_for_instance(&Fixture::stream()),
             1
         );
+    }
+
+    #[test]
+    fn read_only_export_succeeds_alongside_live_writer_and_cleans_up_on_bound_overflow() {
+        let f = Fixture::new();
+        let (_, signer, enrolled) = f.world.enrol_node("processor", T0);
+        let mut live_writer = DurableAuditLedger::create(f.config()).unwrap();
+        let minimum = live_writer.head().unwrap();
+        live_writer
+            .register_node_chain(enrolled.chain.clone(), T0)
+            .unwrap();
+        let first = SignedReceipt::sign(
+            sample_receipt_body(&spiffe("processor"), 1, T0, None, None),
+            None,
+            &signer,
+        )
+        .unwrap()
+        .0;
+        let first_link = sha256(&first.envelope.payload);
+        let second = SignedReceipt::sign(
+            sample_receipt_body(&spiffe("processor"), 2, T0, None, None),
+            Some(first_link),
+            &signer,
+        )
+        .unwrap()
+        .0;
+        let second_link = sha256(&second.envelope.payload);
+        live_writer.append_receipt(first, T0).unwrap();
+        live_writer.append_receipt(second, T0).unwrap();
+
+        let write_private = |path: &std::path::Path, bytes: &[u8]| {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap();
+            file.write_all(bytes).unwrap();
+        };
+        let roots_file = f.data.path().join("roots.json");
+        let roots = tatarus_trust::TrustRootsDocument::new(
+            f.world.roots.trust_domain().clone(),
+            f.world.roots.version(),
+            f.world.roots.custody(),
+            f.world.roots.roots().to_vec(),
+            f.world.roots.signers().to_vec(),
+        )
+        .to_canonical_bytes()
+        .unwrap();
+        write_private(&roots_file, &roots);
+        let key_file = f.data.path().join("sealing.key");
+        write_private(&key_file, f.key.expose_secret());
+        let configuration = serde_json::json!({
+            "schema":"tatarusgate/audit-receiver/v1",
+            "socket": f.data.path().join("ledger.sock"),
+            "processor_uid": rustix::process::geteuid().as_raw().saturating_add(1),
+            "identity": f.world.ledger_id,
+            "partition":"receipts",
+            "data_dir":f.data.path(),
+            "head_dir":f.head.path(),
+            "sealing_key":key_file,
+            "trust_roots":roots_file,
+            "trust_roots_sha256":sha256(&roots),
+            "minimum_head": minimum,
+            "max_journal_bytes":256 * 1024 * 1024_u64,
+            "memory_budget_bytes":3 * 1024 * 1024 * 1024_u64,
+            "max_receipts":1000,
+            "max_checkpoints":1000,
+            "members":[Fixture::stream()],
+            "enrolments":[{"stream":Fixture::stream(),"chain":enrolled.chain}]
+        });
+        let cfg_path = f.data.path().join("receiver.json");
+        write_private(&cfg_path, &canonical_bytes_of(&configuration).unwrap());
+
+        let export_dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+
+        // Overflowing --max-events or --max-export-bytes while live_writer holds
+        // the exclusive writer lock must fail cleanly and leave zero tempfiles.
+        let too_few_events = export_dir.path().join("too-few-events.json");
+        assert!(export_bounded(&cfg_path, &too_few_events, 2, 1024 * 1024).is_err());
+        assert!(fs::read_dir(export_dir.path()).unwrap().next().is_none());
+
+        let too_few_bytes = export_dir.path().join("too-few-bytes.json");
+        assert!(export_bounded(&cfg_path, &too_few_bytes, 100, 64).is_err());
+        assert!(fs::read_dir(export_dir.path()).unwrap().next().is_none());
+
+        // Within bounds, online read-only export succeeds while live_writer is still open!
+        let online_out = export_dir.path().join("online.json");
+        export_bounded(&cfg_path, &online_out, 10, 1024 * 1024).unwrap();
+        let events: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(&online_out).unwrap()).unwrap();
+        // 1 node enrolment + 2 receipts = 3 exported stream events.
+        assert_eq!(events.len(), 3);
+
+        // Even if live_writer commits a third receipt AFTER open_read_only
+        // captures its verified snapshot head, write_receipt_stream_bounded
+        // authenticates the advancing head and exports the exact 3-event snapshot.
+        let snapshot_reader = DurableAuditLedger::open_read_only(f.config(), minimum).unwrap();
+        let third = SignedReceipt::sign(
+            sample_receipt_body(&spiffe("processor"), 3, T0, None, None),
+            Some(second_link),
+            &signer,
+        )
+        .unwrap()
+        .0;
+        let mut prev_link = sha256(&third.envelope.payload);
+        live_writer.append_receipt(third, T0).unwrap();
+        let mut snapshot_bytes = Vec::new();
+        snapshot_reader
+            .write_receipt_stream_bounded(&mut snapshot_bytes, 10, 1024 * 1024)
+            .unwrap();
+        let snapshot_events: Vec<serde_json::Value> =
+            serde_json::from_slice(&snapshot_bytes).unwrap();
+        assert_eq!(snapshot_events.len(), 3);
+
+        // Hammer concurrent live-writer appends while a reader repeatedly opens
+        // read-only and streams verified snapshots to exercise head/length ordering.
+        let mut more_receipts = Vec::new();
+        for seq in 4..=28_u64 {
+            let next = SignedReceipt::sign(
+                sample_receipt_body(&spiffe("processor"), seq, T0, None, None),
+                Some(prev_link),
+                &signer,
+            )
+            .unwrap()
+            .0;
+            prev_link = sha256(&next.envelope.payload);
+            more_receipts.push(next);
+        }
+        let f_ref = &f;
+        let writer_done = AtomicBool::new(false);
+        let done_ref = &writer_done;
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(move || {
+                let mut exports = 0_usize;
+                while !done_ref.load(Ordering::Acquire) || exports < 8 {
+                    let ro = DurableAuditLedger::open_read_only(f_ref.config(), minimum).unwrap();
+                    let mut buf = Vec::new();
+                    ro.write_receipt_stream_bounded(&mut buf, 100, 1024 * 1024)
+                        .unwrap();
+                    let decoded: Vec<serde_json::Value> = serde_json::from_slice(&buf).unwrap();
+                    assert!(decoded.len() >= 4);
+                    exports = exports.saturating_add(1);
+                }
+            });
+            for receipt in more_receipts {
+                live_writer.append_receipt(receipt, T0).unwrap();
+            }
+            writer_done.store(true, Ordering::Release);
+            reader.join().unwrap();
+        });
+        drop(live_writer);
+    }
+
+    #[test]
+    fn reload_signal_retains_and_coalesces_reloads_across_full_queue() {
+        let (jobs, inbox) = mpsc::sync_channel::<Control>(2);
+        let signal = ReloadSignal::default();
+        let make_job = || {
+            let (reply, _rx) = oneshot::channel();
+            Control::Request(Job {
+                bytes: Bytes::new(),
+                deadline: Instant::now(),
+                reply,
+            })
+        };
+
+        // Fill both slots of a 2-slot queue so `try_send(Control::Wake)` hits `Full`.
+        jobs.try_send(make_job()).unwrap();
+        jobs.try_send(make_job()).unwrap();
+
+        // Repeated SIGHUP notifications never block, roll back `wake_queued`, and
+        // retain a single coalesced pending reload for the writer loop.
+        signal.request(&jobs);
+        signal.request(&jobs);
+        signal.request(&jobs);
+        assert!(!signal.wake_queued.load(Ordering::Acquire));
+        assert!(signal.take_pending());
+        assert!(!signal.take_pending());
+
+        // With capacity available (matching the dedicated 3rd slot in `serve`),
+        // repeated requests enqueue at most one `Control::Wake` token.
+        let _first = inbox.recv().unwrap();
+        let _second = inbox.recv().unwrap();
+        signal.request(&jobs);
+        signal.request(&jobs);
+        assert!(matches!(inbox.try_recv(), Ok(Control::Wake)));
+        assert!(matches!(inbox.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        signal.clear_wake();
+        assert!(signal.take_pending());
+        assert!(!signal.take_pending());
     }
 }
