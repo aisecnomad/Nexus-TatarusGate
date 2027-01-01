@@ -136,7 +136,7 @@ and [audit capacity](docs/how-to/reconcile-replicas.md). These controls do not c
 
 ## Quick start
 
-**Evaluate without compiling Rust.** Start with the [signed engineering build](docs/how-to/verify-pre-release-1a.md) for Linux x86-64. Select one successful signing run and verify its exact commit and provenance. The downloadable single-host releases use disposable signatures. Keep evaluation data and credentials separate from production.
+**Evaluate without compiling Rust.** Start with the [signed engineering build](docs/how-to/verify-pre-release-1a.md#install-without-compiling) for Linux x86-64. Select one successful signing run and verify its exact commit and provenance. The downloadable single-host releases use disposable signatures. Keep evaluation data and credentials separate from production.
 
 ### 1. Read through the gateway with an unmodified MCP client
 

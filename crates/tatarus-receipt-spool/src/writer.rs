@@ -6,7 +6,7 @@ use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::time::Duration;
 
 use tatarus_audit_ledger::merkle::hash_leaf;
@@ -33,7 +33,7 @@ const STOP_WAIT: Duration = Duration::from_millis(5);
 /// What the writer is told.
 pub(crate) enum Command {
     /// Record this receipt. Its place in the spool is already reserved.
-    Record(Box<ReceiptBody>),
+    Record(Box<ReceiptBody>, Option<SyncSender<()>>),
     /// Replace the active audit signing key for all subsequent entries and
     /// open a fresh segment carrying the new signer's key ID.
     RotateSigner(Arc<dyn Signer>),
@@ -93,9 +93,13 @@ impl Writer {
                 self.until_checkpoint()
             };
             let mut batch: Vec<ReceiptBody> = Vec::new();
+            let mut acks = Vec::new();
             let mut rotate_to: Option<Arc<dyn Signer>> = None;
             match self.commands.recv_timeout(wait) {
-                Ok(Command::Record(body)) => batch.push(*body),
+                Ok(Command::Record(body, ack)) => {
+                    batch.push(*body);
+                    acks.extend(ack);
+                }
                 Ok(Command::RotateSigner(next)) => rotate_to = Some(next),
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => stopping = true,
                 Err(RecvTimeoutError::Timeout) => {}
@@ -103,7 +107,10 @@ impl Writer {
             if rotate_to.is_none() {
                 while batch.len() < self.batch_receipts {
                     match self.commands.try_recv() {
-                        Ok(Command::Record(body)) => batch.push(*body),
+                        Ok(Command::Record(body, ack)) => {
+                            batch.push(*body);
+                            acks.extend(ack);
+                        }
                         Ok(Command::RotateSigner(next)) => {
                             // Flush queued entries under the previous signer first so
                             // key rotation takes effect strictly at the command boundary.
@@ -133,7 +140,11 @@ impl Writer {
             } else {
                 self.checkpoint_due()
             };
+            // A failed commit drops every sender without confirming.
             self.commit(batch, checkpoint, done, pending)?;
+            for ack in acks {
+                let _gone = ack.try_send(());
+            }
             if let Some(next) = rotate_to {
                 self.apply_signer_rotation(next)?;
             }
@@ -370,7 +381,7 @@ impl Writer {
         let mut lost = 0u64;
         loop {
             match self.commands.recv_timeout(STOP_WAIT) {
-                Ok(Command::Record(_)) => {
+                Ok(Command::Record(..)) => {
                     lost = lost.saturating_add(1);
                     self.shared.finish_queued(1);
                     self.shared.release_fill(1);

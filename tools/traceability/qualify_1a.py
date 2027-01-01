@@ -191,14 +191,26 @@ def delegation(data):
     cases(data["checks"], refused=("extra_audience", "wider_scope", "later_expiry", "wrong_key"))
 
 
+# Keep commissioning and offline review on the same evidence contract.
+DISPATCH_DENIALS = ("changed_body", "changed_destination", "changed_operation",
+                    "without_approval", "wrong_approval_origin")
+RECOVERY_DENIALS = ("without_intent_quorum", "dependent_while_unknown",
+                    "dependent_after_restart", "duplicate_effect")
+
+
 def dispatch(data):
     fields(data, {"operations", "checks"})
-    cases(data["checks"], refused=("changed_body", "changed_destination", "changed_operation"))
+    cases(data["checks"], refused=DISPATCH_DENIALS)
     operations = data["operations"]
     fields(operations, {"read", "annotation"})
     ids = set()
-    for observation in operations.values():
-        fields(observation, {"decision", "intent", "mint", "dispatch", "backend"})
+    for kind, observation in operations.items():
+        expected = {"decision", "intent", "mint", "dispatch", "backend"}
+        if kind == "annotation":
+            # The independent reviewer reconstructs the binding after checking
+            # the WebAuthn ceremony. The ordinary read has no approval event.
+            expected.add("verified_approval")
+        fields(observation, expected)
         reference = observation["decision"]
         fields(reference, {"operation", "body_sha256", "audience"})
         require(identifier(reference["operation"]) and hex_value(reference["body_sha256"], 64)
@@ -212,7 +224,7 @@ def dispatch(data):
 def recovery(data):
     fields(data, {"checks", "operation", "pending", "recovered", "backend_effects",
                   "missing_before", "missing_after"})
-    cases(data["checks"], refused=("without_intent_quorum",),
+    cases(data["checks"], refused=RECOVERY_DENIALS,
           allowed=("caller_notified", "restart_reconciled"))
     require(identifier(data["operation"]) and hex_value(data["pending"], 64)
             and data["pending"] == data["recovered"], "signed outcome changed on recovery")

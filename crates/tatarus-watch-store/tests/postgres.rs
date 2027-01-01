@@ -952,3 +952,78 @@ async fn watch_store_requires_two_people_audits_reads_and_fences_expiry() {
     assert_eq!(entries.len(), 65);
     assert!(entries.contains(&rule));
 }
+
+// Uses the local mTLS peer and in-memory custody. No database is required.
+#[tokio::test]
+async fn retirement_respects_both_time_boundaries_and_returns_the_original_receipt() {
+    let now = SystemClock.now();
+    let clock = ManualClock::new(now);
+    let ca = DevCa::generate(&domain()).unwrap();
+    let operator = id("retirement");
+    let peer = authenticate(&ca, &operator, now).await;
+    let period = Period {
+        id: ScopeName::parse("one").unwrap(),
+        key: KeyId::parse("period-one").unwrap(),
+        starts_at: now.minus(Duration::from_secs(60)),
+        ends_at: now,
+        destroy_at: now.plus(Duration::from_secs(10)),
+    };
+    let schedule = Schedule::new(tenant(), jurisdiction(), vec![period.clone()]).unwrap();
+    let material = Arc::new(PeriodKeys {
+        sealing: SealingKey::new(&Secret::new(&[1; 32])).unwrap(),
+        index: HmacKey::from_secret(&Secret::new(&[2; 32])),
+    });
+    let periods = BTreeMap::from([(period.key.clone(), material)]);
+    let keys = TestKeys {
+        period_calls: Arc::default(),
+        periods: Arc::new(Mutex::new(periods)),
+        audit: Arc::new(SealingKey::new(&Secret::new(&[5; 32])).unwrap()),
+    };
+    let a = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let b = SigningKey::generate(SignatureAlgorithm::Ed25519).unwrap();
+    let roster = vec![
+        Approver {
+            person: PersonId::parse("person:alice").unwrap(),
+            key: a.public_key(),
+        },
+        Approver {
+            person: PersonId::parse("person:bob").unwrap(),
+            key: b.public_key(),
+        },
+    ];
+    let worker = Worker::new(schedule, operator.clone(), roster, keys.clone()).unwrap();
+    let grant = Grant {
+        operation: OperationId::from_random([42; 16]),
+        operator,
+        tenant: tenant(),
+        jurisdiction: jurisdiction(),
+        issued_at: period.destroy_at,
+        expires_at: period.destroy_at.plus(Duration::from_secs(60)),
+        period,
+    };
+    let payload = canonical_bytes_of(&grant).unwrap();
+    let envelope = dsse::sign(RETIRE_TYPE, &payload, &[&a, &b]).unwrap();
+    let signed = canonical_bytes_of(&envelope).unwrap();
+
+    clock.set(grant.issued_at.minus(Duration::from_millis(1)));
+    assert!(matches!(
+        worker.retire(&peer, &clock, &signed).await,
+        Err(WatchError::Denied)
+    ));
+    assert_eq!(keys.periods.lock().unwrap().len(), 1);
+    assert_eq!(keys.period_calls.load(Ordering::Relaxed), 0);
+
+    clock.set(grant.issued_at);
+    let receipt = worker.retire(&peer, &clock, &signed).await.unwrap();
+    assert_eq!(receipt.request, sha256(&signed));
+    assert!(keys.periods.lock().unwrap().is_empty());
+    assert!(receipt == worker.retire(&peer, &clock, &signed).await.unwrap());
+    assert_eq!(keys.period_calls.load(Ordering::Relaxed), 2);
+
+    clock.set(grant.expires_at);
+    assert!(matches!(
+        worker.retire(&peer, &clock, &signed).await,
+        Err(WatchError::Denied)
+    ));
+    assert_eq!(keys.period_calls.load(Ordering::Relaxed), 2);
+}

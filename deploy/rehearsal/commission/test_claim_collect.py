@@ -62,7 +62,11 @@ class Collectors(unittest.TestCase):
         binding = {"operation": "op-read", "body_sha256": "a" * 64, "audience": "records"}
         read = {name: binding for name in claim_collect.RC5_BOUNDARIES}
         annotation = {name: dict(binding, operation="op-write") for name in claim_collect.RC5_BOUNDARIES}
-        checks = {name: rows(False) for name in ("changed_body", "changed_destination", "changed_operation")}
+        checks = {name: rows(False) for name in ("changed_body", "changed_destination", "changed_operation",
+                                                  "without_approval", "wrong_approval_origin")}
+        with self.assertRaises(ValueError):
+            claim_collect.rc5(read, annotation, checks)
+        annotation["verified_approval"] = dict(binding, operation="op-write")
         assembled = claim_collect.rc5(read, annotation, checks)
         self.assertEqual(assembled["operations"]["annotation"]["backend"]["operation"], "op-write")
         broken = dict(annotation, backend=dict(binding, operation="other"))
@@ -89,6 +93,9 @@ class Collectors(unittest.TestCase):
             "caller_notified": rows(True),
             "restart_reconciled": rows(True),
             "without_intent_quorum": rows(False),
+            "dependent_while_unknown": rows(False),
+            "dependent_after_restart": rows(False),
+            "duplicate_effect": rows(False),
         }
         claim_collect.rc7("op-write", "b" * 64, "b" * 64, checks, 1, 1, 0)
         with self.assertRaises(ValueError):

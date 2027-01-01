@@ -169,10 +169,11 @@ class KindDiagnostics(unittest.TestCase):
         self.assertFalse(self.start.call_args.kwargs)
         self.delete.assert_called_once()
         self.assertNotIn("d" * 64, json.dumps(receipt))
-        self.assertEqual(self.checked.call_count, 6)  # two namespaces, checker, auditor policy, auditor, chart
-        created = [json.loads(call.kwargs["input"]) for call in self.checked.call_args_list[2:5]]
-        self.assertEqual(created[1], commission.auditor_policy())
-        self.assertEqual([created[0]["metadata"]["name"], created[2]["metadata"]["name"]],
+        self.assertEqual(self.checked.call_count, 7)  # two namespaces, two policies, two observers, chart
+        created = [json.loads(call.kwargs["input"]) for call in self.checked.call_args_list[2:6]]
+        self.assertEqual(created[0], commission.checker_policy(authority=False))
+        self.assertEqual(created[2], commission.auditor_policy())
+        self.assertEqual([created[1]["metadata"]["name"], created[3]["metadata"]["name"]],
                          [commission.CHECKER, commission.AUDITOR])
         self.assertFalse(self.cluster.call_args.kwargs)
         self.assertFalse(self.inventory.call_args.args[1].exists())

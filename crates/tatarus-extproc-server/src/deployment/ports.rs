@@ -441,6 +441,9 @@ impl RoutePorts {
     ) -> Option<tatarus_core::Sha256Digest> {
         let argument = tool.idempotency_key_argument.as_deref()?;
         let value = verified.call().arguments().get(argument)?;
+        if tool.effect().is_write() && value.as_str()?.is_empty() {
+            return None;
+        }
         Some(tatarus_crypto::sha256(&to_canonical_bytes(value)))
     }
 
@@ -1053,7 +1056,7 @@ impl RoutePorts {
         let output = self
             .shared
             .engine()
-            .evaluate_call(request, advisor, self.shared.clock())
+            .evaluate_gateway_call(request, advisor, self.shared.clock())
             .map_err(|_| unavailable(request.trace_id, 1))?;
         drop(record_proof);
         let policy_bundle_version = output.record.floor_version.0;
@@ -1089,10 +1092,12 @@ impl RoutePorts {
         let tool = &prepared.tool;
         let verified = &prepared.verified;
         let resolved = &prepared.resolved;
+        let idempotency_key_digest = Self::idempotency_digest(tool, &prepared.verified_call);
+        let has_write_proof = approval.is_some() && idempotency_key_digest.is_some();
         if allowed.operation != request.operation_id
             || allowed.target != request.target
             || !allowed.payload.covers(request)
-            || (tool.effect().is_write() && approval.is_none())
+            || (tool.effect().is_write() && !has_write_proof)
             || approval
                 .as_ref()
                 .is_some_and(|a| !a.matches_policy(allowed.policy_version))
@@ -1167,7 +1172,7 @@ impl RoutePorts {
             backend: resolved.backend.name.clone(),
             tool: tool.name.clone(),
             target: resolved.backend.resource.clone(),
-            idempotency_key_digest: Self::idempotency_digest(tool, &prepared.verified_call),
+            idempotency_key_digest,
             tool_pin: tool.pin.digest,
             registry_version: self.trust.registry.version(),
             policy_bundle_versions: versions,

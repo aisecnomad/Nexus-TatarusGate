@@ -6,6 +6,38 @@ use std::os::unix::net::UnixListener;
 use std::process::Command;
 
 #[test]
+fn only_the_assigned_processor_can_stage_local_state() {
+    let work = tempfile::tempdir().unwrap();
+    let mut children = Vec::new();
+    for pod in [
+        "r1a-processor-0",
+        "r1a-processor-1",
+        "r1a-processor-2",
+        "other-processor-0",
+        "missing",
+    ] {
+        let private = work.path().join(pod);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tatarusctl"));
+        command
+            .args(["stage-runtime", "--require-pod-name", "r1a-processor-0"])
+            .arg("--mkdir")
+            .arg(format!("0700:{}", private.display()))
+            .stderr(std::process::Stdio::piped())
+            .env_remove("TATARUS_STAGE_POD_NAME");
+        if pod != "missing" {
+            command.env("TATARUS_STAGE_POD_NAME", pod);
+        }
+        children.push((pod, private, command.spawn().unwrap()));
+    }
+    for (pod, private, child) in children {
+        let output = child.wait_with_output().unwrap();
+        let allowed = pod == "r1a-processor-0";
+        assert_eq!(output.status.success(), allowed, "{pod}");
+        assert_eq!(private.exists(), allowed, "{pod}");
+    }
+}
+
+#[test]
 fn check_socket_requires_every_peer_socket() {
     let work = tempfile::tempdir().unwrap();
     let opa = work.path().join("opa.sock");

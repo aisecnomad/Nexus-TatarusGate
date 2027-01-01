@@ -363,6 +363,16 @@ impl Shared {
     pub(crate) fn now(&self) -> UnixMillis {
         self.clock.now()
     }
+
+    fn report_unresolved(&self, operation: &OperationId) {
+        let deadline = self.now().plus(Duration::from_secs(300));
+        tracing::error!(
+            %operation,
+            reconciliation_owner = "gateway-on-call",
+            escalate_by_ms = deadline.0,
+            "operation unresolved; reconcile before dependent writes"
+        );
+    }
 }
 
 /// The gateway of a Release 1a deployment.
@@ -501,7 +511,8 @@ impl<X: ExchangeSource> Deployment<X> {
     ///
     /// # Errors
     /// Returns [`DeploymentError::Randomness`] if the keyed argument-digest
-    /// HMAC key cannot be generated.
+    /// HMAC key cannot be generated, or [`DeploymentError::Poisoned`] if the
+    /// spool lock cannot be acquired.
     pub fn with_receipt_spool(
         self,
         recorder: SpoolRecorder,
@@ -509,9 +520,7 @@ impl<X: ExchangeSource> Deployment<X> {
         start_seq: u64,
     ) -> Result<Self, DeploymentError> {
         let gate = Arc::new(ReceiptSpoolGate::new(recorder, stream, start_seq)?);
-        if let Ok(mut slot) = self.shared.receipt_spool.write() {
-            *slot = Some(gate);
-        }
+        *self.shared.receipt_spool.write().map_err(|_| LockPoisoned)? = Some(gate);
         Ok(self)
     }
 
@@ -873,6 +882,9 @@ impl<X: ExchangeSource> Gateway for Deployment<X> {
         }
         if let Some(operation) = orphan.operation() {
             let outcome = orphan.outcome().unwrap_or(Outcome::NotSent);
+            if outcome == Outcome::Unknown {
+                self.shared.report_unresolved(operation);
+            }
             if let Err(LockPoisoned) = self
                 .shared
                 .with_engine(|engine| engine.close_operation(operation, outcome, None))
@@ -903,8 +915,7 @@ impl<X: ExchangeSource> Gateway for Deployment<X> {
     }
 
     fn delivered(&self, _operation: &OperationId, settled: Reservation) {
-        // The response hooks closed the operation with the outcome they
-        // classified; only the route's slot is left to settle.
+        // A write may still require reconciliation. Settle the slot only.
         if let Err(LockPoisoned) = self.shared.with_limiter(|limiter| limiter.settle(settled)) {
             tracing::error!("route limiter lock poisoned while settling delivered call");
         }

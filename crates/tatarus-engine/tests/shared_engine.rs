@@ -748,6 +748,79 @@ fn how_many(outputs: &[EvaluationOutput], outcome: RecordedOutcome) -> usize {
         .count()
 }
 
+#[cfg(unix)]
+#[test]
+fn gateway_holds_dependent_writes_across_restart_until_confirmed() {
+    let directory = private_accounting_dir();
+    let first = Call::new(1, 1);
+    let next = Call::new(1, 2);
+    let clock = ManualClock::new(T0);
+    let invoke = |shared: &SharedEngine, call: &Call| {
+        shared
+            .evaluate_gateway_call(&call.request(), &mut NoOpAdvisor, &clock)
+            .unwrap()
+    };
+    let denied = (Reason::PolicyDenied, Stage::Authorize);
+    let op = &first.operation;
+    {
+        let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+        shared
+            .enable_local_accounting(directory.path(), true)
+            .unwrap();
+        let opened = invoke(&shared, &first);
+        assert_eq!(opened.record.outcome, RecordedOutcome::Allow);
+        let held = shared
+            .with(|e| e.close_tenant_operation(TENANT, op, Outcome::Unknown, None))
+            .unwrap();
+        assert!(held);
+        assert_eq!(refused_with(&invoke(&shared, &next)), denied);
+        assert_eq!(counted(&shared, &first.tree), (1, 1));
+    }
+    let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+    shared
+        .enable_local_accounting(directory.path(), false)
+        .unwrap();
+    let wrong = shared
+        .with(|e| e.close_tenant_operation("other", op, Outcome::Committed, None))
+        .unwrap();
+    assert!(!wrong);
+    assert_eq!(refused_with(&invoke(&shared, &next)), denied);
+    assert_eq!(counted(&shared, &first.tree), (1, 1));
+    let other = invoke(&shared, &Call::new(2, 3));
+    assert_eq!(other.record.outcome, RecordedOutcome::Allow);
+    let closed = shared
+        .with(|e| e.close_tenant_operation(TENANT, op, Outcome::Committed, None))
+        .unwrap();
+    assert!(closed);
+    let resumed = invoke(&shared, &next);
+    assert_eq!(resumed.record.outcome, RecordedOutcome::Allow);
+}
+
+#[test]
+fn concurrent_gateway_writes_in_one_tree_open_only_one_reservation() {
+    let shared = SharedEngine::new(engine(BudgetPolicy::default()));
+    let calls: Vec<_> = (1..=3).map(|n| Call::new(1, n)).collect();
+    let clock = ManualClock::new(T0);
+    let meeting = Meeting::of(calls.len());
+    let outputs: Vec<_> = std::thread::scope(|scope| {
+        let running: Vec<_> = calls
+            .iter()
+            .map(|call| {
+                let (engine, clock, mut advisor) = (&shared, &clock, &meeting);
+                scope.spawn(move || {
+                    engine
+                        .evaluate_gateway_call(&call.request(), &mut advisor, clock)
+                        .unwrap()
+                })
+            })
+            .collect();
+        running.into_iter().map(|c| c.join().unwrap()).collect()
+    });
+    assert_eq!(how_many(&outputs, RecordedOutcome::Allow), 1);
+    assert_eq!(used(&shared), UNITS);
+    assert_eq!(counted(&shared, &Txn::from_random([1; 16])), (1, 1));
+}
+
 #[test]
 fn calls_wait_for_the_advisor_side_by_side() {
     let engine = SharedEngine::new(engine(BudgetPolicy::default()));
