@@ -382,6 +382,20 @@ impl WalStore {
         options: FramedLogOptions,
         profile: WalProfile,
     ) -> Result<(Self, StoreOpenReport), StoreError> {
+        Self::open_for_bounded(dir, options, profile, None)
+    }
+
+    /// Opens a replica and refuses recovery once distinct records exceed `max_records`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Log`] with [`LogError::Exhausted`] when the rebuilt
+    /// index would exceed the configured distinct-record ceiling.
+    pub fn open_for_bounded(
+        dir: &Path,
+        options: FramedLogOptions,
+        profile: WalProfile,
+        max_records: Option<u64>,
+    ) -> Result<(Self, StoreOpenReport), StoreError> {
         let mut index = Index::default();
         let mut repeated = 0_u64;
         let mut conflicting = 0_u64;
@@ -405,6 +419,14 @@ impl WalStore {
             match entry {
                 Ok((record, statement, writer)) => {
                     let digest = record.digest();
+                    if !index.slots.contains_key(&digest)
+                        && max_records.is_some_and(|cap| {
+                            u64::try_from(index.slots.len()).unwrap_or(u64::MAX) >= cap
+                        })
+                    {
+                        failure = Some(StoreError::Log(LogError::Exhausted));
+                        return;
+                    }
                     let cell = index.slots.entry(digest).or_default().clone();
                     if cell.set(position).is_ok() {
                         index.note(position, &statement);
@@ -438,7 +460,7 @@ impl WalStore {
                 profile,
                 index: Arc::new(Mutex::new(index)),
                 conflicts_refused: Arc::new(AtomicU64::new(0)),
-                max_records: None,
+                max_records,
             },
             StoreOpenReport {
                 log: report,
@@ -453,7 +475,7 @@ impl WalStore {
     /// (`503`) before exhausting process memory. Idempotent retries of records
     /// already present in the store continue to succeed.
     #[must_use]
-    pub const fn with_max_records(mut self, max_records: u64) -> Self {
+    pub fn with_max_records(mut self, max_records: u64) -> Self {
         self.max_records = Some(max_records);
         self
     }

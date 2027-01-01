@@ -806,3 +806,23 @@ fn journal_refuses_symlinked_directories_parent_traversal_and_writable_modes() {
     fs::set_permissions(f.data.path(), fs::Permissions::from_mode(0o700)).unwrap();
     assert!(DurableAuditLedger::open_read_only(f.config(), floor).is_ok());
 }
+
+#[test]
+fn writable_or_symlinked_head_ancestors_are_refused() {
+    let f = Fixture::new();
+    let floor = {
+        let j = DurableAuditLedger::create(f.config()).unwrap();
+        j.head().unwrap()
+    };
+    let outer = TempDir::new().unwrap();
+    fs::set_permissions(outer.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let shared = outer.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o770)).unwrap();
+    let head = shared.join("head");
+    fs::create_dir(&head).unwrap();
+    fs::set_permissions(&head, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cfg = f.config();
+    cfg.head_dir = &head;
+    assert!(DurableAuditLedger::open(cfg, floor).is_err());
+}

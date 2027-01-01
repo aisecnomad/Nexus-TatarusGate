@@ -1672,7 +1672,7 @@ impl DecisionEngine {
         let matches_pending = self
             .open_operations
             .get(&op_key)
-            .is_some_and(|open| open.reservation == reservation);
+            .is_some_and(|open| open.pending_debit && open.reservation == reservation);
         if !matches_pending {
             return facts.finish(
                 req,
@@ -1685,13 +1685,7 @@ impl DecisionEngine {
             );
         }
         if !Arc::ptr_eq(&self.rules, &rules) {
-            if let Some(closed) = self.open_operations.remove(&op_key)
-                && let Some(hold) = closed.task_grant
-            {
-                self.task_grants.release(hold);
-            }
-            self.release_budget_tracked(reservation);
-            self.end_call(req.tenant_id, req.txn);
+            self.release_pending_debit(req, &op_key, reservation);
             return facts.finish(
                 req,
                 EngineDecision::Deny {
@@ -1701,6 +1695,17 @@ impl DecisionEngine {
                     policy_denial: None,
                 },
             );
+        }
+        // The pending open already reserved this operation, so reuse checks
+        // would refuse the same call. Recheck only the grant window and rules.
+        if call.input.context.task_grant.digest.is_some()
+            && !req
+                .task_grant
+                .as_ref()
+                .is_some_and(|grant| grant.applies_to(req.txn, &req.sub, &req.principal.id, now))
+        {
+            self.release_pending_debit(req, &op_key, reservation);
+            return facts.finish(req, req.deny(Reason::PolicyDenied, Stage::Authorize));
         }
         if debited {
             if let Some(open) = self.open_operations.get_mut(&op_key) {
@@ -1737,6 +1742,25 @@ impl DecisionEngine {
             self.bump_accounting_stamp();
         }
         retry
+    }
+
+    fn release_pending_debit(
+        &mut self,
+        req: &EngineCallRequest<'_>,
+        op_key: &(String, OperationId),
+        reservation: Reservation,
+    ) {
+        if let Some(closed) = self.open_operations.remove(op_key)
+            && let Some(hold) = closed.task_grant
+        {
+            self.task_grants.release(hold);
+        }
+        self.release_budget_tracked(reservation);
+        self.end_call(req.tenant_id, req.txn);
+    }
+
+    pub(crate) fn has_pending_debit(&self) -> bool {
+        self.open_operations.values().any(|open| open.pending_debit)
     }
 
     fn build_allowed(

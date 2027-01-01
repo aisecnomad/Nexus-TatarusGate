@@ -359,3 +359,52 @@ async fn wal_store_max_records_fails_closed_before_oom_while_allowing_duplicate_
     assert!(dup.duplicate);
     assert_eq!(dup.position, 1);
 }
+
+#[tokio::test]
+async fn wal_store_recovery_refuses_a_log_that_already_exceeds_max_records() {
+    let w = world();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("wal");
+    let (store, _) = WalStore::open(&path, default_log_options()).unwrap();
+    store.append(&w.intent(1)).await.unwrap();
+    store.append(&w.intent(2)).await.unwrap();
+    store.append(&w.intent(3)).await.unwrap();
+    drop(store);
+
+    assert!(matches!(
+        WalStore::open_for_bounded(
+            &path,
+            default_log_options(),
+            tatarus_wal::WalProfile::PRODUCTION,
+            Some(2)
+        ),
+        Err(tatarus_wal::StoreError::Log(LogError::Exhausted))
+    ));
+    let (reopened, _) = WalStore::open_for_bounded(
+        &path,
+        default_log_options(),
+        tatarus_wal::WalProfile::PRODUCTION,
+        Some(3),
+    )
+    .unwrap();
+    assert_eq!(reopened.indexed_records(), 3);
+}
+
+#[tokio::test]
+async fn framed_log_refuses_symlinked_ancestor_directories() {
+    use std::os::unix::fs::symlink;
+
+    let outer = TempDir::new().unwrap();
+    let real = outer.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = outer.path().join("link");
+    symlink(&real, &link).unwrap();
+    assert!(matches!(
+        FramedLog::open(
+            &link.join("log"),
+            FramedLogOptions::default(),
+            &mut |_, _| {}
+        ),
+        Err(LogError::NotPlain)
+    ));
+}

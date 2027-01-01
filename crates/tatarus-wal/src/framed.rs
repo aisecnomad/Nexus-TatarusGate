@@ -772,9 +772,9 @@ fn check_directory_ancestors(dir: &Path) -> Result<(), LogError> {
         if ancestor.as_os_str().is_empty() {
             continue;
         }
-        let anc_meta =
-            fs::metadata(ancestor).map_err(io_error("inspecting a log ancestor directory"))?;
-        if !anc_meta.is_dir() {
+        let anc_meta = fs::symlink_metadata(ancestor)
+            .map_err(io_error("inspecting a log ancestor directory"))?;
+        if !anc_meta.file_type().is_dir() {
             return Err(LogError::NotPlain);
         }
         let trusted_owner = anc_meta.uid() == 0 || anc_meta.uid() == euid;

@@ -2695,6 +2695,21 @@ class CompositeChartTests(unittest.TestCase):
         init = pod["initContainers"][0]
         self.assertIn("0700:" + directory, init["args"])
         self.assertIn({"name": "state", "mountPath": "/var/lib/tatarus"}, init["volumeMounts"])
+        self.assertIn(
+            {"name": "state", "mountPath": "/var/lib/tatarus/private", "subPath": "private"},
+            pod["containers"][0]["volumeMounts"],
+        )
+        wal = next(doc for doc in docs if doc["kind"] == "StatefulSet"
+                   and doc["metadata"]["name"] == "r1a-wal-0")
+        wal_pod = wal["spec"]["template"]["spec"]
+        self.assertIn(
+            {"name": "state", "mountPath": "/var/lib/tatarus/private", "subPath": "private"},
+            wal_pod["containers"][0]["volumeMounts"],
+        )
+        self.assertNotIn(
+            {"name": "state", "mountPath": "/var/lib/tatarus"},
+            wal_pod["containers"][0]["volumeMounts"],
+        )
 
     def test_opt_in_write_path_reconciler_and_external_dependencies_preserve_lockdown(self) -> None:
         digest = "ghcr.io/aisecnomad/tatarus-approval-verifier@sha256:" + "a" * 64
@@ -3469,6 +3484,8 @@ class CompositeChartTests(unittest.TestCase):
             {"spiffeCsi": {"enabled": True, "mountPath": "/run/tatarus/spire"}},
             {"spiffeCsi": {"enabled": True, "mountPath": "/var/lib/tatarus"}},
             {"spiffeCsi": {"enabled": True, "mountPath": "/etc/tatarus"}},
+            {"spiffeCsi": {"enabled": True, "mountPath": "/run/./tatarus"}},
+            {"spiffeCsi": {"enabled": True, "mountPath": "/run/../tatarus"}},
         ):
             with self.subTest(bad=bad):
                 render(bad, success=False)
