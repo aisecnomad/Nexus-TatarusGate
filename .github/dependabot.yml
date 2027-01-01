@@ -44,6 +44,21 @@ updates:
     groups:
       mcp-client:
         patterns: ['*']
+  - package-ecosystem: pip
+    # Isolated framework compatibility environments, including the CrewAI
+    # environment that carries the reviewed Pillow advisory disposition.
+    directories:
+      - /sdk/python/adk_tests
+      - /sdk/python/crewai_tests
+      - /sdk/python/framework_tests
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+    groups:
+      sdk-framework-tests:
+        patterns: ['*']
   - package-ecosystem: cargo
     directories:
       - /
@@ -58,12 +73,30 @@ updates:
         patterns: ["*"]
         group-by: dependency-name
   - package-ecosystem: gomod
-    directory: /examples/envoy-baseline
+    directories:
+      - /contracts/jcs/go
+      - /controller
+      - /crates/tatarus-envoy-grpc/interop
+      - /examples/envoy-baseline
+      - /examples/fork-benchmark
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
     cooldown:
       default-days: 7
+    groups:
+      go-modules:
+        patterns: ['*']
+  - package-ecosystem: npm
+    directory: /sdk/javascript
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+    groups:
+      javascript-sdk:
+        patterns: ['*']
   - package-ecosystem: docker
     directory: /examples/fork-benchmark
     schedule:
