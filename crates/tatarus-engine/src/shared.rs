@@ -117,6 +117,9 @@ impl SharedEngine {
         mut replacement: DecisionEngine,
     ) -> Result<(), crate::AccountingError> {
         self.with(|current| {
+            if current.has_pending_debit() {
+                return Err(crate::AccountingError::Configuration);
+            }
             if current.accounting_id.is_some() {
                 replacement.restore_accounting(current.accounting_snapshot()?)?;
                 replacement.accounting_id.clone_from(&current.accounting_id);

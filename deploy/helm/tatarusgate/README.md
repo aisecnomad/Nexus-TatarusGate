@@ -40,11 +40,13 @@ with the same authority. Fence the old writer before recovering the Pod on
 another node. The three WAL members replicate receipts, not session keys,
 budgets or behaviour counts.
 
-Only the staging init container mounts the processor's whole state claim. It
+Only the staging init container mounts a workload's whole state claim. It
 creates or repairs the owned `private` directory as mode `0700`; the serving
-processor mounts that `subPath` directly at `/var/lib/tatarus/private`. The
+process mounts that `subPath` directly at `/var/lib/tatarus/private`. The
 filesystem ancestors of this bind mount come from the read-only image, rather
 than the group-writable PVC root that Kubernetes prepares for `fsGroup`.
+This layout is required for the processor, Token Service, revocation authority
+and WAL replicas.
 Existing state stays at the same location on the claim. Staging refuses a
 symlink or a private directory owned by another UID; it does not change
 ownership, erase state or reset accounting. Correct ownership offline before

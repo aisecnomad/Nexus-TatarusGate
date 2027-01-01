@@ -285,7 +285,7 @@ or WAL reader. */ -}}
 {{- $driver := $csi.driver | default "" -}}
 {{- if or (empty $driver) (gt (len $driver) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $driver)) }}{{ fail "spiffeCsi.driver must be a valid DNS-style CSI driver name" }}{{ end -}}
 {{- $mp := $csi.mountPath | default "" -}}
-{{- if or (empty $mp) (gt (len $mp) 255) (not (regexMatch "^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$" $mp)) }}{{ fail "spiffeCsi.mountPath must be a normalized absolute POSIX path" }}{{ end -}}
+{{- if or (empty $mp) (gt (len $mp) 255) (not (regexMatch "^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$" $mp)) (regexMatch "(^|/)\\.\\.?(/|$)" $mp) }}{{ fail "spiffeCsi.mountPath must be a normalized absolute POSIX path" }}{{ end -}}
 {{- range $res := list "/run/tatarus" "/etc/tatarus" "/var/lib/tatarus" "/var/lib/ledger" "/run/opa" "/run/receipt-ledger" "/run/backend" "/work" "/source" "/seed" "/usr" -}}
 {{- if or (eq $mp $res) (hasPrefix (printf "%s/" $res) $mp) (hasPrefix (printf "%s/" $mp) $res) }}{{ fail (printf "spiffeCsi.mountPath %s overlaps reserved runtime mount %s" $mp $res) }}{{ end -}}
 {{- end -}}

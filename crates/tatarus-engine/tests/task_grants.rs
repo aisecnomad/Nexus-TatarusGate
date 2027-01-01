@@ -893,11 +893,48 @@ fn blocked_grant_debit_does_not_block_other_shared_engine_calls_and_panics_fail_
                 .unwrap()
         );
 
+        // A live engine replacement must not drop the pending-debit fence.
+        assert!(engine.replace_engine(f.engine()).is_err());
+
         // Release Thread 1's debit and verify it commits cleanly.
         release_tx.send(true).unwrap();
         assert_eq!(
             debit_handle.join().unwrap().record.outcome,
             RecordedOutcome::Allow
+        );
+    });
+
+    let (entered_tx, entered_rx) = sync_channel(1);
+    let (release_tx, release_rx) = sync_channel(1);
+    let expiry_engine = SharedEngine::new(
+        f.engine()
+            .with_record_check(Arc::new(CaseRecord))
+            .with_grant_counter(Arc::new(BlockingCounter {
+                entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+                release_rx: std::sync::Mutex::new(release_rx),
+            })),
+    );
+    let expiry_clock = tatarus_core::ManualClock::new(NOW);
+    std::thread::scope(|scope| {
+        let mut debit_req = f.refund_under(&cumulative_grant, &workflow);
+        debit_req.operation_id = OperationId::from_random([0x55; 16]);
+        let (engine_ref, clock_ref) = (&expiry_engine, &expiry_clock);
+        let debit_handle = scope.spawn(move || {
+            engine_ref
+                .evaluate_call(&debit_req, &mut NoOpAdvisor, clock_ref)
+                .unwrap()
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("call did not reach GrantCounter::debit");
+        expiry_clock.set(
+            NOW.plus(TEN_MINUTES)
+                .plus(std::time::Duration::from_millis(1)),
+        );
+        release_tx.send(true).unwrap();
+        assert_eq!(
+            debit_handle.join().unwrap().record.outcome,
+            RecordedOutcome::Deny
         );
     });
 
