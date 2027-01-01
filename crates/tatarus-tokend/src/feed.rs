@@ -120,11 +120,10 @@ struct LiveIntentEntry {
 
 struct LiveIntentWindow {
     live_intents: BTreeMap<OperationId, LiveIntentEntry>,
-    /// `(earliest_overflow_position, conservative_retain_until)`:
-    /// when a burst exceeds `max_tracked`, pin the persisted cursor strictly
-    /// before `earliest_overflow_position` until `now >= conservative_retain_until`,
-    /// after which every overflowed intent has expired and cursor advancement resumes.
-    overflow: Option<(u64, UnixMillis)>,
+    /// `(earliest_pinned_position, conservative_retain_until)`:
+    /// A conflict or burst beyond `max_tracked` blocks advancement until
+    /// all such observations expire, independently of any later outcomes.
+    retained: Option<(u64, UnixMillis)>,
     max_tracked: usize,
 }
 
@@ -138,13 +137,20 @@ impl LiveIntentWindow {
     const fn with_limit(max_tracked: usize) -> Self {
         Self {
             live_intents: BTreeMap::new(),
-            overflow: None,
+            retained: None,
             max_tracked,
         }
     }
 
     fn len(&self) -> usize {
         self.live_intents.len()
+    }
+
+    fn retain_until(&mut self, position: u64, until: UnixMillis) {
+        self.retained = Some(match self.retained {
+            Some((first, horizon)) => (first.min(position), horizon.max(until)),
+            None => (position, until),
+        });
     }
 
     fn observe_and_safe_cursor(
@@ -174,15 +180,22 @@ impl LiveIntentWindow {
                                     writer: writer.clone(),
                                 });
                         } else {
-                            self.overflow = Some(match self.overflow {
-                                Some((current_pos, current_until)) => (
-                                    current_pos.min(*position),
-                                    UnixMillis(current_until.0.max(retain_until.0)),
-                                ),
-                                None => (*position, retain_until),
-                            });
+                            self.retain_until(*position, retain_until);
                         }
                     }
+                }
+                VerifiedFeedObservation::Conflict {
+                    position,
+                    operation,
+                    until,
+                } if *position <= new_cursor => {
+                    // Restore both sides on restart. The earlier intent may have
+                    // been seen by this pump or by another replica's reader.
+                    let first = self
+                        .live_intents
+                        .remove(operation)
+                        .map_or(*position, |entry| entry.position.min(*position));
+                    self.retain_until(first, *until);
                 }
                 VerifiedFeedObservation::TerminalOutcome {
                     position,
@@ -199,19 +212,20 @@ impl LiveIntentWindow {
                     }
                 }
                 VerifiedFeedObservation::Intent { .. }
+                | VerifiedFeedObservation::Conflict { .. }
                 | VerifiedFeedObservation::TerminalOutcome { .. } => {}
             }
         }
         self.live_intents
             .retain(|_, entry| entry.deadline.0.saturating_add(INTENT_RETENTION_MS) > now.0);
-        if let Some((_, retain_until)) = self.overflow
+        if let Some((_, retain_until)) = self.retained
             && now.0 >= retain_until.0
         {
-            self.overflow = None;
+            self.retained = None;
         }
         let min_live = self.live_intents.values().map(|entry| entry.position).min();
-        let overflow_floor = self.overflow.map(|(pos, _)| pos);
-        match (min_live, overflow_floor) {
+        let retained_floor = self.retained.map(|(pos, _)| pos);
+        match (min_live, retained_floor) {
             (Some(a), Some(b)) => new_cursor.min(a.min(b).saturating_sub(1)),
             (Some(a), None) | (None, Some(a)) => new_cursor.min(a.saturating_sub(1)),
             (None, None) => new_cursor,
@@ -621,6 +635,40 @@ mod tests {
         // Reopen simulates restart: resumes at 56 instead of scanning from 0!
         let reopened = IntentCursorStore::open(&cursor_path).unwrap();
         assert_eq!(reopened.cursor_for(&replica), 56);
+    }
+
+    #[test]
+    fn a_terminal_outcome_does_not_release_conflicting_evidence() {
+        let now = UnixMillis(1_800_000_000_000);
+        let writer = TestWriters::new(now).writer("processor", 1);
+        let operation = OperationId::from_random([10; 16]);
+        let until = now.plus(Duration::from_secs(7_300));
+        let mut window = LiveIntentWindow::default();
+        let safe = window.observe_and_safe_cursor(
+            &[
+                VerifiedFeedObservation::Intent {
+                    position: 11,
+                    operation: operation.clone(),
+                    deadline: now.plus(Duration::from_secs(10)),
+                    writer: writer.clone(),
+                },
+                VerifiedFeedObservation::Conflict {
+                    position: 12,
+                    operation: operation.clone(),
+                    until,
+                },
+                VerifiedFeedObservation::TerminalOutcome {
+                    position: 13,
+                    operation,
+                    writer,
+                    persons_decision: false,
+                },
+            ],
+            13,
+            now,
+        );
+        assert_eq!(safe, 10);
+        assert_eq!(window.observe_and_safe_cursor(&[], 14, until), 14);
     }
 
     #[test]

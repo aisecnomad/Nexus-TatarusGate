@@ -813,7 +813,11 @@ fn blocked_grant_debit_does_not_block_other_shared_engine_calls_and_panics_fail_
             if let Some(tx) = self.entered_tx.lock().unwrap().take() {
                 tx.send(()).unwrap();
             }
-            self.release_rx.lock().unwrap().recv().unwrap()
+            self.release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(support::PATIENCE)
+                .unwrap()
         }
     }
 
@@ -914,6 +918,16 @@ fn blocked_grant_debit_does_not_block_other_shared_engine_calls_and_panics_fail_
                 release_rx: std::sync::Mutex::new(release_rx),
             })),
     );
+    #[cfg(unix)]
+    let accounting = {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        expiry_engine
+            .enable_local_accounting(dir.path(), true)
+            .unwrap();
+        dir
+    };
     let expiry_clock = tatarus_core::ManualClock::new(NOW);
     std::thread::scope(|scope| {
         let mut debit_req = f.refund_under(&cumulative_grant, &workflow);
@@ -927,6 +941,7 @@ fn blocked_grant_debit_does_not_block_other_shared_engine_calls_and_panics_fail_
         entered_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("call did not reach GrantCounter::debit");
+        assert!(expiry_engine.replace_engine(f.engine()).is_err());
         expiry_clock.set(
             NOW.plus(TEN_MINUTES)
                 .plus(std::time::Duration::from_millis(1)),
@@ -937,6 +952,27 @@ fn blocked_grant_debit_does_not_block_other_shared_engine_calls_and_panics_fail_
             RecordedOutcome::Deny
         );
     });
+
+    // Expiry releases both the budget and the detector slot, including
+    // the persisted reservation from before the external debit.
+    let assert_released = |engine: &SharedEngine| {
+        engine
+            .inspect(|e| {
+                assert_eq!(e.budgets().txn_call_count("payments", &f.txn), 0);
+                assert_eq!(e.behaviour().counters(&f.txn).map_or(0, |c| c.in_flight), 0);
+            })
+            .unwrap();
+    };
+    assert_released(&expiry_engine);
+    #[cfg(unix)]
+    {
+        drop(expiry_engine);
+        let restored = SharedEngine::new(f.engine());
+        restored
+            .enable_local_accounting(accounting.path(), false)
+            .unwrap();
+        assert_released(&restored);
+    }
 
     // If an external `GrantCounter::debit` panics while unlocked, `SharedEngine`
     // latches `EnginePoisoned` fail-closed for all subsequent calls.

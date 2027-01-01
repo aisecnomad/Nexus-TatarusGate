@@ -83,7 +83,7 @@ pub struct TxnRecord {
 /// A record an enforcement point could have written by `now` carries a time no later than
 /// `now` plus [`MAX_STATEMENT_SKEW`] and a call deadline at most [`MAX_INTENT_CALL_WINDOW`]
 /// after that, and would itself stay on record one call window past its deadline.
-pub(super) fn contradiction_kept_until(now: UnixMillis) -> UnixMillis {
+pub(crate) fn contradiction_kept_until(now: UnixMillis) -> UnixMillis {
     now.plus(MAX_STATEMENT_SKEW)
         .plus(MAX_INTENT_CALL_WINDOW)
         .plus(MAX_INTENT_CALL_WINDOW)
