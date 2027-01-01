@@ -53,14 +53,14 @@ resident key rather than a key file:
 ssh-keygen -t ed25519-sk -O resident -O verify-required
 ```
 
-The resulting public key has the `ssh-ed25519-sk` form; its private half never
-leaves the authenticator, and every signing operation requires the token and
-a touch (`verify-required` additionally asks for it during verification). The
-builder key may remain file-backed. Every `--custody hardware` check below
-refuses any reviewer key that is not `ssh-ed25519-sk`, so a rehearsal or a
-leaked key file cannot authorize a release. The default `--custody rehearsal`
-accepts the file-backed keys the offline drills use and records that fact in
-its result.
+The resulting public key has the OpenSSH `sk-ssh-ed25519@openssh.com` form; its
+private half never leaves the authenticator, and every signing operation
+requires the token and a touch (`verify-required` additionally asks for it
+during verification). The builder key may remain file-backed. Every
+`--custody hardware` check below refuses any reviewer key that is not
+`sk-ssh-ed25519@openssh.com`, so a rehearsal or a leaked key file cannot
+authorize a release. The default `--custody rehearsal` accepts the file-backed
+keys the offline drills use and records that fact in its result.
 
 Use a private executable temporary filesystem with room for the verifiers and
 the largest binary. The [SLSA verifier installer](../../tools/ci/fetch_slsa_verifier.sh)

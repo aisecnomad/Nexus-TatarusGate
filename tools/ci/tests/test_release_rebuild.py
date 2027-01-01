@@ -181,10 +181,20 @@ class SignatureKeyCustody(unittest.TestCase):
             self.check(hardware=True)
 
     def test_fido2_form_passes_the_shape_check_under_both_custodies(self):
-        # The body only has to be well shaped here; ssh-keygen still has to
-        # verify the real signature, which the drills in tools/traceability
-        # cover end to end.
-        key = b"ssh-ed25519-sk " + b"A" * 124 + b"=\n"
+        import base64
+        import struct
+
+        # Wire-valid OpenSSH sk-ssh-ed25519@openssh.com public key blob (74 bytes
+        # with default "ssh:" application string -> 100 base64 characters).
+        blob = (
+            struct.pack(">I", 26)
+            + b"sk-ssh-ed25519@openssh.com"
+            + struct.pack(">I", 32)
+            + bytes(range(32))
+            + struct.pack(">I", 4)
+            + b"ssh:"
+        )
+        key = b"sk-ssh-ed25519@openssh.com " + base64.b64encode(blob) + b" reviewer@example\n"
         self.pub.write_bytes(key)
         with self.assertRaisesRegex(ValueError, "independent signature"):
             self.check(hardware=False)
@@ -195,11 +205,14 @@ class SignatureKeyCustody(unittest.TestCase):
         for line in (
             b"ssh-ed25519 " + b"A" * 67 + b"\n",  # truncated body
             b"ecdsa-sha2-nistp256 " + b"A" * 80 + b"\n",
+            b"sk-ecdsa-sha2-nistp256@openssh.com " + b"A" * 140 + b"\n",
+            b"ssh-ed25519-sk " + b"A" * 99 + b"=\n",  # CLI flag name, not OpenSSH key type
             b"ssh-ed25519 " + b"A" * 68 + b" second@key\n" + b"ssh-ed25519 " + b"A" * 68 + b"\n",
             b"rebuild ssh-ed25519 " + b"A" * 68 + b"\n",  # allowed-signers line
-            b"ssh-ed25519-sk " + b"A" * 60 + b"\n",  # FIDO2 body too short
+            b"sk-ssh-ed25519@openssh.com " + b"A" * 60 + b"\n",  # FIDO2 body too short
+            b"sk-ssh-ed25519@openssh.com " + b"A" * 50 + b"=" + b"A" * 49 + b"\n",  # interior '='
         ):
-            with self.subTest(line=line[:24]):
+            with self.subTest(line=line[:36]):
                 self.pub.write_bytes(line)
                 with self.assertRaisesRegex(ValueError, "expected one trusted Ed25519"):
                     self.check(hardware=False)

@@ -97,25 +97,29 @@ def verify_detached(public_key, detached_signature, workspace, record, namespace
     """Verify one SSH signature and return the key without its optional comment.
 
     The trusted key is one dedicated Ed25519 key: either a file-backed
-    ``ssh-ed25519`` key, or the FIDO2 form ``ssh-ed25519-sk`` whose private
-    half an authenticator holds and never releases. With ``hardware`` only
-    the FIDO2 form is accepted, so a rehearsal cannot authorize a release
-    with a key that left a token. No allowed-signers syntax or CAs.
+    ``ssh-ed25519`` key, or the OpenSSH FIDO2 form
+    ``sk-ssh-ed25519@openssh.com`` (provisioned with ``ssh-keygen -t ed25519-sk``)
+    whose private half an authenticator holds and never releases. With
+    ``hardware`` only the FIDO2 form is accepted, so a rehearsal cannot
+    authorize a release with a key that left a token. No allowed-signers syntax
+    or CAs.
     """
     key, signature = workspace / "key", workspace / "signature"
     snapshot(public_key, key, 4096)
     snapshot(detached_signature, signature, 4096)
     # Accept one dedicated public key only. A file-backed Ed25519 public body
-    # is exactly 68 base64 characters; the FIDO2 body also carries the
-    # application string and flags, so it is longer and may end in '='.
+    # is 51 bytes (68 base64 characters); an OpenSSH FIDO2 Ed25519 public body
+    # (70 bytes + application string, >= 74 bytes for default "ssh:") is at
+    # least 100 base64 characters with RFC 4648 trailing '=' padding.
+    fido2_b64 = rb"(?:[A-Za-z0-9+/]{4}){24,149}(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)"
     match = re.fullmatch(
-        rb"(ssh-ed25519 [A-Za-z0-9+/]{68}|ssh-ed25519-sk [A-Za-z0-9+/=]{100,600})"
+        rb"(ssh-ed25519 [A-Za-z0-9+/]{68}|sk-ssh-ed25519@openssh\.com " + fido2_b64 + rb")"
         rb"(?: [ -~]*)?\n?",
         key.read_bytes(),
     )
     if not match:
         raise ValueError("expected one trusted Ed25519 signature key")
-    if hardware and not match[1].startswith(b"ssh-ed25519-sk "):
+    if hardware and not match[1].startswith(b"sk-ssh-ed25519@openssh.com "):
         raise ValueError("expected one hardware-held FIDO2 Ed25519 key")
     allowed = workspace / "allowed"
     allowed.write_bytes(b"rebuild " + match[1] + b"\n")
