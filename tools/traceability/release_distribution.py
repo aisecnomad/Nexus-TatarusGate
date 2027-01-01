@@ -198,13 +198,7 @@ def main() -> int:
             sub.add_argument("--environment", required=True)
         else:
             sub.add_argument("--review-sha256", required=True)
-            # Customer-side verification: `hardware` refuses a reviewer key
-            # that is not held by a FIDO2 authenticator, matching the
-            # maintainer-side `authorize --custody hardware`. The default
-            # `rehearsal` accepts the file-backed keys the offline drills use
-            # and says so in the `custody` field of the returned record.
-            sub.add_argument("--custody", choices=("rehearsal", "hardware"),
-                             default="rehearsal")
+        candidate.add_custody_argument(sub)
     try:
         sys.stdout.buffer.write(check(parser.parse_args()))
     except (OSError, ValueError) as error:

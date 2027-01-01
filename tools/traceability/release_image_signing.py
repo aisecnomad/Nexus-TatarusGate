@@ -291,8 +291,8 @@ def verify_signed_archives(
     return {
         "gate": "signed-container-distribution-only" if proofs is not None else "awaiting-distribution-review",
         "record_sha256": hashlib.sha256(record).hexdigest(),
-        "custody": "hardware" if hardware else "rehearsal",
         "multi_party_verified": proofs is not None,
+        "custody": ("hardware" if hardware else "rehearsal") if proofs is not None else None,
         "distribution": record_obj,
     }
 
@@ -313,18 +313,14 @@ def main(argv: list[str] | None = None) -> int:
         prepare.add_argument("--" + field, type=Path, required=True)
     for field in ("tag", "commit", "input-commit", "service-request-sha256"):
         prepare.add_argument("--" + field, required=True)
-    prepare.add_argument("--custody", choices=("rehearsal", "hardware"), default="rehearsal")
+    candidate.add_custody_argument(prepare)
 
     authorize_cmd = sub.add_parser("authorize")
     for field in ("images", "binaries", "trust", "output"):
         authorize_cmd.add_argument("--" + field, type=Path, required=True)
     for field in ("tag", "commit", "input-commit", "service-request-sha256", "request-sha256"):
         authorize_cmd.add_argument("--" + field, required=True)
-    # Release authorization: `hardware` refuses a reviewer key that is not
-    # held by a FIDO2 authenticator; the default `rehearsal` accepts the
-    # file-backed keys the offline drills use.
-    authorize_cmd.add_argument("--custody", choices=("rehearsal", "hardware"),
-                               default="rehearsal")
+    candidate.add_custody_argument(authorize_cmd)
 
     p_arch = sub.add_parser("verify-archive")
     p_arch.add_argument("--images", type=Path, required=True)
@@ -335,7 +331,7 @@ def main(argv: list[str] | None = None) -> int:
     p_arch.add_argument("--request", type=Path, required=True)
     p_arch.add_argument("--request-sha256", required=True)
     p_arch.add_argument("--proofs", type=Path)
-    p_arch.add_argument("--custody", choices=("rehearsal", "hardware"), default="rehearsal")
+    candidate.add_custody_argument(p_arch)
 
     args = parser.parse_args(argv)
     try:
