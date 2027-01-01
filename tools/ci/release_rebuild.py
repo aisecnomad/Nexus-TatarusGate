@@ -130,17 +130,17 @@ def trusted_ed25519(line, hardware):
     return algorithm + b" " + encoded
 
 
-def verify_detached(public_key, detached_signature, workspace, record, namespace,
+def verify_detached(trusted_pin, detached_signature, workspace, record, namespace,
                     hardware=False):
     """Verify an SSH signature against one independently provisioned Ed25519 pin.
 
     Hardware mode requires OpenSSH's security-key format. The provisioning
     ceremony must establish the authenticator's provenance separately.
     """
-    key, signature = workspace / "key", workspace / "signature"
-    snapshot(public_key, key, 4096)
+    pin_copy, signature = workspace / "verifier-pin", workspace / "signature"
+    snapshot(trusted_pin, pin_copy, 4096)
     snapshot(detached_signature, signature, 4096)
-    trusted = trusted_ed25519(key.read_bytes(), hardware)
+    trusted = trusted_ed25519(pin_copy.read_bytes(), hardware)
     allowed = workspace / "allowed"
     allowed.write_bytes(b"rebuild " + trusted + b"\n")
     run("independent signature or archive comparison", "ssh-keygen", "-Y", "verify",
