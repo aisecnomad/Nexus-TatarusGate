@@ -280,7 +280,9 @@ impl Authority {
         request: &ExchangeRequest,
         target: &ResourceUri,
     ) -> Result<Receipt, ProofError> {
-        let ExchangeCaller::GatewayWithProof { actor, proof, .. } = &request.caller else {
+        let (ExchangeCaller::GatewayWithProof { actor, proof, .. }
+        | ExchangeCaller::GatewayForEgressWithProof { actor, proof, .. }) = &request.caller
+        else {
             return Err(ProofError::Invalid);
         };
         let binding =

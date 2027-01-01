@@ -111,6 +111,20 @@ pub struct ActorBody {
     pub proof: Option<ProofBody>,
 }
 
+/// The egress forwarding gateway whose public X.509-SVID binds the minted token's
+/// `cnf` (`x5t#S256`) when a processing gateway authenticates to the Token Service
+/// with its own distinct workload identity rather than sharing Envoy's private key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressBody {
+    /// The egress gateway's SPIFFE ID. The chain must prove exactly this.
+    pub spiffe_id: SpiffeId,
+    /// The egress gateway's pod instance. The chain must prove exactly this.
+    pub pod_uid: PodUid,
+    /// The egress gateway's X.509-SVID chain, leaf first, each certificate DER encoded as standard base64.
+    pub certificate_chain: Vec<String>,
+}
+
 /// `POST /v1/token/exchange`: RFC 8693 token exchange, in JSON.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -141,6 +155,11 @@ pub struct ExchangeBody {
     /// The agent, when a forwarding gateway exchanges for it. Absent when the agent is the peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<ActorBody>,
+    /// Optional attested egress forwarding gateway whose public certificate binds `cnf`
+    /// (`x5t#S256`) without sharing its private key across pods. Permitted only alongside `actor`
+    /// from a registered forwarding gateway peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<EgressBody>,
 }
 
 impl std::fmt::Debug for ExchangeBody {
@@ -152,6 +171,7 @@ impl std::fmt::Debug for ExchangeBody {
             .field("scope", &self.scope)
             .field("operation", &self.operation)
             .field("actor", &self.actor)
+            .field("egress", &self.egress)
             .finish_non_exhaustive()
     }
 }

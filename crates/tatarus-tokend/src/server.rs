@@ -85,7 +85,7 @@ use crate::refusals::{RefusalLimiter, Verdict};
 use crate::replay::{Authority, MemoryReplayStore, Writer};
 use crate::revocation::RevocationSource;
 use crate::wire::{
-    ACCESS_TOKEN_TYPE, ActorBody, ConfirmationBody, EXCHANGE_PATH, ExchangeBody,
+    ACCESS_TOKEN_TYPE, ActorBody, ConfirmationBody, EXCHANGE_PATH, EgressBody, ExchangeBody,
     FEDERATED_ROOT_PATH, FederatedRootBody, FlowBody, HEALTH_PATH, HealthBody, KEYS_PATH, KeysBody,
     MAX_CHAIN_CERTIFICATES, MAX_REQUEST_BYTES, ProviderBody, RENEW_PATH, REQUEST_LIMITS, ROOT_PATH,
     RenewBody, RootBody, SessionBody, TOKEN_EXCHANGE_GRANT, TokenResponse,
@@ -832,11 +832,19 @@ impl TokenEndpoint {
                 Some(bytes)
             }
         };
-        let (caller, with_proof) = self.caller_of(peer, body.actor.as_ref(), self.clock.now())?;
+        let (caller, with_proof) = self.caller_of(
+            peer,
+            body.actor.as_ref(),
+            body.egress.as_ref(),
+            self.clock.now(),
+        )?;
         if self.require_gateway_intent
             && matches!(
                 caller,
-                ExchangeCaller::Gateway { .. } | ExchangeCaller::GatewayWithProof { .. }
+                ExchangeCaller::Gateway { .. }
+                    | ExchangeCaller::GatewayWithProof { .. }
+                    | ExchangeCaller::GatewayForEgress { .. }
+                    | ExchangeCaller::GatewayForEgressWithProof { .. }
             )
         {
             let Some(binding) = &body.operation else {
@@ -916,14 +924,20 @@ impl TokenEndpoint {
     }
 
     /// The caller of an exchange: the peer, or, where a forwarding gateway exchanges for an
-    /// agent, the agent its SVID chain proves. The flag says the exchange carries a proof.
+    /// agent, the agent its SVID chain proves (plus an optional attested egress gateway SVID
+    /// whose public certificate binds `cnf` without cross-pod private key sharing).
+    /// The flag says the exchange carries a proof.
     fn caller_of(
         &self,
         peer: &PeerIdentity,
         actor: Option<&ActorBody>,
+        egress: Option<&EgressBody>,
         now: UnixMillis,
     ) -> Result<(ExchangeCaller, bool), Failure> {
         let Some(actor) = actor else {
+            if egress.is_some() {
+                return Err(Failure::Malformed);
+            }
             return Ok((ExchangeCaller::Direct(peer.clone()), false));
         };
         if actor.certificate_chain.is_empty()
@@ -949,15 +963,44 @@ impl TokenEndpoint {
         // held as a `ForwardedActor`. That type is not accepted where a connection's peer is
         // (`ExchangeCaller::Direct`), so no body can make its sender into somebody else.
         let forwarded = proven.actor().clone();
-        match &actor.proof {
-            None => Ok((
+        let verified_egress = if let Some(egress) = egress {
+            if egress.certificate_chain.is_empty()
+                || egress.certificate_chain.len() > MAX_CHAIN_CERTIFICATES
+            {
+                return Err(Failure::Malformed);
+            }
+            let egress_chain: Vec<CertificateDer<'static>> = egress
+                .certificate_chain
+                .iter()
+                .map(|text| b64_decode_strict(text).map(CertificateDer::from))
+                .collect::<Result<_, _>>()
+                .map_err(|_| Failure::Malformed)?;
+            let proven_egress = self
+                .identity
+                .current()
+                .verify_forwarded_svid(&egress_chain, &egress.spiffe_id, &egress.pod_uid, now)
+                .map_err(|_| Failure::BadActor)?;
+            Some(proven_egress.actor().clone())
+        } else {
+            None
+        };
+        match (&actor.proof, verified_egress) {
+            (None, None) => Ok((
                 ExchangeCaller::Gateway {
                     peer: peer.clone(),
                     actor: forwarded,
                 },
                 false,
             )),
-            Some(proof) => {
+            (None, Some(egress)) => Ok((
+                ExchangeCaller::GatewayForEgress {
+                    peer: peer.clone(),
+                    egress,
+                    actor: forwarded,
+                },
+                false,
+            )),
+            (Some(proof), egress) => {
                 if self.replay.is_none() {
                     return Err(Failure::Mint(MintError::HighAssuranceRequiresFreshPop));
                 }
@@ -967,19 +1010,31 @@ impl TokenEndpoint {
                 if body.len() > MCP_REQUEST_MAX {
                     return Err(Failure::TooLarge);
                 }
-                Ok((
-                    ExchangeCaller::GatewayWithProof {
-                        peer: peer.clone(),
-                        actor: forwarded,
-                        proof: ForwardedProof {
-                            chain,
-                            compact_proof: proof.compact_proof.clone(),
-                            method,
-                            body,
+                let proof = ForwardedProof {
+                    chain,
+                    compact_proof: proof.compact_proof.clone(),
+                    method,
+                    body,
+                };
+                match egress {
+                    None => Ok((
+                        ExchangeCaller::GatewayWithProof {
+                            peer: peer.clone(),
+                            actor: forwarded,
+                            proof,
                         },
-                    },
-                    true,
-                ))
+                        true,
+                    )),
+                    Some(egress) => Ok((
+                        ExchangeCaller::GatewayForEgressWithProof {
+                            peer: peer.clone(),
+                            egress,
+                            actor: forwarded,
+                            proof,
+                        },
+                        true,
+                    )),
+                }
             }
         }
     }
