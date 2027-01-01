@@ -202,7 +202,8 @@ impl LiveVault {
              path \"transit/keys/finance\" { capabilities = [\"read\"] }\n\
              path \"database/creds/billing\" { capabilities = [\"read\"] }\n\
              path \"database/creds/globex\" { capabilities = [\"read\"] }\n\
-             path \"database/creds/nothing\" { capabilities = [\"read\"] }\n",
+             path \"database/creds/nothing\" { capabilities = [\"read\"] }\n\
+             path \"sys/leases/revoke\" { capabilities = [\"update\"] }\n",
         );
         if reports {
             policy.push_str("path \"database/creds/reports\" { capabilities = [\"read\"] }\n");
@@ -824,6 +825,60 @@ fn live_a_database_credential_ends_with_the_token_that_read_it() {
         started.elapsed()
     );
     assert!(!logs_in(&host, &port, &made[0], &reply.secret));
+}
+
+#[test]
+#[ignore = "needs TATARUS_VAULT_BIN, TATARUS_VAULT_POSTGRES_URL and psql"]
+fn live_gateway_policy_allows_revoking_an_undelivered_database_lease() {
+    let (url, host, port) = postgres();
+    let world = World::new();
+    let vault = LiveVault::start(&world);
+    vault.configure();
+    vault.configure_database(&url);
+    let before = vault_roles(&url);
+
+    let mut adapter = vault.adapter(&world, &gateway(), vec![billing()], manual());
+    adapter.probe(Duration::from_secs(5)).unwrap();
+
+    // A short deadline that expires while Vault is issuing a real PostgreSQL
+    // role causes the adapter to revoke the undelivered lease synchronously
+    // with its own token (requiring `update` on `sys/leases/revoke`).
+    let mut timed_out = false;
+    for micros in [100, 500, 1_000, 2_000, 5_000] {
+        match adapter.fetch_short_lived_credential(&reference(), Duration::from_micros(micros)) {
+            Err(VaultError::Timeout) => {
+                timed_out = true;
+                break;
+            }
+            Ok(reply) => {
+                let made: Vec<String> = vault_roles(&url)
+                    .into_iter()
+                    .filter(|role| !before.contains(role))
+                    .collect();
+                for role in made {
+                    assert!(logs_in(&host, &port, &role, &reply.secret));
+                }
+                vault.cli(&[
+                    "lease",
+                    "revoke",
+                    "-sync",
+                    "-prefix",
+                    "database/creds/billing",
+                ]);
+            }
+            Err(other) => panic!("unexpected vault error during timeout test: {other:?}"),
+        }
+    }
+    assert!(timed_out, "expected at least one short-deadline timeout");
+    // Allow the background cleanup request inside the adapter actor to finish.
+    let settle_by = Instant::now() + Duration::from_secs(5);
+    while vault_roles(&url).iter().any(|role| !before.contains(role)) {
+        assert!(
+            Instant::now() < settle_by,
+            "undelivered lease survived past synchronous revoke budget"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// A real server for the broker conformance suite (`IDN-114`): the billing
