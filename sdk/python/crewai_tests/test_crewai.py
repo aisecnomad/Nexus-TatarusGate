@@ -1,6 +1,7 @@
 """Real CrewAI Agent/Flow dispatch, using local model responses and Unix peers."""
 
 import asyncio
+import importlib
 import json
 import os
 import sys
@@ -25,6 +26,29 @@ from pydantic import PrivateAttr
 from tatarusgate_middleware import ProtocolError
 from tatarusgate_middleware.crewai import CrewAiMiddlewareStop, governed_crew
 from test_middleware_client import Daemon
+
+
+class ImageMathIsolationTests(unittest.TestCase):
+    """Pin the compensating control for GHSA-rr9w-vmjp-9cg9.
+
+    Pillow 13.0.0 has no fixed wheel. The suite exchanges text only, so the
+    vulnerable ImageMath modules must stay unimportable even after CrewAI and
+    its transitive imports have loaded.
+    """
+
+    def test_vulnerable_modules_cannot_be_imported(self):
+        for name in _IMAGE_MATH:
+            with self.subTest(module=name), self.assertRaises(ImportError):
+                importlib.import_module(name)
+
+    def test_from_import_is_denied(self):
+        with self.assertRaises(ImportError):
+            __import__("PIL", fromlist=["ImageMath"])
+
+    def test_no_real_imagemath_module_is_loaded(self):
+        for name in _IMAGE_MATH:
+            with self.subTest(module=name):
+                self.assertIsNone(sys.modules.get(name))
 
 
 class LocalModel(BaseLLM):
