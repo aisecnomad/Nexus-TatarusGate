@@ -8,7 +8,8 @@ and compares verdict, error class and canonical bytes:
   go      controller/internal/jcs (shipping), via its difffuzz test binary
   python  contracts/jcs/python oracle, imported in-process
 
-Cases come from two seeded generators, alternating deterministically:
+Fixed controls check the profile boundaries before the seeded cases.
+The two seeded generators alternate deterministically:
 structure-aware generation biased to the profile edges (number band
 boundaries and spellings, mantissas past the 800 digits Go's
 strconv.ParseFloat reads correctly, duplicate/escaped/astral keys,
@@ -20,7 +21,8 @@ Campaign mode (release):  --seconds 3600           (batches until the
 deadline; the seed advances per batch and is printed, so any mismatch
 reproduces with --seed/--cases alone)
 
-Every mismatch prints the seed, case index, input as base64, each
+A control mismatch prints the case name, input digest and implementations.
+A seeded mismatch prints the seed, case index, input as base64, each
 implementation's result, and a corpus-regression NDJSON line ready to
 review and append to contracts/jcs/corpus/corpus.ndjson (expectations
 from the Python oracle; a human confirms which side is right before it
@@ -46,6 +48,8 @@ ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent / "python"))
 
 from canon import CanonError, canonicalize  # noqa: E402
+
+Result = tuple[str, str | None, bytes | None]
 
 DEFAULT_SEED = 20261217
 DEFAULT_CASES = 10_000
@@ -89,14 +93,14 @@ def python_error_class(message: str) -> str:
     return "syntax"
 
 
-def run_python(raw: bytes) -> tuple[str, str | None, bytes | None]:
+def run_python(raw: bytes) -> Result:
     try:
         return ("accept", None, canonicalize(raw))
     except CanonError as err:
         return ("refuse", python_error_class(str(err)), None)
 
 
-def run_helper(argv: list[str], cases: list[bytes]) -> list[tuple[str, str | None, bytes | None]]:
+def run_helper(argv: list[str], cases: list[bytes]) -> list[Result]:
     """One batch through a helper speaking the line protocol.
 
     JCS_DIFFFUZZ_HELPER selects the Go test-binary entry point. The Rust
@@ -341,14 +345,62 @@ def corpus_line(seed: int, index: int, mode: str, raw: bytes,
     return json.dumps(line, sort_keys=True, separators=(",", ":"))
 
 
-def run_batch(seed: int, cases: list[tuple[str, bytes]],
-              rust_bin: str, go_bin: str, offset: int = 0) -> int:
-    raws = [raw for _, raw in cases]
-    results = {
+def profile_controls() -> list[tuple[str, bytes, bytes | str]]:
+    """Expected canonical bytes on acceptance, or the required refusal class.
+
+    Build these outside the random stream so a seed always replays the same
+    mutations. The 4 KiB seed limit excludes the object-count boundaries.
+    """
+    # Array + 66,666 * (object + member name + value) = 199,999 nodes.
+    # Keep even the escaped form under the independent 1 MiB input cap.
+    escaped = b"[" + br'{"\u0061":-0},' * 66_666
+    canonical = b"[" + b'{"a":0},' * 66_666
+
+    # At depth 64, a supplementary character sorts before U+E000 by
+    # UTF-16 code units. State the bytes independently of all three parsers.
+    left, right = b"[" * 63, b"]" * 63
+    raw = left + br'{"\ue000":-0,"\ud800\udc00":9007199254740991}' + right
+    ordered = left + '{"\U00010000":9007199254740991,"\ue000":0}'.encode() + right
+    return [
+        ("nodes-200000", escaped + b"0]", canonical + b"0]"),
+        ("nodes-200001", escaped + b"0,0]", "node-cap"),
+        ("object-keys-265", canonical + b'{"a":0}]', "node-cap"),
+        ("unicode-order-depth-64", raw, ordered),
+        ("canonical-depth-64", ordered, ordered),
+        ("unicode-order-depth-65", b"[" + raw + b"]", "depth"),
+        ("duplicate-at-depth-64", left + br'{"a":0,"\u0061":1}' + right, "duplicate-key"),
+        ("unsafe-at-depth-64", left + b'{"a":9007199254740992}' + right, "unsafe-number"),
+    ]
+
+
+def evaluate(raws: list[bytes], rust_bin: str, go_bin: str) -> dict[str, list[Result]]:
+    return {
         "rust": run_helper([rust_bin], raws),
         "go": run_helper([go_bin], raws),
         "python": [run_python(raw) for raw in raws],
     }
+
+
+def check_controls(rust_bin: str, go_bin: str) -> int:
+    controls = profile_controls()
+    results = evaluate([raw for _, raw, _ in controls], rust_bin, go_bin)
+    mismatches = 0
+    for i, (name, raw, expected) in enumerate(controls):
+        want = (("accept", None, expected) if isinstance(expected, bytes)
+                else ("refuse", expected, None))
+        wrong = [impl for impl, rows in results.items() if rows[i] != want]
+        if wrong:
+            mismatches += 1
+            # Keep logs bounded for the large generated documents.
+            print(f"CONTROL MISMATCH {name} implementations={','.join(wrong)} "
+                  f"input_sha256={hashlib.sha256(raw).hexdigest()}")
+    print(f"JCS profile controls: {len(controls)} cases, {mismatches} mismatches")
+    return mismatches
+
+
+def run_batch(seed: int, cases: list[tuple[str, bytes]],
+              rust_bin: str, go_bin: str, offset: int = 0) -> int:
+    results = evaluate([raw for _, raw in cases], rust_bin, go_bin)
     mismatches = 0
     for i, (mode, raw) in enumerate(cases):
         per_impl = {name: res[i] for name, res in results.items()}
@@ -393,6 +445,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     try:
+        if check_controls(args.rust_bin, args.go_bin):
+            return 1
         seeds = load_seeds(args.corpus)
         started = time.monotonic()
         total = mismatches = 0
