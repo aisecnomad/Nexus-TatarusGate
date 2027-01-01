@@ -31,13 +31,21 @@ class PublishedStatements(unittest.TestCase):
         self.assertIn("default of 2 hops", row)
         self.assertIn("ceiling of 3", row)
 
-    def test_release_scope_is_visible_before_the_design_target(self):
+    def test_enforcement_boundary_follows_release_1a(self):
         readme = read("README.md")
         headline = readme.split("## The Why", 1)[0]
         self.assertIn("A deterministic MCP gateway for tool calls routed through Envoy.", headline)
+        self.assertIn("[Enforcement boundary](#enforcement-boundary)", headline)
         self.assertIn("default-deny egress", headline)
         self.assertIn("Only the connector should hold the backend credential", headline)
         self.assertIn("Authorization does not screen", headline)
+        self.assertEqual(readme.count("\n## Enforcement boundary\n"), 1)
+        before, boundary = readme.split("\n## Enforcement boundary\n")
+        self.assertIn("\n## Release 1a\n", before)
+        self.assertNotIn("\n## ", boundary)
+        self.assertIn("default-deny egress", boundary)
+        self.assertIn("Only the connector should hold the backend credential", boundary)
+        self.assertIn("Authorization does not screen", boundary)
         for relative in ("README.md", "docs/background.md"):
             body = read(relative)
             self.assertNotIn("## Proposed editions", body)
