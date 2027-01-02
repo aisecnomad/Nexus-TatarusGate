@@ -1,5 +1,7 @@
 """Exercise installation through the signed-distribution test double, without network access."""
 
+import contextlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -77,6 +79,16 @@ class InstallTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "signed digest"):
             installer.publish(self.bom, self.dest / "tatarusctl", "0" * 64)
         self.assertEqual(list(self.dest.iterdir()), [])
+
+    def test_a_refusal_of_the_verifier_is_shown_as_printable_lines_only(self):
+        refusal = installer.signed.Refused("x\r\x1b[2K\nVerified tatarusctl")
+        err = io.StringIO()
+        with patch.object(installer.subprocess, "run"), patch.object(installer.signed, "Cosign"), \
+                patch.object(installer, "install", side_effect=refusal), contextlib.redirect_stderr(err):
+            self.assertEqual(installer.main(["--run", fixtures.RUN, "--commit", fixtures.COMMIT,
+                                             "--directory", str(self.dest)]), 1)
+        self.assertRegex(err.getvalue(), r"\A(?:Evaluation install refused: [ -~]+\n)+\Z")
+        self.assertIn(r"\x1b[2K", err.getvalue())
 
     def test_no_network_before_validating_identity(self):
         with patch.object(installer.subprocess, "run") as run:

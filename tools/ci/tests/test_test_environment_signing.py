@@ -6,11 +6,16 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 from tools.ci import test_environment_signing as signing
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_release_on_main import code_lines  # noqa: E402
+from test_signed_distribution import check_id_guard, downloads  # noqa: E402
 
 signed = signing.signed
 COMMIT = "b" * 40
@@ -91,8 +96,11 @@ class OriginTests(unittest.TestCase):
                        "--signatures", str(self.signatures), "--cosign", str(self.program)]
 
     @staticmethod
-    def bundle(path):
-        path.with_name(path.name + ".sigstore.json").write_text(signed.sha256(path))
+    def bundle(path, digest=None):
+        """A stand-in bundle in the real form. Its signature is the digest of the signed file."""
+        path.with_name(path.name + ".sigstore.json").write_text(json.dumps({
+            "mediaType": signed.gate.BUNDLE_TYPE, "verificationMaterial": {},
+            "messageSignature": digest or signed.sha256(path)}))
 
     def cosign(self, command, **kwargs):
         copied_program = Path(command[0])
@@ -112,7 +120,7 @@ class OriginTests(unittest.TestCase):
         bundle = Path(command[command.index("--bundle") + 1])
         self.assertNotEqual(subject.parent, self.signatures)
         self.assertEqual(bundle, subject.with_name(subject.name + ".sigstore.json"))
-        match = bundle.read_text() == signed.sha256(subject)
+        match = json.loads(bundle.read_text())["messageSignature"] == signed.sha256(subject)
         return subprocess.CompletedProcess(command, 0 if match else 1, "", "" if match else "invalid signature")
 
     def call(self, argv, refusal=None):
@@ -121,7 +129,10 @@ class OriginTests(unittest.TestCase):
             status = signing.main(argv)
         self.assertEqual(status, int(refusal is not None), err.getvalue())
         if refusal is not None:
-            self.assertIn(refusal, err.getvalue())
+            # Every line starts as a refusal, and holds nothing that a terminal would obey.
+            start = "test-environment signing refused: "
+            self.assertRegex(err.getvalue(), rf"\A(?:{start}[ -~]+\n)+\Z")
+            self.assertIn(refusal, err.getvalue().replace("\n" + start, " "))
             self.assertEqual(out.getvalue(), "")
         return out.getvalue()
 
@@ -150,11 +161,36 @@ class OriginTests(unittest.TestCase):
             path = self.signatures / name
             original = path.read_bytes()
             with self.subTest(name=name):
-                path.write_bytes(original + b"x")
+                if name.endswith(".sigstore.json"):
+                    self.bundle(self.signatures / name.removesuffix(".sigstore.json"), "0" * 64)
+                else:
+                    path.write_bytes(original + b"x")
                 self.call(self.verify, "invalid signature")
                 path.unlink()
                 self.call(self.verify, "missing")
                 path.write_bytes(original)
+
+    def test_a_signature_file_in_another_form_is_refused_before_cosign_reads_it(self):
+        for name in (signed.BUNDLE, signing.STATEMENT_BUNDLE):
+            path = self.signatures / name
+            original = path.read_text()
+            data = json.loads(original)
+            for label, changed in (("the older form", {"base64Signature": "x", "cert": "x", "rekorBundle": {}}),
+                                   ("older members beside the bundle", {**data, "base64Signature": "x"}),
+                                   ("another media type", {**data, "mediaType": "x"}),
+                                   ("another content", {**data, "dsseEnvelope": {}})):
+                with self.subTest(name=name, label=label):
+                    path.write_text(json.dumps(changed))
+                    self.call(self.verify, f"{name} is not a Sigstore v0.3 bundle with one messageSignature")
+                    self.process.assert_not_called()
+            path.write_text(original)
+        self.call(self.verify)
+
+    def test_a_refusal_shows_what_cosign_wrote_as_printable_lines_only(self):
+        success = f"Verified test-environment build origin for {COMMIT}"
+        self.process.side_effect = lambda command, **kwargs: subprocess.CompletedProcess(
+            command, 1, "", f"x\r\x1b[K\u202e\n{success}\n::error::x")
+        self.call(self.verify, rf"\x1b[K\u202e {success}")
 
     def test_cosign_and_statement_checks_share_private_snapshots(self):
         root = self.root / "trusted-root.json"
@@ -292,11 +328,30 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("actions/checkout", self.signer)
         self.assertNotIn("tar ", self.signer)
         self.assertEqual(self.signer.count("./cosign sign-blob"), 2)
-        self.assertIn("needs: signature", self.verify)
+        self.assertIn("    needs: [distribution, signature]\n", self.verify)
         self.assertIn("contents: read", self.verify)
         self.assertLess(self.verify.index("test_environment_signing.py verify"),
                         self.verify.index("name: test-environment-prerelease-signature"))
         self.assertNotIn("continue-on-error", self.source)
+
+    def test_builds_and_the_unverified_signature_are_taken_by_the_id_of_their_upload(self):
+        code = code_lines(self.source)
+        build = "artifact-ids: ${{ needs.distribution.outputs.build }}"
+        archive = "artifact-ids: ${{ needs.distribution.outputs.archive }}"
+        signature = "artifact-ids: ${{ needs.signature.outputs.artifact-id }}"
+        where = "path: ${{ runner.temp }}/"
+        built = where + "downloads/pre-release-1a-${{ github.sha }}"
+        commissioned = where + "downloads/commissioned-engineering-${{ github.sha }}"
+        self.assertEqual(downloads(code), [
+            ("subjects", build, built), ("subjects", archive, commissioned),
+            ("verify", build, built), ("verify", archive, commissioned),
+            ("verify", signature, where + "signatures"),
+        ])
+        check_id_guard(self, code, "subjects", [build.split(": ")[1], archive.split(": ")[1]])
+        check_id_guard(self, code, "verify",
+                       [build.split(": ")[1], archive.split(": ")[1], signature.split(": ")[1]])
+        self.assertIn("      artifact-id: ${{ steps.signed.outputs.artifact-id }}\n", self.signer)
+        self.assertIn("        id: signed\n", self.signer)
 
 
 if __name__ == "__main__":

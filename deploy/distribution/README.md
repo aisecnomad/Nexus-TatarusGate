@@ -1,6 +1,6 @@
 # Pre-Release 1a engineering distribution
 
-Version `0.1.0-pre.1a.1` builds for Linux amd64. The Actions job retains an unsigned engineering bundle for its exact Git revision with SHA-256 checksums, the OCI manifest digest, Cargo dependency notices, and build metadata. GitHub separately hosts the native single-host evaluation packages with disposable test signatures. Protected production publication and independent qualification have separate evidence requirements. [Engineering workflow](../../.github/workflows/engineering-distribution.yml) · [Single-host evaluation downloads](https://github.com/aisecnomad/Nexus-TatarusGate/releases/tag/v0.1.0-pre.1a.2) · [Release verification](../../docs/how-to/verify-release-distribution.md) · [Results by contract claim](../../docs/how-to/pre-release-1a-claims.md)
+Version `0.1.0-pre.1a.1` builds for Linux amd64. The Actions job retains an engineering bundle for its exact Git revision with SHA-256 checksums, the OCI manifest digest, Cargo dependency notices, and build metadata. The bundle is unsigned unless a signing workflow signed it ([check a signature](../../docs/how-to/verify-pre-release-1a.md)). GitHub separately hosts the native single-host evaluation packages with disposable test signatures. Protected production publication and independent qualification have separate evidence requirements. [Engineering workflow](../../.github/workflows/engineering-distribution.yml) · [Single-host evaluation downloads](https://github.com/aisecnomad/Nexus-TatarusGate/releases/tag/v0.1.0-pre.1a.2) · [Release verification](../../docs/how-to/verify-release-distribution.md) · [Results by contract claim](../../docs/how-to/pre-release-1a-claims.md)
 
 | Download | Contents |
 | --- | --- |
@@ -56,7 +56,7 @@ tar -xzf nexus-tatarusgate-0.1.0-pre.1a.1-linux-amd64.tar.gz
 
 ## Use the image and chart
 
-Docker can load the local archive for inspection and a CLI smoke check. The repository name is an import reference for an unsigned, unpublished image. The engineering build does not push it to `ghcr.io`.
+Docker can load the local archive for inspection and a CLI smoke check. The repository name is an import reference for an unpublished image with no image signature of its own. The engineering build does not push it to `ghcr.io`.
 
 ```sh
 docker load --input tatarusgate-0.1.0-pre.1a.1-linux-amd64.oci.tar

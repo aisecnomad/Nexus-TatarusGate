@@ -27,6 +27,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
@@ -359,13 +360,32 @@ class Cosign:
                     "--type", "slsaprovenance02", "--digest", digest, "--digestAlg", "sha256")
 
 
+def check_bundle(name: str, data: bytes, content: str) -> None:
+    """Accept only a Sigstore v0.3 bundle, the form that cosign and the generator write.
+
+    Cosign reads any other file in its older form, by other member names, and check_statement would
+    read a bare envelope. One file could then show cosign a genuine statement and the check an
+    invented one."""
+    try:
+        bundle = _strict_json(data)
+    except (ValueError, RecursionError) as error:
+        raise Refused(f"{name} is not JSON: {error}") from error
+    if (not isinstance(bundle, dict) or bundle.keys() != {"mediaType", "verificationMaterial", content}
+            or bundle["mediaType"] != gate.BUNDLE_TYPE):
+        raise Refused(f"{name} is not a Sigstore v0.3 bundle with one {content}")
+
+
 def private_copies(signatures: Path, home: Path) -> dict[str, Path]:
     """Every reader sees the same bytes, whatever happens to the download meanwhile."""
     copies = {}
-    for name, limit in ((SUMS, MAX_SUMS_BYTES), (BUNDLE, gate.MAX_ENVELOPE_BYTES),
-                        (PROVENANCE, gate.MAX_ENVELOPE_BYTES)):
+    for name, limit, content in ((SUMS, MAX_SUMS_BYTES, None),
+                                 (BUNDLE, gate.MAX_ENVELOPE_BYTES, "messageSignature"),
+                                 (PROVENANCE, gate.MAX_ENVELOPE_BYTES, "dsseEnvelope")):
+        data = bounded(signatures / name, limit)
+        if content:
+            check_bundle(name, data, content)
         copies[name] = home / name
-        copies[name].write_bytes(bounded(signatures / name, limit))
+        copies[name].write_bytes(data)
     return copies
 
 
@@ -429,6 +449,18 @@ def drill(cosign: Cosign, expected: Expected, signatures: Path) -> list[str]:
     return [name for name, _, _ in cases]
 
 
+def refusal(error: BaseException, start: str = "signed distribution refused: ") -> str:
+    """The reason, for a terminal or a log. It can quote the download and cosign. Every line starts
+    as a refusal and holds printable ASCII only, so that no line moves the cursor, passes for
+    another result or reads as a command to the runner."""
+    lines: list[str] = []
+    for line in str(error).splitlines():
+        shown = "".join(c if " " <= c <= "~" else ascii(c)[1:-1] for c in line)
+        # A line fits 80 columns or is one word: no sentence starts where a terminal wraps it.
+        lines += textwrap.wrap(shown, 79 - len(start), break_long_words=False, break_on_hyphens=False)
+    return "\n".join(start + line for line in lines or ["no reason given"])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="action", required=True)
@@ -461,8 +493,8 @@ def main() -> int:
             else:
                 for name in drill(cosign, expected, args.signatures):
                     print(f"refused as expected: {name}")
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"signed distribution refused: {error}", file=sys.stderr)
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
+        print(refusal(error), file=sys.stderr)
         return 1
     return 0
 

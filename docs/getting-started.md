@@ -1,6 +1,6 @@
 # Getting started
 
-**Pre-Release 1a** supports local source builds and three unsigned Linux amd64 distributions. Choose one of the checks below. Each runs independently from the repository root. The [release contract](release-contract.md) describes what still needs to be demonstrated on a deployment.
+**Pre-Release 1a** supports local source builds and three Linux amd64 distributions, which are unsigned unless a signing workflow signed them ([check a signature](how-to/verify-pre-release-1a.md)). Choose one of the checks below. Each runs independently from the repository root. The [release contract](release-contract.md) describes what still needs to be demonstrated on a deployment.
 
 | Goal | What you need |
 | --- | --- |

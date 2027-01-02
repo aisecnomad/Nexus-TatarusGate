@@ -165,6 +165,20 @@ until the first stable release.
 - `known_limits.py` refuses a row number used twice in one section of the known
   limits. Before, two changes could each take the next free number, and a merge
   that kept both rows passed.
+- The verifiers of an engineering build refuse a Sigstore file that is not a
+  v0.3 bundle. Before, one crafted provenance file could show cosign a genuine
+  signed statement, by the member names of the older form, and show the Python
+  check an invented statement that it accepted.
+- Those verifiers and the evaluation installer print a refusal as lines of
+  printable ASCII, each starting as a refusal. Before, text from the download
+  or from cosign could move the cursor or print a line that read as success.
+- Both signing workflows take the two uploads of the build and the unverified
+  signature by the ID of the upload, not by name. The rehearsal takes the
+  per-service build the same way. The provenance is still taken by name and is
+  now downloaded first, so that it cannot replace a file taken by ID.
+- The getting started, deployment, known limits and engineering distribution
+  pages no longer say that no build is signed. Limit REL-3 records what the
+  engineering signature does not show.
 - The gateway now accepts complete, single-page `tools/list` responses with
   `resultType`, `ttlMs`, `cacheScope` and `_meta` as defined by the 2026-07-28
   revision. Previously it rejected this response shape from the MCP Python SDK.
