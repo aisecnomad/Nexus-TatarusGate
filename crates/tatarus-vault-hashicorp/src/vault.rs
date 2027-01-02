@@ -60,7 +60,8 @@
 //! A login that Vault refuses while a read waits on it ends the read at
 //! once, as not found. A refusal that is ready for the caller is given even
 //! after the deadline: it is Vault's word on the secret, not a measurement
-//! of time. Only a credential that is ready too late is a timeout.
+//! of time. Only a credential that is ready too late is a timeout, and the
+//! lease it names is revoked rather than left live.
 //!
 //! # What is released
 //!
@@ -80,6 +81,14 @@
 //! is therefore no later than the end of the credential. The broker refuses
 //! a lease longer than its ceiling, five minutes unless it was configured
 //! lower.
+//!
+//! A lease the caller does not accept is revoked (`PUT /v1/sys/leases/revoke`
+//! with `sync`): the answer was late, the caller had stopped waiting, or the
+//! lease had already ended at handoff. The worker keeps reading for a short
+//! drain after the caller stops, so a lease issued in that window is revoked
+//! by the worker itself and a full read queue cannot drop the revoke. A
+//! response later than the drain is not read. A lease the caller accepts is
+//! not revoked here. It lives until the role's TTL (known limit `VH5`).
 //!
 //! # What a failure is
 //!
@@ -118,7 +127,8 @@ use zeroize::Zeroizing;
 
 use crate::config::{ConfigError, HashiCorpConfig, LoginRequest, Secret, Table, validate};
 use crate::reply::{
-    Lease, Login, MAX_REPLY_BYTES, Mount, forbidden, read_lease, read_login, read_mount,
+    Lease, Login, MAX_REPLY_BYTES, Mount, RejectedLease, forbidden, lease_id_is_revocable,
+    read_lease_or_reject, read_login, read_mount,
 };
 
 /// The longest a [probe](HashiCorpVault::probe) may take.
@@ -157,11 +167,45 @@ pub enum HashiCorpError {
     Worker(#[source] std::io::Error),
 }
 
+/// How long a best-effort revoke of an undelivered lease may take.
+const REVOKE_BUDGET: Duration = Duration::from_millis(200);
+/// How long the worker keeps reading a secret after the caller has stopped
+/// waiting, so a lease Vault issues in that window is seen and revoked.
+/// A response later than this is not read, and its lease cannot be revoked.
+const LATE_ANSWER_DRAIN: Duration = Duration::from_millis(500);
+/// How long the worker waits for the caller to accept a lease it was handed.
+/// The caller accepts or drops before `fetch` returns; this only bounds a
+/// caller that holds the lease and does neither.
+const KEEP_BUDGET: Duration = Duration::from_secs(2);
+/// Vault's synchronous lease revoke.
+const REVOKE_PATH: &str = "/v1/sys/leases/revoke";
+
+/// A lease offered to the caller. Sending on `keep` accepts it. Dropping
+/// `keep` tells the worker to revoke it.
+struct Handed {
+    lease: Lease,
+    keep: oneshot::Sender<()>,
+}
+
+/// Close atomically with respect to the caller's send. A successful send
+/// must keep the lease even if it raced with the worker's timeout.
+fn close_handoff(mut kept: oneshot::Receiver<()>) -> bool {
+    kept.close();
+    kept.try_recv().is_ok()
+}
+
+async fn accepted(mut kept: oneshot::Receiver<()>) -> bool {
+    match tokio::time::timeout(KEEP_BUDGET, &mut kept).await {
+        Ok(result) => result.is_ok(),
+        Err(_) => close_handoff(kept),
+    }
+}
+
 enum Job {
     Read {
         secret: Arc<Secret>,
         deadline: Instant,
-        reply: SyncSender<Result<Lease, VaultError>>,
+        reply: SyncSender<Result<Handed, VaultError>>,
     },
     Login {
         deadline: Instant,
@@ -430,6 +474,35 @@ fn wait_for<T>(
     }
 }
 
+/// A leased credential the caller either may use, or must not.
+enum LeaseWait {
+    Ready(Handed),
+    /// The answer arrived after the deadline. Dropping it revokes the lease.
+    Late(Handed),
+    Failed(VaultError),
+}
+
+fn wait_for_lease(
+    answer: &mpsc::Receiver<Result<Handed, VaultError>>,
+    deadline: Instant,
+    closed: VaultError,
+) -> LeaseWait {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let result = answer.recv_timeout(remaining);
+    let late = Instant::now() >= deadline;
+    match result {
+        Ok(Err(refusal @ (VaultError::SecretNotFound | VaultError::NonCompliantCredential(_)))) => {
+            LeaseWait::Failed(refusal)
+        }
+        Ok(Ok(handed)) if late => LeaseWait::Late(handed),
+        Ok(Err(_)) if late => LeaseWait::Failed(VaultError::Timeout),
+        Ok(Ok(handed)) => LeaseWait::Ready(handed),
+        Ok(Err(error)) => LeaseWait::Failed(error),
+        Err(RecvTimeoutError::Timeout) => LeaseWait::Failed(VaultError::Timeout),
+        Err(RecvTimeoutError::Disconnected) => LeaseWait::Failed(closed),
+    }
+}
+
 impl ExternalVaultPort for HashiCorpVault {
     fn fetch_short_lived_credential(
         &mut self,
@@ -442,8 +515,16 @@ impl ExternalVaultPort for HashiCorpVault {
                 .get(secret_ref)
                 .ok_or(VaultError::SecretNotFound)?,
         );
-        let result = self.fetch(&secret, deadline, started);
-        self.refusals.at_handoff(&secret.request_path, result)
+        let (reply, keep) = self
+            .refusals
+            .at_handoff(&secret.request_path, self.fetch(&secret, deadline, started))?;
+        // Accept only once `at_handoff` confirms no background refusal settled
+        // meanwhile. A worker that already closed `kept` revokes the lease,
+        // and this read must not release it.
+        if keep.send(()).is_err() {
+            return Err(VaultError::Timeout);
+        }
+        Ok(reply)
     }
 }
 
@@ -453,7 +534,7 @@ impl HashiCorpVault {
         secret: &Arc<Secret>,
         deadline: Duration,
         started: std::time::Instant,
-    ) -> Result<RawVaultReply, VaultError> {
+    ) -> Result<(RawVaultReply, oneshot::Sender<()>), VaultError> {
         // The caller's deadline, and never more than the broker's own.
         let timeout = deadline.min(VAULT_DEADLINE);
         if timeout.is_zero() {
@@ -475,25 +556,47 @@ impl HashiCorpVault {
             until,
             self.without_worker(),
         )?;
+        let handed = match wait_for_lease(&answer, until, self.without_worker()) {
+            LeaseWait::Ready(handed) => handed,
+            LeaseWait::Late(handed) => {
+                drop(handed);
+                return Err(VaultError::Timeout);
+            }
+            LeaseWait::Failed(error) => return Err(error),
+        };
+        let Handed { lease, keep } = handed;
         let Lease {
             mut value,
             duration,
-        } = wait_for(&answer, until, self.without_worker())?;
+            id,
+        } = lease;
+        // The worker holds the id it will revoke unless `keep` is signalled.
+        drop(id);
         let now = self.clock.now();
         let elapsed = started.elapsed();
         if elapsed >= timeout {
+            drop(keep);
             return Err(VaultError::Timeout);
         }
-        let expires_at = expiry_at_handoff(asked_at, duration, now, elapsed)?;
-        Ok(RawVaultReply {
-            header_name: secret.header_name.clone(),
-            header_prefix: secret.header_prefix.clone(),
-            // Moved, not copied: the reply zeroizes it when it is dropped.
-            secret: std::mem::take(&mut *value),
-            kind: secret.kind,
-            expires_at,
-            elapsed,
-        })
+        let expires_at = match expiry_at_handoff(asked_at, duration, now, elapsed) {
+            Ok(expires_at) => expires_at,
+            Err(error) => {
+                drop(keep);
+                return Err(error);
+            }
+        };
+        Ok((
+            RawVaultReply {
+                header_name: secret.header_name.clone(),
+                header_prefix: secret.header_prefix.clone(),
+                // Moved, not copied: the reply zeroizes it when it is dropped.
+                secret: std::mem::take(&mut *value),
+                kind: secret.kind,
+                expires_at,
+                elapsed,
+            },
+            keep,
+        ))
     }
 }
 
@@ -577,15 +680,27 @@ fn is_outage(status: StatusCode) -> bool {
 enum Refusal {
     /// `403`: the token is not valid, or its policy does not allow the path.
     Forbidden,
+    /// Vault answered, but the credential failed validation.
+    Rejected(RejectedLease),
     /// Anything else.
     Error(VaultError),
 }
 
-impl Refusal {
-    const fn into_error(self) -> VaultError {
-        match self {
-            Self::Forbidden => VaultError::SecretNotFound,
-            Self::Error(error) => error,
+impl From<VaultError> for RejectedLease {
+    fn from(error: VaultError) -> Self {
+        Self {
+            error,
+            lease_id: None,
+        }
+    }
+}
+
+impl From<Refusal> for RejectedLease {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Forbidden => VaultError::SecretNotFound.into(),
+            Refusal::Rejected(rejected) => rejected,
+            Refusal::Error(error) => error.into(),
         }
     }
 }
@@ -704,6 +819,36 @@ impl Link {
         }
     }
 
+    /// `PUT /v1/sys/leases/revoke` with `sync` so Vault finishes the revoke
+    /// before it answers. A non-success is ignored by the caller.
+    async fn revoke(
+        &self,
+        token: &Zeroizing<String>,
+        lease_id: &str,
+        deadline: Instant,
+    ) -> Result<(), Refusal> {
+        if !lease_id_is_revocable(lease_id) {
+            return Err(Refusal::Error(unusable()));
+        }
+        let mut header =
+            HeaderValue::from_str(token.as_str()).map_err(|_| Refusal::Error(unusable()))?;
+        header.set_sensitive(true);
+        let body = format!(r#"{{"lease_id":"{lease_id}","sync":true}}"#);
+        let request = Request::builder()
+            .method(Method::PUT)
+            .uri(REVOKE_PATH)
+            .header(TOKEN_HEADER, header)
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|_| Refusal::Error(VaultError::SecretNotFound))?;
+        let response = self.send(request, deadline).await.map_err(Refusal::Error)?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(Refusal::Error(failure_of_status(response.status())))
+        }
+    }
+
     /// What is mounted at `secret`'s path, asked with `token`.
     async fn mount(
         &self,
@@ -808,6 +953,10 @@ impl Token {
         self.usable_until.is_none_or(|until| now < until)
     }
 
+    fn not_expired(&self, now: Instant) -> bool {
+        self.expires_at.is_none_or(|expires_at| now < expires_at)
+    }
+
     /// The longest a lease read now with this token can last.
     fn life_left(&self, now: Instant) -> Option<Duration> {
         self.expires_at
@@ -886,14 +1035,31 @@ impl Worker {
     }
 
     async fn run(&mut self, job: Job) {
-        // The caller may have stopped waiting. Its answer was a timeout, and
-        // this one is dropped.
+        // The caller may have stopped waiting. A lease it does not accept is revoked.
         match job {
             Job::Read {
                 secret,
                 deadline,
                 reply,
-            } => drop(reply.try_send(self.read(&secret, deadline).await)),
+            } => match self.read(&secret, deadline).await {
+                Ok(lease) => {
+                    let id = lease.id.clone();
+                    let (keep, kept) = oneshot::channel();
+                    if reply.try_send(Ok(Handed { lease, keep })).is_err() || !accepted(kept).await
+                    {
+                        self.revoke_undelivered(id).await;
+                    }
+                }
+                Err(RejectedLease { error, lease_id }) => {
+                    // A slow cleanup must not turn an authoritative refusal
+                    // into an outage eligible for the broker's cached lease.
+                    // The worker owns cleanup even when the caller is gone.
+                    drop(reply.try_send(Err(error)));
+                    if let Some(id) = lease_id {
+                        self.revoke_undelivered(id).await;
+                    }
+                }
+            },
             Job::Login { deadline, reply } => drop(reply.try_send(self.probe(deadline).await)),
         }
     }
@@ -1057,19 +1223,31 @@ impl Worker {
     /// Reads `secret`, and remembers what Vault last said about its path:
     /// a refusal stands through an outage until a read of the path
     /// succeeds, whichever reference names the path.
-    async fn read(&mut self, secret: &Secret, deadline: Instant) -> Result<Lease, VaultError> {
+    async fn read(&mut self, secret: &Secret, deadline: Instant) -> Result<Lease, RejectedLease> {
         let outcome = self.read_vault(secret, deadline).await;
+        let outcome = match outcome {
+            // Keep the ID for cleanup without clearing a standing refusal.
+            Ok(lease) if Instant::now() >= deadline => Err(RejectedLease {
+                error: VaultError::Timeout,
+                lease_id: Some(lease.id),
+            }),
+            other => other,
+        };
         match outcome {
             Ok(lease) => {
                 self.refusals.set_path(&secret.request_path, false);
                 Ok(lease)
             }
-            Err(VaultError::Timeout | VaultError::Unavailable)
-                if self.refusals.path_refused(&secret.request_path) =>
-            {
-                Err(VaultError::SecretNotFound)
+            Err(mut rejection) => {
+                if matches!(
+                    rejection.error,
+                    VaultError::Timeout | VaultError::Unavailable
+                ) && self.refusals.path_refused(&secret.request_path)
+                {
+                    rejection.error = VaultError::SecretNotFound;
+                }
+                Err(rejection)
             }
-            Err(error) => Err(error),
         }
     }
 
@@ -1080,9 +1258,9 @@ impl Worker {
         &mut self,
         secret: &Secret,
         deadline: Instant,
-    ) -> Result<Lease, VaultError> {
+    ) -> Result<Lease, RejectedLease> {
         if Instant::now() >= deadline {
-            return Err(VaultError::Timeout);
+            return Err(VaultError::Timeout.into());
         }
         let before = self.generation;
         self.ensure_token(deadline).await?;
@@ -1091,34 +1269,56 @@ impl Worker {
             // A token this read has just taken into use is not one Vault
             // forgot: the `403` is the policy's.
             Err(Refusal::Forbidden) if used == before => {
-                // The `403` stands unless a new token is answered otherwise,
-                // and the caller is told while it still waits.
+                // The retry may still be draining a late reply when the
+                // caller times out. Publish the refusal before any await.
+                self.refusals.set_path(&secret.request_path, true);
                 let answer_by = answer_by(deadline);
                 match self.relogin_after_forbidden(secret, answer_by).await {
-                    Ok(()) if self.generation != used && self.usable(Instant::now()) => {
-                        // An outage now is not one that a model route's
-                        // lease would cover.
-                        self.get(secret, answer_by)
-                            .await
-                            .map_err(Refusal::into_error)
-                            .map_err(|error| {
-                                if matches!(error, VaultError::Timeout | VaultError::Unavailable) {
-                                    VaultError::SecretNotFound
-                                } else {
-                                    error
-                                }
-                            })
-                    }
-                    Ok(()) | Err(_) => Err(VaultError::SecretNotFound),
+                    Ok(()) if self.generation != used && self.usable(Instant::now()) => self
+                        .get(secret, answer_by)
+                        .await
+                        .map_err(RejectedLease::from),
+                    Ok(()) | Err(_) => Err(VaultError::SecretNotFound.into()),
                 }
             }
-            other => other.map_err(Refusal::into_error),
+            other => other.map_err(RejectedLease::from),
         };
-        if matches!(outcome, Err(VaultError::SecretNotFound)) && !self.refused() {
+        if matches!(
+            &outcome,
+            Err(RejectedLease {
+                error: VaultError::SecretNotFound,
+                ..
+            })
+        ) && !self.refused()
+        {
             // Vault's answer for the path, not a refused login's.
             self.refusals.set_path(&secret.request_path, true);
         }
         outcome
+    }
+
+    /// Revokes `lease_id` with the token in hand. A missing or expired
+    /// token is ignored: the caller already failed the read, and this only
+    /// shortens a credential that was not delivered.
+    async fn revoke_undelivered(&mut self, lease_id: Zeroizing<String>) {
+        if !lease_id_is_revocable(&lease_id) {
+            return;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        if !session.token.not_expired(Instant::now()) {
+            return;
+        }
+        let token = session.token.clone();
+        let deadline = Instant::now()
+            .checked_add(REVOKE_BUDGET)
+            .unwrap_or_else(Instant::now);
+        let link = Arc::clone(&self.link);
+        drop(
+            self.ask(link.revoke(&token.secret, &lease_id, deadline))
+                .await,
+        );
     }
 
     /// Awaits `request`, a question to Vault, and settles a login that ends
@@ -1215,15 +1415,21 @@ impl Worker {
             return Err(Refusal::Error(VaultError::Unavailable));
         }
         let life_left = token.life_left(now);
+        // The caller may already have stopped at `deadline`. Keep reading
+        // briefly so a lease issued in that window can be revoked.
+        let http_deadline = deadline.checked_add(LATE_ANSWER_DRAIN).unwrap_or(deadline);
         let body = self
             .ask(async {
                 let response = link
-                    .get(&token.secret, &secret.request_path, deadline)
+                    .get(&token.secret, &secret.request_path, http_deadline)
                     .await?;
-                body_of(response, deadline).await.map_err(Refusal::Error)
+                body_of(response, http_deadline)
+                    .await
+                    .map_err(Refusal::Error)
             })
             .await??;
-        let mut lease = read_lease(&body, &secret.field, &secret.engine).map_err(Refusal::Error)?;
+        let mut lease = read_lease_or_reject(&body, &secret.field, &secret.engine)
+            .map_err(Refusal::Rejected)?;
         if let Some(life_left) = life_left {
             lease.duration = lease.duration.min(life_left);
         }
@@ -1285,6 +1491,21 @@ mod tests {
             refusals,
         };
         (vault, worker, queue)
+    }
+
+    #[test]
+    fn lease_handoff_has_one_winner_at_the_timeout_boundary() {
+        let (keep, kept) = oneshot::channel();
+        assert!(keep.send(()).is_ok());
+        assert!(close_handoff(kept));
+
+        let (keep, kept) = oneshot::channel();
+        assert!(!close_handoff(kept));
+        assert!(keep.send(()).is_err());
+
+        let (keep, kept) = oneshot::channel();
+        drop(keep);
+        assert!(!close_handoff(kept));
     }
 
     #[test]
@@ -1446,7 +1667,8 @@ mod tests {
         assert_eq!(
             runtime
                 .block_on(worker.read(&secret, setup_deadline()))
-                .err(),
+                .err()
+                .map(|rejection| rejection.error),
             Some(VaultError::SecretNotFound)
         );
 
@@ -1544,6 +1766,57 @@ mod tests {
             vault.refusals.at_handoff("/not/configured", Ok(())),
             Err(VaultError::SecretNotFound)
         );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_mount_check_cannot_carry_a_token_into_its_last_tenth() {
+        use crate::common::{FakeVault, World, reference};
+
+        let world = World::new();
+        let fake = FakeVault::start(&world);
+        fake.token_life(1);
+        let (vault, mut worker, _queue) = paused_worker(&world, fake.address);
+        let secret = vault.table.get(&reference()).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let setup = Instant::now().checked_add(MAX_PROBE_TIMEOUT).unwrap();
+            let login = worker.link.login(setup).await.unwrap();
+
+            // Model a slow login without sleeping through it. The one-second
+            // token still has 20 ms of its usable 900 ms when the read starts.
+            let now = Instant::now();
+            let asked = now.checked_sub(Duration::from_millis(880)).unwrap();
+            worker.settle(asked, Ok(login));
+            let cutoff = asked.checked_add(Duration::from_millis(900)).unwrap();
+            assert!(worker.usable(now));
+            assert!(!worker.usable(cutoff));
+
+            // Poll through token selection into mount discovery, then withhold
+            // the next poll until the cutoff, regardless of how fast Vault is.
+            let deadline = now.checked_add(VAULT_DEADLINE).unwrap();
+            let mut read = std::pin::pin!(worker.read(secret, deadline));
+            std::future::poll_fn(|cx| {
+                assert!(read.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            tokio::time::sleep_until(cutoff).await;
+
+            assert!(matches!(
+                read.await,
+                Err(RejectedLease {
+                    error: VaultError::Unavailable,
+                    lease_id: None
+                })
+            ));
+            assert_eq!(fake.logins(), 1);
+            assert_eq!(fake.mount_checks(), 1);
+            assert_eq!(fake.reads(), 0);
+        });
     }
 
     #[test]

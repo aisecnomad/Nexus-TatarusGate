@@ -222,7 +222,8 @@ impl TokenService {
     }
 
     /// The bound the identity-provider session of `txn` puts on a token minted at `now`, or
-    /// `None` for a tree under no session or a session whose rules set no bound.
+    /// `None` when the tree is under no session. [`Ceiling::Unbounded`] is matched so the
+    /// enum stays exhaustive; [`Session::ceiling`] does not return it.
     ///
     /// # Errors
     /// [`MintError::SessionRefused`] when the session allows no token, and

@@ -31,6 +31,18 @@ const MAX_LEASE_ID_BYTES: usize = 1024;
 pub(crate) struct Lease {
     pub(crate) value: Zeroizing<String>,
     pub(crate) duration: Duration,
+    /// Vault's `lease_id`, kept so a credential that is not delivered can be revoked.
+    pub(crate) id: Zeroizing<String>,
+}
+
+/// Whether `id` can be placed in a revoke body without escaping.
+/// Visible ASCII, except quotation marks and backslashes.
+pub(crate) fn lease_id_is_revocable(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_LEASE_ID_BYTES
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, 0x21..=0x7e) && byte != b'"' && byte != b'\\')
 }
 
 /// A Vault token and how long it lives. A duration of zero is a token with
@@ -169,42 +181,89 @@ fn take_string(document: &mut Value, group: &str, field: &str) -> Option<String>
 /// [`CredentialError::InvalidSecretValue`] for any other reply that is not
 /// an object of the expected types, and for a credential that is missing,
 /// empty or longer than 8 KiB.
-pub(crate) fn read_lease(body: &[u8], field: &str, engine: &str) -> Result<Lease, VaultError> {
-    let mut reply = document(body).ok_or_else(unusable)?;
+/// A reply that could not be accepted as a [`Lease`], together with any
+/// revocable `lease_id` Vault had already issued in that reply.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RejectedLease {
+    pub(crate) error: VaultError,
+    pub(crate) lease_id: Option<Zeroizing<String>>,
+}
+
+fn extract_revocable_lease_id(reply: &Value) -> Option<Zeroizing<String>> {
+    let seconds = reply.get("lease_duration").and_then(Value::as_u64)?;
+    if seconds == 0 {
+        return None;
+    }
+    let lease_id = reply.get("lease_id").and_then(Value::as_str)?;
+    if lease_id.is_empty()
+        || lease_id.len() > MAX_LEASE_ID_BYTES
+        || !lease_id_is_revocable(lease_id)
+    {
+        return None;
+    }
+    Some(Zeroizing::new(lease_id.to_owned()))
+}
+
+/// Reads the reply to a read of a secret from an engine of type `engine`,
+/// preserving any revocable `lease_id` when subsequent credential validation
+/// rejects the reply.
+pub(crate) fn read_lease_or_reject(
+    body: &[u8],
+    field: &str,
+    engine: &str,
+) -> Result<Lease, RejectedLease> {
+    let mut reply = document(body).ok_or_else(|| RejectedLease {
+        error: unusable(),
+        lease_id: None,
+    })?;
+    let revocable_id = extract_revocable_lease_id(&reply);
+    let reject = |error: VaultError, id: Option<Zeroizing<String>>| RejectedLease {
+        error,
+        lease_id: id,
+    };
     if !absent(reply.get("auth")) || !absent(reply.get("wrap_info")) {
-        return Err(forbidden());
+        return Err(reject(forbidden(), revocable_id));
     }
     match reply.get("mount_type") {
         None | Some(Value::Null) => {}
         Some(Value::String(answered)) if answered.is_empty() || answered == engine => {}
-        Some(Value::String(_)) => return Err(forbidden()),
+        Some(Value::String(_)) => return Err(reject(forbidden(), revocable_id)),
         Some(Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_)) => {
-            return Err(unusable());
+            return Err(reject(unusable(), revocable_id));
         }
     }
-    let lease_id = reply
-        .get("lease_id")
-        .and_then(Value::as_str)
-        .ok_or_else(unusable)?;
-    let seconds = reply
-        .get("lease_duration")
-        .and_then(Value::as_u64)
-        .ok_or_else(unusable)?;
-    if lease_id.is_empty() || seconds == 0 {
-        return Err(forbidden());
+    let Some(lease_id_str) = reply.get("lease_id").and_then(Value::as_str) else {
+        return Err(reject(unusable(), revocable_id));
+    };
+    let Some(seconds) = reply.get("lease_duration").and_then(Value::as_u64) else {
+        return Err(reject(unusable(), revocable_id));
+    };
+    if lease_id_str.is_empty() || seconds == 0 {
+        return Err(reject(forbidden(), None));
     }
-    if lease_id.len() > MAX_LEASE_ID_BYTES || !has_data(&reply) {
-        return Err(unusable());
+    let Some(lease_id) = revocable_id else {
+        return Err(reject(unusable(), None));
+    };
+    if !has_data(&reply) {
+        return Err(reject(unusable(), Some(lease_id)));
     }
-    let value = take_string(&mut reply, "data", field).ok_or_else(unusable)?;
+    let Some(value) = take_string(&mut reply, "data", field) else {
+        return Err(reject(unusable(), Some(lease_id)));
+    };
     let value = Zeroizing::new(value);
     if value.is_empty() || value.len() > MAX_SECRET_BYTES {
-        return Err(unusable());
+        return Err(reject(unusable(), Some(lease_id)));
     }
     Ok(Lease {
         value,
         duration: Duration::from_secs(seconds),
+        id: lease_id,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn read_lease(body: &[u8], field: &str, engine: &str) -> Result<Lease, VaultError> {
+    read_lease_or_reject(body, field, engine).map_err(|rejected| rejected.error)
 }
 
 /// Reads the reply to a login.
@@ -498,5 +557,58 @@ mod tests {
         ] {
             assert!(read_mount(body.as_bytes()).is_none(), "{body}");
         }
+    }
+
+    #[test]
+    fn a_rejected_leased_reply_keeps_its_revocable_lease_id() {
+        let Err(missing_field) = read_lease_or_reject(
+            br#"{"lease_id":"database/creds/billing/abc123","lease_duration":120,"data":{"username":"v-cert"}}"#,
+            "password",
+            "database",
+        ) else {
+            panic!("expected missing field rejection");
+        };
+        assert_eq!(
+            missing_field.error,
+            VaultError::NonCompliantCredential(CredentialError::InvalidSecretValue)
+        );
+        assert_eq!(
+            missing_field.lease_id.as_deref().map(String::as_str),
+            Some("database/creds/billing/abc123")
+        );
+
+        let Err(wrong_mount) = read_lease_or_reject(
+            br#"{"lease_id":"lkv/finance/api/Wq3b","lease_duration":120,"data":{"password":"A1a-secret-value"},"mount_type":"kv"}"#,
+            "password",
+            "database",
+        ) else {
+            panic!("expected wrong mount rejection");
+        };
+        assert_eq!(
+            wrong_mount.error,
+            VaultError::NonCompliantCredential(CredentialError::ForbiddenCredentialKind)
+        );
+        assert_eq!(
+            wrong_mount.lease_id.as_deref().map(String::as_str),
+            Some("lkv/finance/api/Wq3b")
+        );
+
+        let Err(unleased) = read_lease_or_reject(
+            br#"{"lease_id":"","lease_duration":0,"data":{"username":"v-cert"}}"#,
+            "password",
+            "database",
+        ) else {
+            panic!("expected unleased rejection");
+        };
+        assert!(unleased.lease_id.is_none());
+
+        let Err(unsafe_id) = read_lease_or_reject(
+            br#"{"lease_id":"bad\"id","lease_duration":120,"data":{"username":"v-cert"}}"#,
+            "password",
+            "database",
+        ) else {
+            panic!("expected unsafe lease_id rejection");
+        };
+        assert!(unsafe_id.lease_id.is_none());
     }
 }

@@ -151,11 +151,20 @@ policy itself takes effect at once: Vault reads it at each request.
 vault lease revoke -sync -prefix auth/cert
 ```
 
-### A policy that reads the configured paths and nothing else
+### A policy that reads the configured paths and revokes its own undelivered leases
 
 ```hcl
 path "database/creds/billing" { capabilities = ["read"] }
+path "sys/leases/revoke"      { capabilities = ["update"] }
 ```
+
+The `sys/leases/revoke` capability lets the adapter call `PUT /v1/sys/leases/revoke`
+(`{"lease_id":"...","sync":true}`) when a lease was issued by Vault but could not
+be delivered to the caller (for example because the caller's deadline expired or
+the request was cancelled). Without this rule, Vault returns `403` on cleanup and
+an undelivered credential stays live until its TTL. Vault restricts
+`sys/leases/revoke` to leases owned by the calling token (do not grant
+`sys/leases/revoke-prefix` or `sys/leases/revoke-force`).
 
 ### Secrets that Vault leases, for less than the broker's ceiling
 
