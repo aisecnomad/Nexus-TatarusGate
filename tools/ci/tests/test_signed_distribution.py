@@ -707,6 +707,15 @@ class SigningWorkflowTests(unittest.TestCase):
         self.assertNotIn("pre-release-1a-signatures-${{ github.sha }}", signature)
         self.assertIn("unverified-engineering-signature", signature)
 
+    def test_only_the_three_verified_files_are_published(self):
+        # The provenance is downloaded by name, so another file can arrive in that artifact.
+        _, steps = job_parts(self.code, "verify")
+        at = steps[-1].index("          path: |")
+        self.assertEqual(steps[-1][at + 1:at + 5], [
+            *("            ${{ runner.temp }}/signatures/" + name
+              for name in (signed.SUMS, signed.BUNDLE, signed.PROVENANCE)),
+            "          if-no-files-found: error"])
+
     def test_builds_and_the_unverified_signature_are_taken_by_the_id_of_their_upload(self):
         build = "artifact-ids: ${{ needs.distribution.outputs.build }}"
         archive = "artifact-ids: ${{ needs.distribution.outputs.archive }}"

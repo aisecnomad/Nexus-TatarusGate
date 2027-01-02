@@ -182,6 +182,9 @@ until the first stable release.
   signature by the ID of the upload, not by name. The rehearsal takes the
   per-service build the same way. The provenance is still taken by name and is
   now downloaded first, so that it cannot replace a file taken by ID.
+- The release signing workflow publishes the checksum file, its signature and
+  the provenance, named one by one. Before, it published everything in the
+  folder, so another file in the provenance download went out with them.
 - The getting started, deployment, known limits and engineering distribution
   pages no longer say that no build is signed. Limit REL-3 records what the
   engineering signature does not show.
