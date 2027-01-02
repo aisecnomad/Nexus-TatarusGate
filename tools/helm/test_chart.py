@@ -2615,6 +2615,40 @@ class CompositeChartTests(unittest.TestCase):
                 _, refusals, _ = self.deployed(cases[label], long)
                 self.assertEqual(refusals, [])
 
+    def test_the_cluster_record_accepts_the_documented_approval_pilot(self) -> None:
+        armed = {"securityAdaptersConfig": "security-adapters.json", "evaluationAdapters": False}
+        # What docs/release-1a-approval-pilot.md sets in the processor's arguments.
+        pilot = {"--engineering-approval-pilot": "/var/lib/tatarus/private/pilot",
+                 "--listen": "127.0.0.1:9443", "--token-service-address": "127.0.0.1:8443",
+                 "--working-certificates": "/var/lib/tatarus/private/pilot/working-certificates.json",
+                 "--envoy-client-certificate-chain": "/var/lib/tatarus/private/pilot/sender.crt",
+                 "--envoy-client-private-key": "/var/lib/tatarus/private/pilot/sender.key",
+                 "--annotation-task": "/var/lib/tatarus/private/task",
+                 "--annotation-authority": "/var/lib/tatarus/private/authority",
+                 "--approval-origin": "https://approve.example.org", "--approval-rp-id": "approve.example.org"}
+        for keyless in (False, True):
+            with self.subTest(keyless=keyless):
+                written, inventory, nodes, pods, _, _ = self.installation(
+                    {**armed, "processor": {"keylessEgressBinding": keyless}})
+                args = {pod["metadata"]["name"]: pod["spec"]["containers"][0]["args"] for pod in pods}
+                processor = args["r1a-processor-0"]
+                self.assertEqual("--keyless-egress-binding" in processor, keyless)
+                if keyless:
+                    # The pilot holds the sender's key.
+                    processor.remove("--keyless-egress-binding")
+                for flag, value in pilot.items():
+                    if flag in processor:
+                        processor[processor.index(flag) + 1] = value
+                    else:
+                        processor += [flag, value]
+                processor.append("--refresh-working-certificates")
+                args["r1a-connector-0"] += ["--annotation-task", "/run/tatarus/config/annotation"]
+                installed = deployment_manifest.check(written, inventory)
+                listed = {"kind": "List", "items": pods}
+                self.assertEqual(
+                    cluster_record.check_deployment(nodes, listed, installed, "test-environment")[0], [])
+                self.assertTrue(cluster_record.check_deployment(nodes, listed, installed, "production")[0])
+
     def test_the_cluster_record_refuses_what_the_chart_does_not_render(self) -> None:
         def container(spec: dict, name: str) -> dict:
             return next(c for c in spec["initContainers"] + spec["containers"] if c["name"] == name)
@@ -2693,6 +2727,13 @@ class CompositeChartTests(unittest.TestCase):
             "a host directory for the inputs": replaced("inputs", {"hostPath": {"path": "/srv/inputs"}}),
             "a writable secret": lambda spec: next(
                 v for v in spec["volumes"] if v["name"] == "identity-source")["secret"].update(defaultMode=0o666),
+            "an optional Secret": lambda spec: next(
+                v for v in spec["volumes"] if v["name"] == "identity-source")["secret"].update(optional=True),
+            "an optional ConfigMap": lambda spec: next(
+                v for v in spec["volumes"] if v["name"] == "config-source")["configMap"].update(optional=True),
+            "another termination message file": member("processor", terminationMessagePath="/tmp/message"),
+            "no Pod securityContext": lambda spec: spec.pop("securityContext"),
+            "a token setting left to the default": lambda spec: spec.pop("automountServiceAccountToken"),
             # Other arguments than the chart's.
             "one log replica and no quorum": argument("processor", single_replica),
             "a replica outside the release": argument("processor", lambda args: args[:-1] + [
@@ -2759,6 +2800,19 @@ class CompositeChartTests(unittest.TestCase):
                         refusals, _ = cluster_record.check_deployment(
                             nodes, {"kind": "List", "items": changed}, installed)
                         self.assertTrue([reason for reason in refusals if workload in reason], refusals)
+        # Each of these annotations replaces a confinement that the securityContext sets.
+        written, inventory, nodes, pods, _, _ = self.installation({})
+        installed = deployment_manifest.check(written, inventory)
+        for key in ("container.apparmor.security.beta.kubernetes.io/processor",
+                    "container.seccomp.security.alpha.kubernetes.io/processor",
+                    "seccomp.security.alpha.kubernetes.io/pod"):
+            with self.subTest(annotation=key):
+                changed = copy.deepcopy(pods)
+                target = next(p for p in changed if p["metadata"]["name"] == "r1a-processor-0")
+                target["metadata"]["annotations"][key] = "unconfined"
+                self.assertEqual(
+                    cluster_record.check_deployment(nodes, {"kind": "List", "items": changed}, installed)[0],
+                    ["processor differs from the chart's Pod in annotations"])
 
     def test_the_build_record_lists_every_container_of_the_chart(self) -> None:
         manifests = set()
@@ -3765,6 +3819,9 @@ class CompositeChartTests(unittest.TestCase):
             {"spiffeCsi": {"enabled": True, "mountPath": "/./custom"}},
             {"spiffeCsi": {"enabled": True, "mountPath": "/custom/."}},
             {"spiffeCsi": {"enabled": True, "mountPath": "/custom/.."}},
+            # A driver serves the files of this directory, so it holds no program or library.
+            *({"spiffeCsi": {"enabled": True, "mountPath": path}} for path in (
+                "/lib", "/lib64", "/lib/x86_64-linux-gnu", "/bin", "/sbin", "/etc/ssl", "/spiffe-workload-api")),
         ):
             with self.subTest(bad=bad):
                 render(bad, success=False)

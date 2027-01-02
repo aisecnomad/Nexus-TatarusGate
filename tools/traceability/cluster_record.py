@@ -327,20 +327,44 @@ def documented_pilot(args: list[str], chart: list[str]) -> bool:
                                      and not listen[0].is_multicast and str(listen[0]) != "255.255.255.255")
 
 
+def connector_pilot(args: list[str], chart: list[str]) -> bool:
+    """The chart's connector arguments, with or without the connector's own copy of the pilot's task."""
+    rest, tasks = [], []
+    words = iter(args)
+    for arg in words:
+        flag, inline, value = arg.partition("=")
+        if flag == "--annotation-task":
+            tasks.append(value if inline else next(words, ""))
+        else:
+            rest.append(arg)
+    return rest == chart and len(tasks) <= 1 and all(task.startswith("/") for task in tasks)
+
+
+def runs_pilot(args, deployment, qualification: str) -> bool:
+    """Whether a processor may differ from the chart for the approval pilot, and does."""
+    return (qualification == profile.TEST_ENVIRONMENT and deployment.adapters and isinstance(args, list)
+            and any(isinstance(arg, str) and arg.partition("=")[0] == PILOT for arg in args))
+
+
 def check_arguments(name: str, container: str, args: list[str], deployment, pilot: bool) -> list[str]:
     """Compare the whole argument list with the one that the chart renders from the manifest's values."""
     try:
         chart = chart_runtime_args.expected(name, container, deployment.values, deployment.release)
     except (ValueError, TypeError, KeyError, AttributeError):
         return [f"{name}/{container} arguments cannot be derived from the manifest's values"]
-    if pilot and documented_pilot(args, chart) or not pilot and args == chart:
-        return []
-    return [f"{name}/{container} arguments differ from the chart"
-            + (" and the documented approval pilot" if pilot else "")]
+    accepted = args == chart
+    if pilot:
+        accepted = (documented_pilot if container == "processor" else connector_pilot)(args, chart)
+    return [] if accepted else [f"{name}/{container} arguments differ from the chart"
+                                + (" and the documented approval pilot" if pilot else "")]
 
 
-def check_command(name: str, container: str, image: dict, deployment, qualification: str) -> list[str]:
-    """Check the program, its mode and the options pinned by this deployment."""
+def check_command(name: str, container: str, image: dict, deployment, qualification: str,
+                  piloted: bool = False) -> list[str]:
+    """Check the program, its mode and the options pinned by this deployment.
+
+    `piloted` says that the processor of this cluster runs the approval pilot.
+    """
     refusals = []
     binary, first = ("/usr/local/bin/tatarusctl", "stage-runtime") if container.startswith("stage-") else COMMANDS[container]
     encrypted = container == "receipt-ledger" and deployment.encrypted_ledger
@@ -394,8 +418,7 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
     flags = {arg.partition("=")[0] for arg in args}
     if "--initialize-accounting" in flags:
         refusals.append("accounting initialization must finish before collecting deployment evidence")
-    may_pilot = (qualification == profile.TEST_ENVIRONMENT and container == "processor" and deployment.adapters
-                 and PILOT in flags)
+    may_pilot = container == "processor" and runs_pilot(args, deployment, qualification)
     if flags & TEST_OPTIONS and not may_pilot:
         refusals.append(f"{name}/{container} uses approval pilot options outside an armed test environment")
     for probe, role, enabled in (
@@ -436,10 +459,12 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
     refusals += [f"{name} is not started with the manifest's {option[0]}"
                  for option in options if option[0] not in CALLER_FLAGS and not given(args, option)]
     # A reason above already refuses this container and says why.
-    return refusals or check_arguments(name, container, args, deployment, may_pilot)
+    return refusals or check_arguments(name, container, args, deployment,
+                                       may_pilot or piloted and container == "connector")
 
 
-def check_workload(name: str, running: dict[str, dict], deployment, qualification: str) -> list[str]:
+def check_workload(name: str, running: dict[str, dict], deployment, qualification: str,
+                   piloted: bool) -> list[str]:
     """Return the reasons one Pod is refused. They name only what the chart itself names."""
     refusals = []
     images = deployment.containers[name]
@@ -463,7 +488,7 @@ def check_workload(name: str, running: dict[str, dict], deployment, qualificatio
             expected = "a completed init container" if container.startswith("stage-") else "a ready running container"
             refusals.append(f"{name}/{container} is not {expected}")
         else:
-            refusals += check_command(name, container, image, deployment, qualification)
+            refusals += check_command(name, container, image, deployment, qualification, piloted)
     return refusals
 
 
@@ -508,8 +533,10 @@ def check_deployment(nodes, pods, deployment, qualification: str = profile.PRODU
         refusals.append(f"{elsewhere} Pod(s) are not in the namespace the manifest names")
     if extra:
         refusals.append(f"{extra} Pod(s) are more than the one Pod of each workload in the image inventory")
+    processor = found.get("processor", {}).get("processor", {})
+    piloted = runs_pilot(processor.get("args"), deployment, qualification)
     for name in deployment.containers:
-        refusals += (check_workload(name, found[name], deployment, qualification)
+        refusals += (check_workload(name, found[name], deployment, qualification, piloted)
                      if name in found else [f"{name} has no Pod"])
     return refusals, {name: {container: image["runs"] for container, image in running.items()}
                       for name, running in found.items()}

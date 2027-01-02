@@ -144,7 +144,11 @@ until the first stable release.
   namespace, added privileges, another gateway configuration, one log replica
   with no quorum, a replica outside the release, a replaced readiness probe or
   an `emptyDir` in place of a state claim. In the test environment the
-  processor may also set the options of the approval pilot, and no others.
+  processor may also set the options of the approval pilot, and the connector
+  of that deployment `--annotation-task`.
+- The chart and the cluster record take `spiffeCsi.mountPath` only as a
+  directory of its own under `/run/`. Before, a CSI driver could serve files
+  over `/lib` or `/bin` in the gateway and in every service.
 - The gateway now accepts complete, single-page `tools/list` responses with
   `resultType`, `ttlMs`, `cacheScope` and `_meta` as defined by the 2026-07-28
   revision. Previously it rejected this response shape from the MCP Python SDK.

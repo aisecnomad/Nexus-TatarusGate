@@ -475,6 +475,32 @@ class Containers(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "receipt-ledger passes unexpected arguments"):
             cluster.check(nodes, pods, "production", armed)
 
+    def test_the_pilot_connector_may_also_read_its_copy_of_the_task(self):
+        with tempfile.TemporaryDirectory() as directory:
+            armed = deploy(Path(directory), armed=True)
+        task = ["--annotation-task", "/run/tatarus/config/annotation"]
+
+        def started(extra, *, piloted=True, container=0):
+            nodes, pods = inventory(armed=True)
+            if piloted:
+                pilot(pods["items"][3]["spec"]["containers"][0])
+            pods["items"][4]["spec"]["containers"][container]["args"] += extra
+            return nodes, pods
+
+        for extra in (task, ["=".join(task)]):
+            cluster.check(*started(extra), "test-environment", armed)
+        refused = "connector/connector arguments differ from the chart"
+        with self.assertRaisesRegex(ValueError, refused):
+            cluster.check(*started(task), "production", armed)
+        with self.assertRaisesRegex(ValueError, refused):
+            cluster.check(*started(task, piloted=False), "test-environment", armed)
+        for extra in (task + task, task + ["=".join(task)], ["--annotation-task", "annotation"],
+                      ["--annotation-task"], task + ["--replay-capacity", "1"], ["--backend-timeout-ms", "1"]):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, refused):
+                cluster.check(*started(extra), "test-environment", armed)
+        with self.assertRaisesRegex(ValueError, "connector/backend arguments differ from the chart"):
+            cluster.check(*started(task, container=1), "test-environment", armed)
+
     def test_the_pods_run_with_the_values_of_the_manifest(self):
         reason = " is not started with the manifest's "
         for workload, option, value in (

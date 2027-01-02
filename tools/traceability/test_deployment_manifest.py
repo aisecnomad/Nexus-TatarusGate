@@ -228,6 +228,21 @@ class Check(unittest.TestCase):
                      lambda d: d.update(binary_source_commit=[])):
             self.assertEqual(changed(edit), "the image inventory is not the distribution.json of a build")
 
+    def test_the_workload_api_socket_covers_no_program_or_library(self):
+        def socket(path, enabled=True):
+            return describe(spiffeCsi={"enabled": enabled, "driver": "csi.spiffe.io", "mountPath": path})
+
+        images = encoded(distribution())
+        for path in ("/run/spire/sockets", "/run/workload", "/run/.spire", "/run/tatarusx"):
+            manifest.check(socket(path), images)
+        manifest.check(socket("/lib", enabled=False), images)
+        for path in ("/lib", "/lib64", "/lib/x86_64-linux-gnu", "/bin", "/sbin", "/etc/ssl", "/usr/local/bin",
+                     "/spiffe-workload-api", "/run", "/runner/spire", "/run/tatarus", "/run/opa/private",
+                     "/run/receipt-ledger", "/run/backend", "/run/../lib", "/run/spire/..", "/run/spire/",
+                     "run/spire", 7, None):
+            with self.subTest(path=path):
+                self.assertIn("spiffeCsi.mountPath", self.refused(socket(path)))
+
     def test_processor_signer_source_is_pinned_and_exclusive(self):
         images = encoded(distribution())
         for name, expected, other in (

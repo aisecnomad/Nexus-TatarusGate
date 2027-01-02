@@ -289,7 +289,8 @@ or WAL reader. */ -}}
 {{- range $seg := splitList "/" (trimPrefix "/" $mp) -}}
 {{- if or (eq $seg ".") (eq $seg "..") }}{{ fail (printf "spiffeCsi.mountPath %s must not contain . or .. components" $mp) }}{{ end -}}
 {{- end -}}
-{{- range $res := list "/run/tatarus" "/etc/tatarus" "/var/lib/tatarus" "/var/lib/ledger" "/run/opa" "/run/receipt-ledger" "/run/backend" "/work" "/source" "/seed" "/usr" -}}
+{{- if not (hasPrefix "/run/" $mp) }}{{ fail (printf "spiffeCsi.mountPath %s must be a directory under /run/, where no program or library is" $mp) }}{{ end -}}
+{{- range $res := list "/run/tatarus" "/run/opa" "/run/receipt-ledger" "/run/backend" -}}
 {{- if or (eq $mp $res) (hasPrefix (printf "%s/" $res) $mp) (hasPrefix (printf "%s/" $mp) $res) }}{{ fail (printf "spiffeCsi.mountPath %s overlaps reserved runtime mount %s" $mp $res) }}{{ end -}}
 {{- end -}}
 {{- end -}}

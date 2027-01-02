@@ -157,13 +157,18 @@ checks the others.
   of the manifest, in the same order. The one exception is the
   test-environment profile: the processor of an armed deployment may set the
   options of the [approval pilot](../release-1a-approval-pilot.md#start-one-attempt)
-  and its two test-only switches, and nothing else
+  and its two test-only switches, and nothing else. The connector of that
+  deployment may then also set `--annotation-task` once, to an absolute path,
+  for its own copy of the task
 * a Pod differs from the chart's Pod in a volume, mount, variable, hook, probe,
   port, securityContext, host namespace, service account, host alias or another
   member that decides what runs, or keeps state in an `emptyDir` where the chart
   uses a claim. Members that only choose a machine or repeat a Kubernetes
   default are let through, as are CPU, memory and ephemeral storage amounts.
   The Secret and ConfigMap names that a renewal replaces are not compared
+* `spiffeCsi` is enabled and its `mountPath` is not a directory of its own under
+  `/run/`. The driver serves what that directory holds, so elsewhere it could
+  replace a program, a library or a staged input
 * a node runs another Kubernetes version than the manifest names, or the Pods are
   in another namespace
 * the processor or the connector is not started with the trust roots, the WAL

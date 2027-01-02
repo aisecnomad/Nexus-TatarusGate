@@ -47,6 +47,10 @@ RENEWED = frozenset({
 })
 RENEWED_PATHS = frozenset(tuple(key.split(".")) for key in RENEWED)
 RENEWED_PREFIXES = frozenset(path[:i] for path in RENEWED_PATHS for i in range(1, len(path)))
+# A CSI driver serves the files of this directory. Outside /run, or over a
+# runtime mount there, they could replace a program, a library or a signed input.
+SOCKET_DIRECTORY = re.compile(r"/run(?!/(?:tatarus|opa|receipt-ledger|backend)(?:/|$))"
+                              r"(?:/\.{0,2}[A-Za-z0-9_-][A-Za-z0-9._-]*)+")
 # Optional parts of the chart whose containers the image inventory does not list.
 KEPT_OFF = ("approvalVerifier", "reconciler")
 
@@ -261,6 +265,12 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError("the values are incomplete; save them with helm get values --all") from error
     require(not switched_on, f"a qualified deployment keeps {' and '.join(switched_on)} off")
+    spiffe = values.get("spiffeCsi", {})
+    require(isinstance(spiffe, dict), "invalid spiffeCsi settings")
+    if spiffe.get("enabled"):
+        mount = spiffe.get("mountPath")
+        require(isinstance(mount, str) and SOCKET_DIRECTORY.fullmatch(mount),
+                "spiffeCsi.mountPath must be a directory of its own under /run/")
     opa_index = cluster_record.image_digest(cluster_record.parse(inventory)["opa_index"])
     allowed_opa = {adapter_containers["opa"]} if adapters else {adapter_containers["opa"], opa_index}
     require(images.keys() == {"services", "envoy", "opa"}
