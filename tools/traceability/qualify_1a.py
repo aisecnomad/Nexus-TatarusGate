@@ -248,8 +248,9 @@ def reconciliation(data):
     return ids
 
 
-# RC-9 reconciles the operations that RC-5 and RC-7 ran, so it is checked with both.
-JOINS = {"RC-9": ("RC-5", "RC-7")}
+# RC-7 recovers another operation than the RC-5 read, and RC-9 reconciles the
+# operations of both.
+JOINS = {"RC-7": ("RC-5",), "RC-9": ("RC-5", "RC-7")}
 
 
 def joined(claim):
@@ -423,7 +424,7 @@ def collect(proofs, candidate, deployment, claims=None, *, series=False, selecte
             raise ValueError(f"{claim} observation check failed") from error
     if "RC-10" in computed:
         outages(computed["RC-10"], deployment.adapters)
-    if {"RC-5", "RC-7"} <= computed.keys():
+    if "RC-7" in computed:
         dispatch = computed["RC-5"]
         recovered = computed["RC-7"]["operation"]
         require(recovered == dispatch["annotation"] or recovered not in dispatch["operations"],

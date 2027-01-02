@@ -131,9 +131,9 @@ until the first stable release.
   revocation with its commit, which it does not. The policy review fixture still
   states it: without it the Registry refuses the annotation before the floor is
   asked (known limit QL-18).
-- `qualify_1a.py` checks RC-9 only together with RC-5 and RC-7, and the rule
-  between RC-5 and RC-7 whenever both are checked. `--claim` can be repeated.
-  Before, RC-9 checked alone passed for operations that no one dispatched.
+- `qualify_1a.py` checks RC-7 only together with RC-5, and RC-9 only together
+  with both. `--claim` can be repeated. Before, RC-7 checked alone passed for a
+  recovery of the RC-5 read, and RC-9 for operations that no one dispatched.
 - The cluster record accepts the Envoy image index as the `imageID` of the
   gateway. containerd reports it once a node also holds the index, and an honest
   gateway was refused.

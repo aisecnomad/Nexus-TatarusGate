@@ -54,14 +54,14 @@ check_observations() {
     --deployment "$DEPLOYMENT" --image-inventory "$IMAGES" \
     --commit "$COMMIT" --environment "$ENVIRONMENT" --proofs "$PROOFS" "$@"
 }
-check_observations --claim RC-7
+check_observations --claim RC-3
 check_observations --include-series > "$OUT/observations.json"
 ```
 
 The first command checks one claim in isolation. Repeat `--claim` to check
-several. RC-9 reconciles the operations of RC-5 and RC-7, so name all three, and
-the rule between RC-5 and RC-7 runs whenever both are named. The second command
-requires all ten, joins the reviewed operations across claims and includes the
+several. RC-7 has to recover another operation than the RC-5 read, so name RC-5
+with it. RC-9 reconciles the operations of both, so name all three. The second
+command requires all ten, joins the reviewed operations across claims and includes the
 slowest connected gateway per drill. Both first require an accepted
 [cluster record](#the-cluster-record). Any missing or inconsistent input stops
 the check with nonzero status. Discard incomplete output. On success the output contains

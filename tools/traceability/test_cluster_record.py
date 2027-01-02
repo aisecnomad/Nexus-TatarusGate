@@ -626,7 +626,7 @@ class Qualifier(unittest.TestCase):
     def test_passing_observations_from_a_kind_cluster_do_not_qualify_any_claim(self):
         self.assertEqual(self.run_cli()[0], 0)
         stage_cluster(self.root, self.identity, *kind_cluster(armed=True))
-        for extra in ((), ("--claim", "RC-7"), ("--claim", "RC-2"), ("--include-series",)):
+        for extra in ((), ("--claim", "RC-3"), ("--claim", "RC-2"), ("--include-series",)):
             status, out, err = self.run_cli(*extra)
             self.assertEqual((status, out), (1, ""))
             self.assertIn("Observation review refused: cluster inventory refused: "
@@ -639,7 +639,7 @@ class Qualifier(unittest.TestCase):
         nodes, pods = inventory(armed=True)
         pods["items"][3]["status"]["containerStatuses"][0]["imageID"] = Containers.OTHER
         stage_cluster(self.root, self.identity, nodes, pods)
-        for extra in ((), ("--claim", "RC-7")):
+        for extra in ((), ("--claim", "RC-3")):
             status, out, err = self.run_cli(*extra)
             self.assertEqual((status, out), (1, ""))
             self.assertEqual(err, "Observation review refused: cluster inventory refused: "
@@ -662,18 +662,18 @@ class Qualifier(unittest.TestCase):
             (self.root / "images").unlink()
             if change is not None:
                 (self.root / "images").write_bytes(change)
-            status, out, err = self.run_cli("--claim", "RC-7")
+            status, out, err = self.run_cli("--claim", "RC-3")
             self.assertEqual((status, out), (1, ""))
             self.assertIn(reason, err)
             (self.root / "images").write_bytes(saved)
-        self.assertEqual(self.run_cli("--claim", "RC-7")[0], 0)
+        self.assertEqual(self.run_cli("--claim", "RC-3")[0], 0)
 
     def test_the_inventory_is_required_and_pinned(self):
         for name in ("cluster", "cluster.nodes", "cluster.pods"):
             with self.subTest(missing=name):
                 saved = (self.root / name).read_bytes()
                 (self.root / name).unlink()
-                status, out, err = self.run_cli("--claim", "RC-7")
+                status, out, err = self.run_cli("--claim", "RC-3")
                 self.assertEqual((status, out), (1, ""))
                 self.assertEqual(err, "Observation review refused: cluster missing or unreadable input\n")
                 (self.root / name).write_bytes(b"")
@@ -695,7 +695,7 @@ class Qualifier(unittest.TestCase):
         index = read(self.root / "cluster")
         index["pods_sha256"] = write(self.root / "cluster.pods", None)
         write(self.root / "cluster", index)
-        status, out, err = self.run_cli("--claim", "RC-7")
+        status, out, err = self.run_cli("--claim", "RC-3")
         self.assertEqual((status, out), (1, ""))
         self.assertIn("expected the list printed by kubectl get pods", err)
 

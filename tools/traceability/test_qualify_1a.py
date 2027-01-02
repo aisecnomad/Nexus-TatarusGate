@@ -466,7 +466,7 @@ class Review(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(review.main([str(arg) for arg in args]), 1)
             self.assertEqual(out.getvalue(), "")
-            self.assertEqual(review.main([str(arg) for arg in args] + ["--claim", "RC-7"]), 0)
+            self.assertEqual(review.main([str(arg) for arg in args] + ["--claim", "RC-3"]), 0)
 
     def test_replaced_inputs_and_pods_keep_the_drill_candidate(self):
         """The qualification flow keeps one candidate across replacement Pods."""
@@ -1123,16 +1123,18 @@ class Review(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "RC-7 recovery must exercise an annotation"):
             self.check()
 
-    def test_reconciliation_is_reviewed_only_with_the_claims_it_joins(self):
-        with self.assertRaisesRegex(ValueError, "RC-9 is checked together with RC-5 and RC-7"):
-            review.collect(self.root, self.identity, self.deployment, selected=("RC-9",))
+    def test_a_claim_is_reviewed_only_with_the_claims_it_joins(self):
+        for claim, joined in (("RC-7", "RC-5"), ("RC-9", "RC-5 and RC-7")):
+            with self.subTest(claim), self.assertRaisesRegex(
+                    ValueError, f"{claim} is checked together with {joined}"):
+                review.collect(self.root, self.identity, self.deployment, selected=(claim,))
         args = ["--deployment", str(self.root / "deployment"), "--image-inventory", str(self.root / "images"),
                 "--environment", "lab", "--commit", self.identity["commit"], "--proofs", str(self.root),
                 "--profile", "production", "--claim", "RC-5", "--claim", "RC-7", "--claim", "RC-9"]
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(review.main(args), 0)
         self.assertEqual(sorted(json.loads(out.getvalue())["results"]), ["RC-5", "RC-7", "RC-9"])
-        # Two of the three are still joined: the recovery must not be the RC-5 read.
+        # Without RC-9 the recovery must still not be the RC-5 read.
         self.change("RC-7", lambda x: x.update(operation="read"))
         with self.assertRaisesRegex(ValueError, "RC-7 recovery must exercise an annotation"):
             review.collect(self.root, self.identity, self.deployment, selected=("RC-5", "RC-7"))

@@ -108,7 +108,7 @@ class PartialReview(unittest.TestCase):
             claim_installation.assess(root, candidate, deployment)
         (root / "RC-5").unlink()
         outcomes = claim_installation.assess(root, candidate, deployment)
-        self.assertEqual((outcomes["RC-7"], outcomes["RC-9"]), ("requires-joint-review", "missing-index"))
+        self.assertEqual((outcomes["RC-7"], outcomes["RC-9"]), ("missing-index", "missing-index"))
 
     def test_a_claim_that_joins_others_is_not_reviewed_alone(self):
         root, deployment, candidate = self.armed()
