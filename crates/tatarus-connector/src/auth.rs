@@ -25,6 +25,9 @@
 //! `jti` and request digest through its expiry. A repeated read is refused.
 //! An exact write retry may only retrieve the matching commit record.
 //! A different body always fails, even if the original never reached us.
+//! The cache is in memory and belongs to one process. Across a restart, and
+//! between two connectors, the backend refuses an operation that is used up
+//! ([`BackendPort`](crate::BackendPort)).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};

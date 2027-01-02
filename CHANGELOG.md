@@ -114,6 +114,16 @@ until the first stable release.
   same conditions in the new floor, or the exception. A rollback lists it in
   its exceptions. No rule of the shipped floor can fail
   ([policy guide](docs/policy-guide.md#publish-time-proofs-and-rollout-lifecycle)).
+- `tatarus-connector`: a spent credential stays spent across a restart. The
+  connector remembered it in memory only, so after a restart, or at a second
+  connector on the same record store, an unexpired read credential returned
+  the record again. The store now reads a record only once for the operation
+  of a call, also after its own restart, and a write it refused as full, stale
+  or expired is not made later
+  ([limit](docs/kernel/known-limits.md#tatarus-connector)). A library caller
+  of `BackendPort` sees the new `BackendError::Spent`. Such a refused write
+  shows in `export-arrivals` as `refused`. An older backend does not open a
+  ledger that holds that line; reads alone never write one.
 - `tatarus-connector`: a read whose answer is lost or unreadable after it was
   sent to the backend keeps its credential spent. Before, the same credential
   could read again.

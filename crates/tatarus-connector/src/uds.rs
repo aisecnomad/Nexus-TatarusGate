@@ -19,6 +19,12 @@
 //! | `POST /records/{id}/notes` with `{"text", "key", "evidence"}` | the reversible write |
 //! | `GET /commits/{operation}` | the resource's own commit, including retractions |
 //! | `DELETE /records/{id}/notes/{note}` | the operator's retraction |
+//!
+//! The store uses an operation up when it reads a record or commits a write
+//! for it, or refuses its write as full, stale or expired. A later call for
+//! it never reads or commits anew: 410 answers a repeated read, and a
+//! repeated write that would otherwise pass. The exact replay of a committed
+//! write returns its commit.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -374,6 +380,7 @@ fn backend_error(e: BackendError) -> Response<Full<Bytes>> {
         BackendError::StalePreview => error(StatusCode::PRECONDITION_FAILED, "stale_preview"),
         BackendError::Expired => error(StatusCode::FORBIDDEN, "expired"),
         BackendError::Full => error(StatusCode::UNPROCESSABLE_ENTITY, "record_full"),
+        BackendError::Spent => error(StatusCode::GONE, "spent"),
         BackendError::Refused
         | BackendError::Malformed
         | BackendError::Unavailable
@@ -501,6 +508,7 @@ impl UdsBackend {
             StatusCode::PRECONDITION_FAILED => Err(BackendError::StalePreview),
             StatusCode::FORBIDDEN => Err(BackendError::Expired),
             StatusCode::UNPROCESSABLE_ENTITY => Err(BackendError::Full),
+            StatusCode::GONE => Err(BackendError::Spent),
             StatusCode::UNAUTHORIZED => Err(BackendError::Refused),
             _ => Err(BackendError::Malformed),
         }

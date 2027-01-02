@@ -462,3 +462,36 @@ async fn a_connector_that_cannot_reach_the_token_service_does_not_start() {
     );
     assert!(!said.contains("serving"), "{said}");
 }
+
+/// Spent credentials are remembered by the record store, which outlives a
+/// connector. Two connectors here share one credential file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_or_second_connector_refuses_a_spent_read_credential() {
+    let mut world = World::new_at(just_now());
+    let mut service = world.token_service();
+    let files = Files::new(&world, &service);
+    let mut store = files.record_store();
+    store.wait_for("record store on").await;
+
+    let mut connector = files.connector(&world, None);
+    let gateway = Gateway::new(&world, &connector.wait_for("serving").await);
+    let (body, credential) = read_by(&mut world, &mut service, 1).await;
+    let (status, record) = gateway.read(&body, &credential).await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    connector.child.start_kill().unwrap();
+    connector.exit().await;
+
+    // The second of these runs beside the first.
+    let mut running = Vec::new();
+    for id in [2, 3] {
+        let mut later = files.connector(&world, None);
+        let gateway = Gateway::new(&world, &later.wait_for("serving").await);
+        let (status, refusal) = gateway.read(&body, &credential).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{refusal}");
+        // A new credential from the gateway reads at once.
+        let (next, fresh) = read_by(&mut world, &mut service, id).await;
+        let (status, record) = gateway.read(&next, &fresh).await;
+        assert_eq!(status, StatusCode::OK, "{record}");
+        running.push(later);
+    }
+}

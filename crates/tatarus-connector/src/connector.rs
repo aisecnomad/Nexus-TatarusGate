@@ -661,6 +661,12 @@ fn backend_failure(id: &RequestId, error: BackendError, operation: OperationId) 
         BackendError::Full => tool_error(id, "record_full"),
         BackendError::StalePreview => tool_error(id, "stale_preview"),
         BackendError::Expired => refusal_reply(Some(id), &AuthFailure::InvalidToken.refusal()),
+        // The store remembers what this process does not: an earlier or a
+        // second connector used the credential.
+        BackendError::Spent => {
+            tracing::warn!(%operation, "the record store has already taken this operation");
+            refusal_reply(Some(id), &AuthFailure::InvalidToken.refusal())
+        }
         // Everything else is the deployment's. The caller is told to retry,
         // or that the fate of its write is unknown; nothing more.
         BackendError::Refused | BackendError::Malformed | BackendError::Unavailable => {

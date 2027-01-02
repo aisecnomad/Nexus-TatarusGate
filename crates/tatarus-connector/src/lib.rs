@@ -18,7 +18,9 @@
 //!   and carrying the scope the tool needs ([`Authorizer`]). A signed operation
 //!   binds the exact bytes, pinned tool, decision versions and durable intent.
 //!   Even the first presentation must match. Reads consume the credential.
-//!   Repeating a write can only resolve its existing commit.
+//!   Repeating a write can only resolve its existing commit. The connector
+//!   remembers this in memory; the backend keeps the lasting list of used
+//!   operations, so a restart does not free a credential.
 //! - The binary requires a signed annotation task for any write. Without
 //!   `--annotation-task` the connector serves reads only. Embeddings can
 //!   select the same policy with [`Connector::with_annotation_task`].

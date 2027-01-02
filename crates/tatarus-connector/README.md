@@ -41,13 +41,19 @@ tatarus-connector backend \
 
 On every restart, omit `--seed` and use the same `--state-dir`. The backend refuses to reseed an existing directory, start without its snapshot, or share an active store with another writer. For separate connector and backend users, also specify `--connector-uid` and `--socket-group` as described by `backend --help`.
 
-A snapshot holds the records, note identifiers, retractions and consumed authorizations together. The service synchronizes the staged snapshot, rechecks expiry, publishes it atomically and synchronizes its directory before acknowledging a write. If that last step fails, stop the backend and reopen its store before reconciling. The checksum detects corruption. Protect the volume against unauthorized edits, rollback and disclosure, including in backups. Restoring an older snapshot can re-enable a spent approval.
+A snapshot holds the records, note identifiers, retractions and consumed authorizations together. The service synchronizes the staged snapshot, rechecks expiry, publishes it atomically and synchronizes its directory before acknowledging a write. If that last step fails, stop the backend and reopen its store before reconciling. The checksum detects corruption. Protect the volume against unauthorized edits, rollback and disclosure, including in backups. Restoring an older snapshot can re-enable a spent approval or [a spent read credential](#a-credential-is-used-once).
 
 This single-writer pilot rewrites the whole snapshot on a change and caps it at 16 MiB. It refuses updates beyond that bound and never evicts a consumed approval. Independent replicas require a shared transactional authority for the records and both uniqueness checks. The library's `MemoryBackend::new` is ephemeral and intended for tests.
 
 ## A credential is used once
 
-A read spends its credential when it is sent to the backend, even if the answer is lost or unreadable. The same credential is accepted again only if nothing was sent, or if the backend refused the connector's own credential. Otherwise ask the gateway for a new call.
+The connector refuses a credential it has used, and keeps that list in memory. The lasting record is the backend's. The connector sends the operation of each credential with its call. The store writes the operation to the arrival ledger, `arrivals.v1.jsonl` in the state directory, before it hands out a record, and loads the ledger at start. A read credential that returned a record is therefore refused after a connector restart, after a backend restart, and by a second connector on the same store. A write the store refused as full, stale or expired is not made later with the same credential. Repeating a committed write returns its commit. A call for a record that does not exist is not listed, because no record is added to a store after it is made.
+
+A read spends its credential when it is sent to the backend, even if the answer is lost or unreadable. The connector accepts the same credential again only if nothing was sent, or if the backend refused the connector's own credential. Otherwise ask the gateway for a new call.
+
+Keep the ledger with the snapshot. Deleting it, restoring an older volume, or starting a second store with the same records allows a read credential again until it expires, about a minute after it was issued. A full ledger stops attributed reads and writes. `tatarus-connector export-arrivals` verifies and exports it; entries of kind `refused` are writes the store refused. A backend from before that kind does not open a ledger that holds one, so after the first such line it cannot be rolled back on the same state directory.
+
+An embedding that implements `BackendPort` itself must refuse a second call for an operation in the same way.
 
 ## Pin the connector's decision versions
 

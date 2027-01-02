@@ -608,3 +608,103 @@ fn sanitized_connector_logger_escapes_control_and_terminal_injection() {
     assert!(output.contains("\\u{1b}"));
     assert!(output.contains("\\\"quoted\\\""));
 }
+
+/// One store process: its durable state, its socket and a client of it.
+struct Served {
+    client: UdsBackend,
+    stop: oneshot::Sender<()>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Served {
+    fn start(dir: &std::path::Path, seed: Option<Vec<Record>>) -> Self {
+        let socket = dir.join("backend.sock");
+        let policy = PeerCredPolicy::current_process().unwrap();
+        let store = Arc::new(
+            MemoryBackend::open_durable(
+                &dir.join("store"),
+                policy.uid,
+                seed,
+                Arc::new(SystemClock),
+            )
+            .unwrap(),
+        );
+        let listener = UdsListener::bind(&socket, SocketMode::OwnerOnly).unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let serving = serve_backend_with_options(
+            listener,
+            policy,
+            ServerLimits::default(),
+            store,
+            Arc::new(credential()),
+            BackendServerOptions {
+                require_attribution: true,
+            },
+            async {
+                drop(stopped.await);
+            },
+        );
+        Self {
+            client: UdsBackend::new(&socket, policy, credential()),
+            stop,
+            server: tokio::spawn(async {
+                serving.await.unwrap();
+            }),
+        }
+    }
+
+    async fn stop(self) {
+        self.stop.send(()).ok();
+        self.server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_store_takes_a_read_operation_once_also_after_its_own_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = sample_record();
+    let missing = RecordId::parse("inv-404").unwrap();
+    let found = sample_attribution(1, 0x11, "pod-gw-01");
+    let not_found = sample_attribution(2, 0x22, "pod-gw-01");
+
+    let store = Served::start(dir.path(), Some(vec![record.clone()]));
+    store
+        .client
+        .read_attributed(&record.id, &found)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.client.read_attributed(&missing, &not_found).await,
+        Err(BackendError::NotFound)
+    );
+    let again = store.client.read_attributed(&record.id, &found).await;
+    assert_eq!(again, Err(BackendError::Spent));
+    store.stop().await;
+
+    // The same two calls once more. No record is added to a store after it
+    // is made, so the missing one is still missing and needs no memory.
+    let store = Served::start(dir.path(), None);
+    let again = store.client.read_attributed(&record.id, &found).await;
+    assert_eq!(again, Err(BackendError::Spent));
+    assert_eq!(
+        store.client.read_attributed(&missing, &not_found).await,
+        Err(BackendError::NotFound)
+    );
+    let next = sample_attribution(3, 0x33, "pod-gw-01");
+    store
+        .client
+        .read_attributed(&record.id, &next)
+        .await
+        .unwrap();
+    store.stop().await;
+
+    // Neither a refused second call nor a missing record leaves a line.
+    let owner = PeerCredPolicy::current_process().unwrap().uid;
+    let entries =
+        verify_arrival_log(&dir.path().join("store"), owner, DEFAULT_MAX_ARRIVAL_BYTES).unwrap();
+    let operations: Vec<_> = entries
+        .iter()
+        .map(|entry| entry.record.attribution.operation.clone())
+        .collect();
+    assert_eq!(operations, [found.operation, next.operation]);
+}
