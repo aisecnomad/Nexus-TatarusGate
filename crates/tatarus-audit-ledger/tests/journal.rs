@@ -817,3 +817,38 @@ fn journal_refuses_symlinked_directories_parent_traversal_and_writable_modes() {
     fs::set_permissions(f.data.path(), fs::Permissions::from_mode(0o700)).unwrap();
     assert!(DurableAuditLedger::open_read_only(f.config(), floor).is_ok());
 }
+
+#[test]
+fn changed_journal_directories_stop_writes_and_snapshot_exports() {
+    let f = Fixture::new();
+    let mut journal = DurableAuditLedger::create(f.config()).unwrap();
+    let floor = journal.head().unwrap();
+    let snapshot = DurableAuditLedger::open_read_only(f.config(), floor).unwrap();
+    let (_, _, enrolled) = f.world.enrol_node("pilot", T0);
+
+    fs::set_permissions(f.witness.path(), fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(snapshot.write_receipt_stream(&mut Vec::new()).is_err());
+    fs::set_permissions(f.witness.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    snapshot.write_receipt_stream(&mut Vec::new()).unwrap();
+
+    // A replacement with valid permissions is still a different directory.
+    let outer = TempDir::new().unwrap();
+    let moved = outer.path().join("moved");
+    fs::rename(f.data.path(), &moved).unwrap();
+    fs::create_dir(f.data.path()).unwrap();
+    fs::set_permissions(f.data.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(
+        snapshot.write_receipt_stream(&mut Vec::new()),
+        Err(Error::Mismatch)
+    ));
+    assert!(matches!(
+        journal.register_node_chain(enrolled.chain, T0),
+        Err(Error::Mismatch)
+    ));
+    assert!(matches!(journal.head(), Err(Error::Unavailable)));
+    assert_eq!(
+        fs::metadata(moved.join("audit.log")).unwrap().len(),
+        floor.bytes
+    );
+    assert!(!f.data.path().join("audit.log").exists());
+}

@@ -1,7 +1,7 @@
 //! The independent VersionGuard is the commit point. Encrypted data is flushed first.
 //! Replay validates a second, externally retained minimum in case both files were restored.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 
@@ -78,8 +78,32 @@ impl GuardMode {
     }
 }
 
+// Descriptor-relative operations keep I/O on the original directories. Also
+// check their public names so a writer cannot acknowledge a detached history.
+struct DirectoryPin {
+    path: std::path::PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl DirectoryPin {
+    fn same_directory(&self, other: &Self) -> bool {
+        self.dev == other.dev && self.ino == other.ino
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        let (_, current) = open_verified_dir(&self.path)?;
+        if !self.same_directory(&current) {
+            return Err(Error::Mismatch);
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Storage<'a> {
     guard: GuardMode,
+    data_pin: DirectoryPin,
+    head_pin: DirectoryPin,
     file: File,
     key: &'a Secret<32>,
     binding: Sha256Digest,
@@ -87,6 +111,11 @@ pub(super) struct Storage<'a> {
 }
 
 impl<'a> Storage<'a> {
+    fn check_directories(&self) -> Result<(), Error> {
+        self.data_pin.check()?;
+        self.head_pin.check()
+    }
+
     /// Reauthenticate committed frames without moving the writer's file offset.
     /// The caller publishes an export only after this pass reaches the retained head.
     pub(super) fn visit(
@@ -94,6 +123,7 @@ impl<'a> Storage<'a> {
         mut apply: impl FnMut(Event) -> Result<(), Error>,
     ) -> Result<(), Error> {
         use std::os::unix::fs::FileExt as _;
+        self.check_directories()?;
         let expected = self.head;
         let is_exclusive = matches!(self.guard, GuardMode::Exclusive(_));
         let pin = self.guard.highest()?.ok_or(Error::Mismatch)?;
@@ -182,7 +212,7 @@ impl<'a> Storage<'a> {
         } else if after.0 < pin.0 || (after.0 == pin.0 && after.1 != pin.1) || final_len < after.0 {
             return Err(Error::Mismatch);
         }
-        Ok(())
+        self.check_directories()
     }
 }
 
@@ -204,7 +234,7 @@ fn path_spelling_is_plain(path: &std::path::Path) -> bool {
         })
 }
 
-fn open_verified_dir(path: &std::path::Path) -> Result<(File, fs::Metadata), Error> {
+fn open_verified_dir(path: &std::path::Path) -> Result<(File, DirectoryPin), Error> {
     if !path_spelling_is_plain(path)
         || path
             .components()
@@ -268,14 +298,21 @@ fn open_verified_dir(path: &std::path::Path) -> Result<(File, fs::Metadata), Err
         cur = next;
     }
     let meta = cur.metadata()?;
-    Ok((cur, meta))
+    Ok((
+        cur,
+        DirectoryPin {
+            path: absolute,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+    ))
 }
 
 impl<'a> Storage<'a> {
     pub(super) fn open(config: &JournalConfig<'a>, create: bool) -> Result<Self, Error> {
         let (data_dir, data) = open_verified_dir(config.data_dir)?;
         let (head_dir, head) = open_verified_dir(config.head_dir)?;
-        if data.dev() == head.dev() && data.ino() == head.ino() {
+        if data.same_directory(&head) {
             return Err(Error::Mismatch);
         }
         // Lock both pinned directory descriptors. Another process cannot point
@@ -320,6 +357,8 @@ impl<'a> Storage<'a> {
                 _writer: writer,
                 commit,
             })),
+            data_pin: data,
+            head_pin: head,
             file,
             key: config.key,
             binding,
@@ -333,7 +372,7 @@ impl<'a> Storage<'a> {
     pub(super) fn open_read_only(config: &JournalConfig<'a>) -> Result<Self, Error> {
         let (data_dir, data) = open_verified_dir(config.data_dir)?;
         let (head_dir, head) = open_verified_dir(config.head_dir)?;
-        if data.dev() == head.dev() && data.ino() == head.ino() {
+        if data.same_directory(&head) {
             return Err(Error::Mismatch);
         }
         let _ = VersionGuard::read_highest_in_dir(&head_dir, "audit-head", KIND, "tip")?;
@@ -360,6 +399,8 @@ impl<'a> Storage<'a> {
                 head_dir,
                 name: "audit-head",
             },
+            data_pin: data,
+            head_pin: head,
             file,
             key: config.key,
             binding,
@@ -409,6 +450,7 @@ impl<'a> Storage<'a> {
     }
 
     pub(super) fn append(&mut self, plain: &[u8]) -> Result<(), Error> {
+        self.check_directories()?;
         if self.file.metadata()?.len() != self.head.bytes {
             return Err(Error::Mismatch);
         }
@@ -426,6 +468,7 @@ impl<'a> Storage<'a> {
         self.file.write_all(&sealed)?;
         self.file.sync_all()?;
         self.guard.accept(next.bytes, &next.digest)?;
+        self.check_directories()?;
         self.head = next;
         Ok(())
     }
@@ -435,6 +478,7 @@ impl<'a> Storage<'a> {
         floor: JournalHead,
         mut apply: impl FnMut(Event) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.check_directories()?;
         let (bytes, digest) = self.guard.highest()?.ok_or(Error::Mismatch)?;
         let size = self.file.metadata()?.len();
         if floor.bytes == 0 || bytes < floor.bytes || size < bytes {
@@ -468,11 +512,12 @@ impl<'a> Storage<'a> {
         if !saw_floor || self.head.digest != digest {
             return Err(Error::Mismatch);
         }
-        Ok(())
+        self.check_directories()
     }
 
     // Only after ALL signature checks pass. Never remove a suffix on ordinary startup.
     pub(super) fn finish(&mut self, repair: bool, floor: JournalHead) -> Result<(), Error> {
+        self.check_directories()?;
         if repair && self.head != floor {
             return Err(Error::Mismatch);
         }

@@ -452,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_symlink_world_readable_or_tampered_cursor_file() {
+    fn refuses_symlink_hard_link_world_readable_or_tampered_cursor_file() {
         let dir = private_dir();
         let real = dir.path().join("real.json");
         let link = dir.path().join("link.json");
@@ -460,6 +460,12 @@ mod tests {
         fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
         symlink(&real, &link).unwrap();
         assert!(IntentCursorStore::open(&link).is_err());
+
+        let hard = dir.path().join("hard.json");
+        fs::hard_link(&real, &hard).unwrap();
+        assert!(IntentCursorStore::open(&real).is_err());
+        fs::remove_file(&hard).unwrap();
+        assert!(IntentCursorStore::open(&real).is_ok());
 
         // Group-readable file is refused.
         fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
