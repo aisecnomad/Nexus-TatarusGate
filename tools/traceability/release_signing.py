@@ -152,7 +152,8 @@ def authorize_services(args: argparse.Namespace) -> bytes:
         keys = {candidate.verify_role("builder", args.trust, staged, candidate.encode(build),
                                       candidate.BUILD)}
         for role in REVIEWERS:
-            keys.add(candidate.verify_role(role, args.trust, inputs, record, NAMESPACE))
+            keys.add(candidate.verify_role(role, args.trust, inputs, record, NAMESPACE,
+                                           hardware=args.custody == "hardware"))
         if len(keys) != 3:
             raise ValueError("builder and signing reviewers must be distinct")
         matrix = []
@@ -224,6 +225,8 @@ def main() -> int:
             sub.add_argument("--request-sha256", required=True)
         if name == "authorize":
             sub.add_argument("--input-commit", required=True)
+        if name in ("request", "authorize"):
+            candidate.add_custody_argument(sub)
     args = parser.parse_args()
     try:
         sys.stdout.buffer.write(args.fn(args))

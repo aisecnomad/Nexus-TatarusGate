@@ -37,6 +37,7 @@ class ServiceSigning(unittest.TestCase):
         args.output = case.root / "out"
         args.reviewed = args.output / "reviewed"
         args.action = "request"
+        args.custody = "rehearsal"
         (args.trust / "trusted_root.json").write_bytes(b"independently provisioned root")
         # Reuse the verifier's service-specific DSSE and inventory fixtures.
         self.proofs = case.root / "attachments"
@@ -216,6 +217,24 @@ class ServiceSigning(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "public signing input"):
             signing.authorize(self.args)
 
+    def test_hardware_custody_refuses_a_file_backed_reviewer_key(self):
+        # Both reviewer signatures in this rehearsal come from file-backed
+        # Ed25519 keys. Under `--custody hardware` the first reviewer check
+        # must refuse one, before any signature is accepted.
+        self.args.custody = "hardware"
+        with self.assertRaises(ValueError) as refused:
+            signing.authorize(self.args)
+        self.assertRegex(str(refused.exception), "maintainer-1 signature check failed")
+        self.assertIsNotNone(refused.exception.__cause__)
+        self.assertIn("hardware-held FIDO2", str(refused.exception.__cause__))
+        self.assertFalse(self.args.reviewed.exists())
+
+    def test_rehearsal_custody_still_accepts_the_file_backed_drill_keys(self):
+        self.args.custody = "rehearsal"
+        matrix = json.loads(signing.authorize(self.args))["include"]
+        self.assertEqual([entry["name"] for entry in matrix],
+                         list(signing.candidate.BINARIES))
+
 
 class SigningWorkflow(unittest.TestCase):
     def test_explicit_opt_in_and_separate_roles(self):
@@ -228,6 +247,7 @@ class SigningWorkflow(unittest.TestCase):
             self.assertEqual(JOBS[name]["permissions"], {"contents": "read"})
         for name in ("service-authorization", "service-signatures"):
             self.assertEqual(JOBS[name]["environment"], "release-1a-signing")
+        self.assertIn("--custody hardware", json.dumps(JOBS["service-authorization"]["steps"]))
         generator = JOBS["service-provenance"]
         self.assertEqual(generator["needs"], "service-authorization")
         self.assertEqual(generator["uses"], JOBS["provenance"]["uses"])

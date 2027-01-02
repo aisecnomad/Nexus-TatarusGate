@@ -6,7 +6,13 @@ What the repository's rulesets enforce and what they do not. Rulesets are owner 
 
 The GitHub API returned two active rulesets on 13 December 2026. A fresh
 read of [the main ruleset](https://github.com/aisecnomad/Nexus-TatarusGate/rules/28669761)
-on 1 January 2027 confirmed the review requirement was still pending.
+on 1 January 2027 confirmed the review requirement was still pending. A
+same-day run of `tools/governance/apply-review-gate.sh --check` reported
+exactly two remaining gaps: `required_approving_review_count` is 0 (expected 1)
+and `require_last_push_approval` is false (expected true). The write invitation
+to the second maintainer (`Immanueldahunsi`, sent 19 December 2026) has since
+expired unaccepted, so it must be resent before the roster precondition for
+enabling the gate can be reconfirmed.
 
 ### Ruleset `main` (28669761), applied 2026-12-07
 
@@ -67,6 +73,14 @@ CI validates the committed recommendation on every PR. It cannot change or prove
    strict Verified CI. Keep the bypass list empty.
    Apply only these two review changes in the live settings once the rehearsal passes.
    Do not replace the live ruleset with a static copy or lower a stronger review count.
+   The rehearsal passed on 1 January 2027 in the public staging repository
+   [`aisecnomad/tatarusgate-gate-rehearsal`](https://github.com/aisecnomad/tatarusgate-gate-rehearsal)
+   (public because repository rulesets require a paid plan on private repositories):
+   ruleset 31044639 mirrored the recommended review rules, an unapproved pull
+   request was refused with HTTP 405 ("New changes require approval from
+   someone other than the last pusher") and `REVIEW_REQUIRED`, and a direct
+   push to `main` was declined with a rule violation. The staging repository
+   and its blocked pull request are kept as evidence.
 3. Follow the [maintainer procedure](../how-to/add-a-maintainer.md) to
    check current access and enforcement. Obtain a fresh export with an
    identity that can read the direct collaborator list and bypass list. In a
@@ -104,15 +118,15 @@ does not satisfy the separate two-maintainer release policy.
 
 ## Repository description
 
-After the scope change lands, the owner should update the GitHub **About**
-description to match the [README](../../README.md). Proposed wording follows.
+On 1 January 2027 the owner updated the GitHub **About** description to match
+the [README](../../README.md), and verified the value through the repository
+API:
 
 > A deterministic MCP gateway for tool calls routed through Envoy.
 
-Reload the repository page and verify the public description. Record the
-date and result in the [coordination ledger](https://github.com/aisecnomad/Nexus-TatarusGate/issues/1).
-The broader Agent Control Plane remains a design goal. Editing the README
-or applying branch protection leaves the GitHub description unchanged.
+The broader Agent Control Plane remains a design goal. Editing the README or
+applying branch protection does not change this setting; a scope change must
+review the public description in the same change.
 
 ## Settings outside rulesets
 

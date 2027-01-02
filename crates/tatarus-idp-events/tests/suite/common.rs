@@ -29,6 +29,34 @@ pub fn now() -> UnixMillis {
 /// This receiver's audience.
 pub const AUDIENCE: &str = "https://revocation.gate.example/v1/revocations/idp-events";
 
+/// The relay the tests present. Production passes the SPIFFE ID the listener
+/// authenticated; these tests use the same gate with a fixed id.
+pub const RELAY_PEER: &str = "spiffe://dev.example/ns/system/sa/relay";
+
+/// [`tatarus_idp_events::push::handle`] as the listener calls it, after the
+/// peer has matched the configured relay.
+pub fn handle<R, S, P>(
+    receiver: &tatarus_idp_events::Receiver<R, S, P>,
+    request: &http::Request<bytes::Bytes>,
+    now: UnixMillis,
+) -> (
+    http::Response<bytes::Bytes>,
+    Option<tatarus_idp_events::Delivery>,
+)
+where
+    R: tatarus_idp_events::EventResolver,
+    S: tatarus_idp_events::RevocationSink,
+    P: tatarus_idp_events::ReplayStore,
+{
+    tatarus_idp_events::push::handle(
+        receiver,
+        request,
+        now,
+        tatarus_idp_events::TransportPrincipal::authenticated(RELAY_PEER),
+        RELAY_PEER,
+    )
+}
+
 /// Issuer A: an Okta-like organisation of tenant `acme`, signing with ES256
 /// under two keys (a rotation in progress). Its users' tokens come from its
 /// authorisation server, a different issuer string.
