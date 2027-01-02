@@ -18,12 +18,12 @@ use anyhow::{Context, Result, ensure};
 use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
 use serde::{Deserialize, Serialize, Serializer};
 use tatarus_audit_ledger::{
-    AuditAlert, AuditAlertKind, AuditLedger, ReceiptEnvelopePayload, SignedReceipt,
+    AuditAlert, AuditAlertKind, AuditLedger, NodeInstanceId, ReceiptEnvelopePayload, SignedReceipt,
     reconcile_replica_union,
 };
-use tatarus_canon::{Limits, canonical_bytes_of, parse_as};
+use tatarus_canon::{Limits, Value, canonical_bytes_of, from_value, parse_as};
 use tatarus_core::{
-    Clock, Jti, KeyCustody, OperationId, Sha256Digest, SpiffeId, SystemClock, TicketId,
+    Clock, Jti, KeyCustody, OperationId, PodUid, Sha256Digest, SpiffeId, SystemClock, TicketId,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
@@ -701,6 +701,47 @@ fn check_join_budget(
     Ok(())
 }
 
+/// The members of a node certificate and of a receipt payload that name an
+/// event in a refusal. They are read before any signature is checked, so the
+/// message says that the event claims them. Nothing else of the record is shown.
+#[derive(Deserialize)]
+struct ClaimedChain {
+    subject: SpiffeId,
+    pod_uid: Option<PodUid>,
+}
+
+#[derive(Deserialize)]
+struct ClaimedReceipt {
+    body: ClaimedBody,
+}
+
+#[derive(Deserialize)]
+struct ClaimedBody {
+    node_id: SpiffeId,
+    pod_uid: Option<PodUid>,
+    seq: u64,
+}
+
+fn claimed<T: serde::de::DeserializeOwned>(envelope: &Envelope) -> Option<T> {
+    parse_as(&envelope.payload, &Limits::DEFAULT).ok()
+}
+
+/// `position` counts the events of the stream from 1.
+fn refused_chain(position: usize, chain: &NodeChain) -> String {
+    let claim = claimed::<ClaimedChain>(&chain.node_certificate).map_or_else(String::new, |c| {
+        format!(" claiming {}", NodeInstanceId::new(c.subject, c.pod_uid))
+    });
+    format!("receipt stream event {position} (node chain{claim}) was refused")
+}
+
+fn refused_receipt(position: usize, receipt: &SignedReceipt) -> String {
+    let claim = claimed::<ClaimedReceipt>(&receipt.envelope).map_or_else(String::new, |c| {
+        let node = NodeInstanceId::new(c.body.node_id, c.body.pod_uid);
+        format!(" claiming {node}, sequence {}", c.body.seq)
+    });
+    format!("receipt stream event {position} (receipt{claim}) was refused")
+}
+
 fn receipt_ledger(
     path: &Path,
     identity: SpiffeId,
@@ -708,10 +749,10 @@ fn receipt_ledger(
     now: tatarus_core::UnixMillis,
     budget: &ScanBudget,
 ) -> Result<(AuditLedger, ReceiptCounts, usize)> {
-    let (events, reserved): (Vec<ReceiptEvent>, _) = match budget.capacity {
+    let (events, reserved): (Vec<Value>, _) = match budget.capacity {
         Some(plan) => plan.receipts(path)?,
         None => {
-            let events: Vec<ReceiptEvent> =
+            let events: Vec<Value> =
                 parse_as(&read(path, budget.stream.max_bytes)?, &budget.stream)?;
             ensure!(
                 events.len() <= budget.events,
@@ -720,18 +761,32 @@ fn receipt_ledger(
             (events, 0)
         }
     };
+    // Each event gets its type on its own, so that one that cannot be read is
+    // named by its position.
+    let events = (1_usize..)
+        .zip(events)
+        .map(|(position, event)| {
+            from_value::<ReceiptEvent>(&event)
+                .with_context(|| format!("receipt stream event {position} was refused"))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut ledger = AuditLedger::new(identity);
     let mut counts = ReceiptCounts::default();
-    for event in events {
+    for (position, event) in (1_usize..).zip(events) {
         match event {
             ReceiptEvent::Register(chain) => {
-                ledger.register_historical_node_chain(chain, roots, now)?;
+                ledger
+                    .register_historical_node_chain(chain.clone(), roots, now)
+                    .with_context(|| refused_chain(position, &chain))?;
             }
             ReceiptEvent::Receipt(receipt) => {
-                ledger.append_historical_receipt(&receipt, roots, now)?;
+                let refused = || refused_receipt(position, &receipt);
+                ledger
+                    .append_historical_receipt(&receipt, roots, now)
+                    .with_context(refused)?;
                 // Only count receipts the ledger accepted, using the same signed payload.
                 let payload: ReceiptEnvelopePayload =
-                    parse_as(&receipt.envelope.payload, &Limits::DEFAULT)?;
+                    parse_as(&receipt.envelope.payload, &Limits::DEFAULT).with_context(refused)?;
                 if let Some(operation) = payload.body.operation_id {
                     count(&mut counts.operations, operation);
                 }
@@ -1107,9 +1162,13 @@ async fn run_within(args: Args, report_limit: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::receipt_ledger::tests::{Fixture, fixture, signed_receipt};
     use clap::Parser;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+    use tatarus_audit_ledger::LedgerError;
     use tatarus_core::UnixMillis;
+    use tatarus_crypto::dsse;
+    use tatarus_trust::payload_type;
 
     fn private_tempdir() -> tempfile::TempDir {
         tempfile::Builder::new()
@@ -1505,6 +1564,97 @@ mod tests {
                 .derive(DerivationMaster::SessionSeal, &caller, &[b"test"])
                 .is_err()
         );
+    }
+
+    /// Reads `events` as the receipt stream of one scan. `large` selects the
+    /// `large_scan_max_bytes` reader; without it the capacity plan reads.
+    fn load(
+        fix: &Fixture,
+        events: &[serde_json::Value],
+        large: Option<u64>,
+    ) -> Result<(AuditLedger, ReceiptCounts, usize)> {
+        let dir = private_tempdir();
+        let path = dir.path().join("receipts.json");
+        crate::write_new(&path, &serde_json::to_vec(events).unwrap()).unwrap();
+        let budget = ScanBudget::new(10, 0, 1_000, large, None).unwrap();
+        receipt_ledger(&path, fix.ledger_id.clone(), &fix.roots, fix.now, &budget)
+    }
+
+    #[test]
+    fn a_refused_receipt_event_is_named_and_its_record_is_not_shown() {
+        const HIDDEN: &str = "hidden_record_content";
+        const NODE: &str = "spiffe://tatarus.example/ns/gateway/sa/processor#pod-proc-0";
+        let fix = fixture();
+        let register = |chain: &NodeChain| serde_json::json!({"kind":"register","value":chain});
+        let receipt = |signed: &SignedReceipt| serde_json::json!({"kind":"receipt","value":signed});
+        let (first, link) = signed_receipt(&fix, 1, None, 1);
+        let (second, next_link) = signed_receipt(&fix, 2, Some(link), 2);
+        let stream = |third: serde_json::Value| [register(&fix.node_chain), receipt(&first), third];
+        let signed = |payload: &[u8]| SignedReceipt {
+            envelope: dsse::sign(payload_type::RECEIPT, payload, &[&fix.node_key]).unwrap(),
+        };
+        for large in [None, Some(1 << 20)] {
+            let (_, counts, _) = load(&fix, &stream(receipt(&second)), large).unwrap();
+            assert_eq!(counts.operations.len(), 2);
+        }
+
+        // The content changes after signing, so the signature fails.
+        let mut altered = second.clone();
+        let text = String::from_utf8(altered.envelope.payload.clone()).unwrap();
+        altered.envelope.payload = text.replace("get_record", HIDDEN).into_bytes();
+        // A valid signature over a payload that is not in canonical form.
+        let spaced = signed(&[b" ".as_slice(), &second.envelope.payload].concat());
+        // A receipt that skips a sequence number.
+        let (skips, _) = signed_receipt(&fix, 3, Some(next_link), 3);
+        // A payload that states no node and no sequence.
+        let unreadable = signed(HIDDEN.as_bytes());
+        let claim = |seq| format!("(receipt claiming {NODE}, sequence {seq})");
+        for (third, event, reason) in [
+            (altered, claim(2), "signature verification failed"),
+            (spaced, claim(2), "not valid RFC 8785 canonical JSON"),
+            (skips, claim(3), "receipt sequence gap or replay"),
+            (
+                unreadable,
+                "(receipt)".to_owned(),
+                "not valid RFC 8785 canonical JSON",
+            ),
+        ] {
+            let error = load(&fix, &stream(receipt(&third)), None).err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                format!("receipt stream event 3 {event} was refused")
+            );
+            assert!(error.downcast_ref::<LedgerError>().is_some());
+            let shown = format!("{error:#} {error:?}");
+            assert!(shown.contains(reason), "the reason {reason} is missing");
+            assert!(!shown.contains(HIDDEN), "record content is shown");
+        }
+
+        // A chain that the pinned roots did not certify.
+        let foreign = fixture().node_chain;
+        let error = load(&fix, &[register(&foreign)], None).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!("receipt stream event 1 (node chain claiming {NODE}) was refused")
+        );
+        assert!(matches!(
+            error.downcast_ref::<LedgerError>(),
+            Some(LedgerError::InvalidNodeChain(_))
+        ));
+
+        // An event that is not of the stream's form stops the read itself.
+        let mut extra = receipt(&second);
+        extra["value"][HIDDEN] = serde_json::json!(HIDDEN);
+        let unknown_kind = serde_json::json!({"kind":HIDDEN,"value":{}});
+        for large in [None, Some(1 << 20)] {
+            for third in [&extra, &unknown_kind] {
+                let error = load(&fix, &stream(third.clone()), large).err().unwrap();
+                assert_eq!(error.to_string(), "receipt stream event 3 was refused");
+                let shown = format!("{error:#} {error:?}");
+                assert!(shown.contains("does not fit the type"), "no reason");
+                assert!(!shown.contains(HIDDEN), "record content is shown");
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

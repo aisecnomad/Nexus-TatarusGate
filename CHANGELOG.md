@@ -49,6 +49,9 @@ until the first stable release.
 - The README describes what the binaries do today and lists the rest as
   planned. The problem statement, control plane design, platform comparison,
   design diagrams and proposed editions moved to `docs/background.md`.
+- If `tatarusctl reconcile-wal` refuses an event of the receipt stream, the
+  error names its position and, where the event states them, the node and the
+  sequence number that it claims. What is refused is unchanged.
 
 ### Added
 - The Helm chart supports automatic signing certificate refresh. Set

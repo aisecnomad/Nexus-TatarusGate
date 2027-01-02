@@ -78,6 +78,15 @@ current clock. Obtain this stream from the actual receipt producer and
 retain its collection record; a receipt fixture cannot close a deployment
 finding.
 
+The command reads every event before it verifies the first one, and stops
+at an event that it refuses. The error names that event by its position in
+the stream, counting from 1. For a receipt it adds the node and the
+sequence number, and for a node chain the node, where the event states
+them. These are read before any signature is checked, so the error says
+that the event claims them. An event that is not of the form above is named
+by its position alone. Besides the reason for the refusal, the error shows
+nothing else of the record.
+
 For the first scan only, establish the baseline under independent
 supervision. Set `CONFIG` to that protected configuration and `OUT` to a
 new absolute directory outside the witness directory. Its parent must
