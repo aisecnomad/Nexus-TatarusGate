@@ -45,6 +45,10 @@ A snapshot holds the records, note identifiers, retractions and consumed authori
 
 This single-writer pilot rewrites the whole snapshot on a change and caps it at 16 MiB. It refuses updates beyond that bound and never evicts a consumed approval. Independent replicas require a shared transactional authority for the records and both uniqueness checks. The library's `MemoryBackend::new` is ephemeral and intended for tests.
 
+## A credential is used once
+
+A read spends its credential when it is sent to the backend, even if the answer is lost or unreadable. The same credential is accepted again only if nothing was sent, or if the backend refused the connector's own credential. Otherwise ask the gateway for a new call.
+
 ## Pin the connector's decision versions
 
 Pass `--decision-versions /etc/tatarus/versions.json` to `tatarus-connector serve` alongside its identity, trust and backend arguments. Supply the independently deployed Registry version and the exact set of applicable policy versions, including the platform floor. For example, a deployment with Registry 3, platform 4 and finance 1 uses this file.

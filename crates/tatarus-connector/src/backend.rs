@@ -54,7 +54,8 @@ pub enum BackendError {
     /// fault, never the caller's.
     #[error("the backend refused the connector's credential")]
     Refused,
-    /// The backend answered with something that is not its protocol.
+    /// The call was sent, and the backend's answer did not arrive or is not
+    /// its protocol. For a write see [`OutcomeUnknown`](Self::OutcomeUnknown).
     #[error("the backend's answer could not be read")]
     Malformed,
     /// The backend could not be reached, and nothing was sent.

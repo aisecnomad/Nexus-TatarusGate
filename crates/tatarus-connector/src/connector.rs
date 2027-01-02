@@ -455,12 +455,10 @@ impl Connector {
                 match self.backend.read_attributed(&record_id, &attribution).await {
                     Ok(record) => tool_result(&id, &record, false),
                     Err(error) => {
-                        if matches!(
-                            error,
-                            BackendError::Unavailable
-                                | BackendError::Refused
-                                | BackendError::Malformed
-                        ) {
+                        // Nothing was read, so the credential may be used
+                        // again. After any other failure the call had been
+                        // sent, and a second one could be a second read.
+                        if matches!(error, BackendError::Unavailable | BackendError::Refused) {
                             self.authorizer.unspend_if(&authorized, || {});
                         }
                         backend_failure(&id, error, authorized.operation)

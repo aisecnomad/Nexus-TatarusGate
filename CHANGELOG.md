@@ -114,6 +114,9 @@ until the first stable release.
   same conditions in the new floor, or the exception. A rollback lists it in
   its exceptions. No rule of the shipped floor can fail
   ([policy guide](docs/policy-guide.md#publish-time-proofs-and-rollout-lifecycle)).
+- `tatarus-connector`: a read whose answer is lost or unreadable after it was
+  sent to the backend keeps its credential spent. Before, the same credential
+  could read again.
 - The gateway now accepts complete, single-page `tools/list` responses with
   `resultType`, `ttlMs`, `cacheScope` and `_meta` as defined by the 2026-07-28
   revision. Previously it rejected this response shape from the MCP Python SDK.
