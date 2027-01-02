@@ -127,6 +127,14 @@ until the first stable release.
 - `tatarus-connector`: a read whose answer is lost or unreadable after it was
   sent to the backend keeps its credential spent. Before, the same credential
   could read again.
+- The cluster record now compares each Pod with the chart's render of the
+  deployment manifest's values: every argument, volume, mount, variable, probe
+  and securityContext. Before, it accepted a Pod that ran the listed images
+  with a directory mounted over the programs, `LD_PRELOAD`, a hook, a host
+  namespace, added privileges, another gateway configuration, one log replica
+  with no quorum, a replica outside the release, a replaced readiness probe or
+  an `emptyDir` in place of a state claim. In the test environment the
+  processor may also set the options of the approval pilot, and no others.
 - The gateway now accepts complete, single-page `tools/list` responses with
   `resultType`, `ttlMs`, `cacheScope` and `_meta` as defined by the 2026-07-28
   revision. Previously it rejected this response shape from the MCP Python SDK.

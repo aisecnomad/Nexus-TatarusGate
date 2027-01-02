@@ -17,7 +17,7 @@ contacts no service and reads no signature. Verify the build first.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path
@@ -73,6 +73,8 @@ class Deployment:
     delegation_check: bool = False
     publication_check: bool = False
     encrypted_ledger: bool = False
+    # The manifest's Helm values. The cluster record derives each Pod from them.
+    values: dict = field(default_factory=dict)
 
 
 def encode(record: dict) -> bytes:
@@ -391,6 +393,7 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
         namespace=record["namespace"], kubernetes_version=record["kubernetes_version"],
         containers=containers, options=options, adapters=bool(adapters), programs=programs,
         encrypted_ledger=encrypted, drill_timing=timing, delegation_check=delegation, publication_check=publication,
+        values=values,
     )
 
 

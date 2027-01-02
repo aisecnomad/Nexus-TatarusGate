@@ -38,11 +38,7 @@ class PrivateReview(unittest.TestCase):
         for node in chart.nodes["items"]:
             node["metadata"]["uid"] = "node-" + node["metadata"]["name"]
         chart.values.update(testEnvironmentDelegationCheck=True, testEnvironmentPublicationCheck=True)
-        for pod in chart.pods["items"]:
-            for container in pod["spec"]["containers"]:
-                probe = {"connector": "delegation", "processor": "publication"}.get(container["name"])
-                if probe:
-                    container["args"].append(f"--test-environment-{probe}-check")
+        installation.fixtures.set_sources(chart.pods, chart.values, installation.commission.RELEASE)
         summary, deployment = chart.capture(sources.before)
         sources.after = sources.before.copy()
         image = installation.fixtures.SERVICES

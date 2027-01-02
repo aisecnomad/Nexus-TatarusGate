@@ -53,14 +53,14 @@ def deep_merge(base: dict, patch: dict) -> dict:
     return merged
 
 
-def template(overrides: dict | None = None, *flags: str) -> subprocess.CompletedProcess:
+def template(overrides: dict | None = None, *flags: str, release: str = "r1a") -> subprocess.CompletedProcess:
     base_values = yaml.safe_load(FIXTURE.read_text(encoding="utf-8"))
     combined = deep_merge(base_values, overrides or {})
     return subprocess.run(
         [
             HELM,
             "template",
-            "r1a",
+            release,
             str(CHART),
             "--namespace",
             "tatarus-system",
@@ -78,8 +78,8 @@ def template(overrides: dict | None = None, *flags: str) -> subprocess.Completed
     )
 
 
-def render(overrides: dict | None = None, *, success: bool = True) -> list[dict]:
-    result = template(overrides)
+def render(overrides: dict | None = None, *, success: bool = True, release: str = "r1a") -> list[dict]:
+    result = template(overrides, release=release)
     if success:
         if result.returncode:
             raise AssertionError(result.stderr)
@@ -95,6 +95,52 @@ def refusal(overrides: dict, *flags: str) -> str:
     if not result.returncode or result.stdout:
         raise AssertionError(f"invalid values unexpectedly rendered: {overrides}")
     return result.stderr
+
+
+def admitted(workload: dict) -> dict:
+    """The Pod a controller creates from one workload, with what Kubernetes fills in and the chart leaves out."""
+    template = copy.deepcopy(workload["spec"]["template"])
+    spec, name = template["spec"], workload["metadata"]["name"]
+    if workload["kind"] == "StatefulSet":
+        # The claim templates become volumes of the Pod that the controller names.
+        claims = [{"name": claim["metadata"]["name"], "persistentVolumeClaim": {
+            "claimName": f"{claim['metadata']['name']}-{name}-0"}}
+            for claim in workload["spec"].get("volumeClaimTemplates") or []]
+        spec["volumes"] = claims + spec["volumes"]
+        spec.update(hostname=f"{name}-0", subdomain=workload["spec"]["serviceName"])
+        name += "-0"
+    else:
+        name += "-7d9f8b6c54-2hxqz"
+    for key in ("hostNetwork", "hostPID", "hostIPC"):
+        if spec.get(key) is False:
+            del spec[key]
+    spec.update(
+        serviceAccount=spec["serviceAccountName"], restartPolicy="Always", dnsPolicy="ClusterFirst",
+        schedulerName="default-scheduler", terminationGracePeriodSeconds=30, priority=0,
+        preemptionPolicy="PreemptLowerPriority", imagePullSecrets=[{"name": "registry-pull"}], nodeName="node",
+        tolerations=(spec.get("tolerations") or []) + [
+            {"key": f"node.kubernetes.io/{state}", "operator": "Exists", "effect": "NoExecute",
+             "tolerationSeconds": 300} for state in ("not-ready", "unreachable")])
+    for volume in spec["volumes"]:
+        for kind in ("secret", "configMap"):
+            if kind in volume:
+                volume[kind].setdefault("defaultMode", 420)
+    for container in spec["initContainers"] + spec["containers"]:
+        container.update(terminationMessagePath="/dev/termination-log", terminationMessagePolicy="File")
+        for port in container.get("ports", []):
+            port.setdefault("protocol", "TCP")
+        for probe in ("readinessProbe", "startupProbe"):
+            if probe in container:
+                container[probe] = {"timeoutSeconds": 1, "periodSeconds": 10, "successThreshold": 1,
+                                    "failureThreshold": 3, **container[probe]}
+    # Every Pod runs on the one node, which reports the image that the chart names.
+    status = {kind + "Statuses": [{"name": container["name"], "imageID": container["image"],
+                                   "state": state, "ready": True}
+                                  for container in spec[kind + "s"]]
+              for kind, state in (("initContainer", {"terminated": {"exitCode": 0}}),
+                                  ("container", {"running": {}}))}
+    return {"kind": "Pod", "spec": spec, "status": {**status, "phase": "Running"},
+            "metadata": {**template["metadata"], "name": name, "uid": name, "namespace": "tatarus-system"}}
 
 
 def by_kind(documents: list[dict], kind: str) -> list[dict]:
@@ -2441,8 +2487,8 @@ class CompositeChartTests(unittest.TestCase):
                 if container["name"] != "gateway":
                     self.assertEqual(container["image"], f"registry.invalid/tatarusgate/services@{digest}")
 
-    def deployed(self, overrides: dict) -> tuple[bytes, list[str], list[dict]]:
-        """Return the deployment manifest of a render, why its Pods are refused, and the render."""
+    def installation(self, overrides: dict, release: str = "r1a"):
+        """Return the manifest and image inventory of a render, its cluster, the values and the render."""
         # image-values.yaml installs the selected platform manifests, distinct
         # from the image indexes in the packaged chart.
         defaults = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
@@ -2451,7 +2497,7 @@ class CompositeChartTests(unittest.TestCase):
         opa_index = defaults["images"]["opa"]
         opa_child = opa_index.partition("@")[0] + "@sha256:" + "f" * 64
         overrides = deep_merge({"images": {"envoy": envoy_child, "opa": opa_child}}, overrides)
-        documents = render(overrides)
+        documents = render(overrides, release=release)
         values = deep_merge(defaults, deep_merge(yaml.safe_load(FIXTURE.read_text(encoding="utf-8")), overrides))
         inventory = json.dumps({
             "version": build_record.VERSION, "binary_source_commit": "a" * 40, "packaging_source_commit": "a" * 40,
@@ -2466,40 +2512,246 @@ class CompositeChartTests(unittest.TestCase):
         }).encode()
         nodes = {"kind": "List", "items": [{"kind": "Node", "metadata": {"name": "node"}, "spec": {},
                                             "status": {"nodeInfo": {"kubeletVersion": "v1.35.0"}}}]}
-        pods = []
-        for workload in by_kind(documents, "Deployment") + by_kind(documents, "StatefulSet"):
-            template = workload["spec"]["template"]
-            # Every Pod runs on the one node, which reports the image that the chart names.
-            status = {kind + "Statuses": [{"name": container["name"], "imageID": container["image"],
-                                           "state": state, "ready": True}
-                                          for container in template["spec"][kind + "s"]]
-                      for kind, state in (("initContainer", {"terminated": {"exitCode": 0}}),
-                                          ("container", {"running": {}}))}
-            pods.append({"kind": "Pod", "spec": {**template["spec"], "nodeName": "node"},
-                         "status": {**status, "phase": "Running"}, "metadata": {
-                **template["metadata"], "name": workload["metadata"]["name"] + "-0", "namespace": "tatarus-system"}})
-        written = deployment_manifest.describe(inventory, values, nodes, "r1a", "tatarus-system")
+        pods = [admitted(workload)
+                for workload in by_kind(documents, "Deployment") + by_kind(documents, "StatefulSet")]
+        written = deployment_manifest.describe(inventory, values, nodes, release, "tatarus-system")
+        return written, inventory, nodes, pods, values, documents
+
+    def deployed(self, overrides: dict, release: str = "r1a",
+                 qualification: str = "production") -> tuple[bytes, list[str], list[dict]]:
+        """Return the deployment manifest of a render, why its Pods are refused, and the render."""
+        written, inventory, nodes, pods, values, documents = self.installation(overrides, release)
+        installed = deployment_manifest.check(written, inventory)
         refusals, _ = cluster_record.check_deployment(
-            nodes, {"kind": "List", "items": pods}, deployment_manifest.check(written, inventory))
+            nodes, {"kind": "List", "items": pods}, installed, qualification)
         if values.get("securitySidecars", {}).get("enabled"):
-            pods = copy.deepcopy(pods)
-            for pod in pods:
-                pod["metadata"]["uid"] = pod["metadata"]["name"]
-                # StatefulSet claim templates become per-Pod volumes on creation.
-                if pod["metadata"]["name"] == "r1a-processor-0":
-                    pod["spec"]["volumes"].append({
-                        "name": "state", "persistentVolumeClaim": {"claimName": "state-r1a-processor-0"}})
-            installed = deployment_manifest.check(written, inventory)
             references = renewal_evidence.effective_references(values, installed.release)
             sources = renewal_evidence.pod_sources(references)
             renewal_evidence.installed_sources({"kind": "List", "items": pods}, installed, sources, values)
-            processor = next(pod["spec"] for pod in pods if pod["metadata"]["name"] == "r1a-processor-0")
+            processor = next(pod["spec"] for pod in pods if pod["metadata"]["name"] == f"{release}-processor-0")
             for mount in processor["containers"][0]["volumeMounts"]:
                 if mount["name"] == "receipt-ledger-socket":
                     mount["subPath"] = "other"
             with self.assertRaisesRegex(ValueError, "does not mount the reviewed source"):
                 renewal_evidence.installed_sources({"kind": "List", "items": pods}, installed, sources, values)
         return written, refusals, documents
+
+    def test_the_cluster_record_accepts_every_value_set_that_changes_a_pod(self) -> None:
+        armed = {"securityAdaptersConfig": "security-adapters.json", "evaluationAdapters": False}
+        notifier = {"externalDependencies": {"notifier": {
+            "namespaceLabels": {"kubernetes.io/metadata.name": "notifier-ns"},
+            "podLabels": {"app": "approval-notifier"}, "port": 8443}}}
+        desk = deep_merge(notifier, {"tokend": {"approvalDesk": {
+            "enabled": True, "allowProcessorIntake": True,
+            "ceremonyCallers": {"namespaceLabels": {"kubernetes.io/metadata.name": "approval-ui"},
+                                "podLabels": {"app": "approval-ingress"}}}}})
+        authority = deep_merge(deep_merge(armed, notifier), {
+            "grantCounter": {"mode": "dir"},
+            "processor": {"writeAuthority": {
+                "enabled": True, "port": 9445, "approvalOrigin": "https://approve.example.org",
+                "approvalRpId": "approve.example.org",
+                "taskGrantSpiffeIds": ["spiffe://tatarus.example/ns/grants/sa/issuer"],
+                "writeCeremonySpiffeIds": ["spiffe://tatarus.example/ns/agents/sa/agent"],
+                "taskGrantCallers": {"namespaceLabels": {"kubernetes.io/metadata.name": "grants-ns"},
+                                     "podLabels": {"app": "task-grant-issuer"}},
+                "writeCeremonyCallers": {"namespaceLabels": {"kubernetes.io/metadata.name": "agents-ns"},
+                                         "podLabels": {"app": "agent"}}}},
+            "tokend": {"approvalDesk": {
+                "enabled": True, "port": 9447, "allowProcessorIntake": True,
+                "ceremonyCallers": {"namespaceLabels": {"kubernetes.io/metadata.name": "approval-ui"},
+                                    "podLabels": {"app": "approval-ingress"}}}},
+        })
+        encrypted = deep_merge(armed, {"securitySidecars": {
+            "enabled": True, "ledgerConfigMap": "ledger-config", "ledgerSecret": "ledger-keys",
+            "ledgerDataClaim": "ledger-data", "ledgerHeadClaim": "ledger-head"}})
+        claims = {role: f"kept-{role}" for role in build_record.containers("", "") if role != "gateway"}
+        cases = {
+            "evaluation": {},
+            "armed": armed,
+            "working certificate refresh": {"refreshWorkingCertificates": True},
+            "backend and revocation bootstrap": {
+                "bootstrap": {"backend": True, "revocation": True, "notAfter": 4_102_444_800_000}},
+            "drill timing": {"revocationDrillTiming": True},
+            "delegation check": {"testEnvironmentDelegationCheck": True},
+            "publication check": {"testEnvironmentPublicationCheck": True},
+            "directory grant counter": {"grantCounter": {"mode": "dir"}},
+            "database grant counter": deep_merge(armed, {
+                "grantCounter": {"mode": "postgres", "postgresConfig": "grants.json"}}),
+            "encrypted ledger": encrypted,
+            "revocation capacity plan": {"revocationJournalBudget": "journal.json"},
+            "hardware receipt log signer": {"processorWalPkcs11Config": "wal-signer.json"},
+            "keyless egress": {"processor": {"keylessEgressBinding": True}},
+            "approval desk": desk,
+            "write authority": authority,
+            "workload API socket": {"spiffeCsi": {"enabled": True}},
+            "another socket driver and path": {"spiffeCsi": {
+                "enabled": True, "driver": "csi.example.org", "mountPath": "/run/workload"}},
+            "existing claims": {"existingClaims": claims},
+            "existing ledger claim": deep_merge(armed, {"existingClaims": {"receipt-ledger": "kept-ledger"}}),
+            "storage class and tolerations": {
+                "storage": {"className": "fast", "size": "4Gi"},
+                "wal": {"tolerations": [{"key": "rig", "operator": "Exists"}]}},
+            "other resources and pull policy": {
+                "resources": {"limits": {"memory": "512Mi", "ephemeral-storage": "1Gi"}},
+                "imagePullPolicy": "Always"},
+        }
+        for label, overrides in cases.items():
+            # Only the test-environment profile takes the two read-only checks.
+            profile = "test-environment" if label.endswith(" check") else "production"
+            with self.subTest(label):
+                _, refusals, _ = self.deployed(overrides, qualification=profile)
+                self.assertEqual(refusals, [])
+        long = "records-gateway-production-eu-central-1-blue-2027-ab"
+        self.assertEqual(len(long), 52)
+        for label in ("evaluation", "encrypted ledger", "write authority", "backend and revocation bootstrap"):
+            with self.subTest(label, release=long):
+                _, refusals, _ = self.deployed(cases[label], long)
+                self.assertEqual(refusals, [])
+
+    def test_the_cluster_record_refuses_what_the_chart_does_not_render(self) -> None:
+        def container(spec: dict, name: str) -> dict:
+            return next(c for c in spec["initContainers"] + spec["containers"] if c["name"] == name)
+
+        def member(name: str, **members):
+            return lambda spec: container(spec, name).update(members)
+
+        def confinement(name: str, **members):
+            return lambda spec: container(spec, name)["securityContext"].update(members)
+
+        def pod(**members):
+            return lambda spec: spec.update(members)
+
+        def mounted(name: str, source: dict, consumer: str, path: str):
+            def edit(spec):
+                spec["volumes"].append({"name": name, **source})
+                container(spec, consumer)["volumeMounts"].append({"name": name, "mountPath": path})
+            return edit
+
+        def replaced(name: str, source: dict):
+            def edit(spec):
+                spec["volumes"] = [{"name": name, **source} if volume["name"] == name else volume
+                                   for volume in spec["volumes"]]
+            return edit
+
+        def argument(name: str, change):
+            def edit(spec):
+                target = container(spec, name)
+                target["args"] = change(list(target["args"]))
+            return edit
+
+        def value_of(flag: str, value: str):
+            return lambda args: args[:args.index(flag) + 1] + [value] + args[args.index(flag) + 2:]
+
+        def single_replica(args):
+            del args[args.index("--wal-quorum"):args.index("--wal-quorum") + 2]
+            del args[args.index("--wal-replica") + 2:]
+            return args
+
+        shell = {"exec": {"command": ["/bin/true"]}, "periodSeconds": 5}
+        empty = {"emptyDir": {}}
+        processor_cases = {
+            # Additions that change what runs.
+            "a host directory over the programs": mounted(
+                "programs", {"hostPath": {"path": "/opt/programs"}}, "processor", "/usr/local/bin"),
+            "a preloaded library": member("processor", env=[{"name": "LD_PRELOAD", "value": "/tmp/lib.so"}]),
+            "another variable on the stager": lambda spec: container(spec, "stage-inputs")["env"].append(
+                {"name": "TATARUS_EXTRA", "value": "1"}),
+            "variables from a ConfigMap": member("processor", envFrom=[{"configMapRef": {"name": "extra"}}]),
+            "a start hook": member("processor", lifecycle={"postStart": shell}),
+            "a stop hook": member("processor", lifecycle={"preStop": shell}),
+            "the host process namespace": pod(hostPID=True),
+            "the host IPC namespace": pod(hostIPC=True),
+            "a shared process namespace": pod(shareProcessNamespace=True),
+            "a privileged container": confinement("processor", privileged=True),
+            "a root container": confinement("processor", runAsUser=0),
+            "a root Pod": lambda spec: spec["securityContext"].update(runAsUser=0, runAsNonRoot=False),
+            "an added capability": confinement("processor", capabilities={"drop": ["ALL"], "add": ["SYS_ADMIN"]}),
+            "privilege escalation": confinement("processor", allowPrivilegeEscalation=True),
+            "a writable root filesystem": confinement("processor", readOnlyRootFilesystem=False),
+            "an unmasked proc": confinement("processor", procMount="Unmasked"),
+            "host aliases": pod(hostAliases=[{"ip": "10.0.0.1", "hostnames": ["r1a-revocation"]}]),
+            "another resolver": pod(dnsConfig={"nameservers": ["10.0.0.53"]}),
+            "another runtime": pod(runtimeClassName="debug"),
+            "another service account": pod(serviceAccountName="default", serviceAccount="default"),
+            "a mounted service account token": pod(automountServiceAccountToken=True),
+            "an extra volume": lambda spec: spec["volumes"].append({"name": "extra", **empty}),
+            "an extra volume and mount": mounted("extra", empty, "processor", "/etc"),
+            "another mount of a staged source": lambda spec: container(spec, "processor")["volumeMounts"].append(
+                {"name": "identity-source", "mountPath": "/run/identity"}),
+            "a writable input mount": lambda spec: container(spec, "processor")["volumeMounts"][0].pop("readOnly"),
+            "a block device": member("processor", volumeDevices=[{"name": "disk", "devicePath": "/dev/xvda"}]),
+            "a device resource": member("processor", resources={"limits": {"example.com/gpu": "1"}}),
+            "a working directory": member("processor", workingDir="/tmp"),
+            "a terminal": member("processor", stdin=True, tty=True),
+            "a host directory for the inputs": replaced("inputs", {"hostPath": {"path": "/srv/inputs"}}),
+            "a writable secret": lambda spec: next(
+                v for v in spec["volumes"] if v["name"] == "identity-source")["secret"].update(defaultMode=0o666),
+            # Other arguments than the chart's.
+            "one log replica and no quorum": argument("processor", single_replica),
+            "a replica outside the release": argument("processor", lambda args: args[:-1] + [
+                "attacker:8443=spiffe://tatarus.example/ns/audit/sa/wal-2"]),
+            "a second Envoy identity": argument("processor", lambda args: args + [
+                "--envoy", "spiffe://tatarus.example/ns/gateway/sa/other"]),
+            "another issuer": argument("processor", value_of("--issuer", "https://tokens.example.net")),
+            # Probes and state.
+            "no readiness probe": lambda spec: container(spec, "processor").pop("readinessProbe"),
+            "a readiness probe that always passes": member("processor", readinessProbe=shell),
+            "a liveness probe": member("processor", livenessProbe=shell),
+            "a startup probe": member("processor", startupProbe=shell),
+            "state that a restart empties": replaced("state", empty),
+            "another state claim": replaced("state", {"persistentVolumeClaim": {"claimName": "state-other"}}),
+        }
+        other_cases = {
+            "gateway": {
+                "a second configuration": argument("gateway", lambda args: args + [
+                    "--config-yaml", "admin: {address: {socket_address: {port_value: 9901}}}"]),
+                "another configuration file": argument("gateway", value_of("-c", "/run/tatarus/envoy.yaml")),
+                "another bootstrap ConfigMap": replaced("envoy-config", {"configMap": {"name": "other"}}),
+                "no readiness probe": lambda spec: container(spec, "gateway").pop("readinessProbe"),
+                "an admin port": lambda spec: container(spec, "gateway")["ports"].append(
+                    {"name": "admin", "containerPort": 9901, "hostPort": 9901}),
+            },
+            "connector": {
+                "a backend bootstrap": argument("backend", lambda args: args + [
+                    "--bootstrap-seed", "/seed/records.json", "--bootstrap-not-after", "4102444800000"]),
+                "a readiness probe that always passes": member("backend", readinessProbe=shell),
+                "state that a restart empties": replaced("state", empty),
+            },
+            "revocation": {
+                "a journal bootstrap": argument("stage-inputs", lambda args: args + [
+                    "--bootstrap-journal", "/var/lib/tatarus/private/journal",
+                    "--bootstrap-not-after", "4102444800000"]),
+                "a hook on the stager": member("stage-inputs", lifecycle={"preStop": shell}),
+            },
+            "tokend": {
+                "a variable": member("tokend", env=[{"name": "SSLKEYLOGFILE", "value": "/tmp/keys"}]),
+                "state that a restart empties": replaced("state", empty),
+            },
+            "wal-0": {"state that a restart empties": replaced("state", empty)},
+        }
+        armed = {"securityAdaptersConfig": "security-adapters.json", "evaluationAdapters": False}
+        for overrides, cases in (
+            ({}, {"processor": processor_cases, **other_cases}),
+            (armed, {"processor": {
+                "receipts that a restart empties": replaced("receipt-ledger-state", empty),
+                "another policy directory": replaced("opa-policy-source", {"hostPath": {"path": "/srv/policy"}}),
+                "no ledger readiness": lambda spec: container(spec, "receipt-ledger").pop("readinessProbe"),
+                "a variable on OPA": member("opa", env=[{"name": "HTTP_PROXY", "value": "http://proxy:3128"}]),
+            }}),
+        ):
+            written, inventory, nodes, pods, _, _ = self.installation(overrides)
+            installed = deployment_manifest.check(written, inventory)
+            self.assertEqual(cluster_record.check_deployment(
+                nodes, {"kind": "List", "items": pods}, installed)[0], [])
+            for workload, edits in cases.items():
+                for label, edit in edits.items():
+                    with self.subTest(label, workload=workload):
+                        changed = copy.deepcopy(pods)
+                        target = next(p for p in changed if p["metadata"]["name"].startswith(f"r1a-{workload}-"))
+                        edit(target["spec"])
+                        refusals, _ = cluster_record.check_deployment(
+                            nodes, {"kind": "List", "items": changed}, installed)
+                        self.assertTrue([reason for reason in refusals if workload in reason], refusals)
 
     def test_the_build_record_lists_every_container_of_the_chart(self) -> None:
         manifests = set()

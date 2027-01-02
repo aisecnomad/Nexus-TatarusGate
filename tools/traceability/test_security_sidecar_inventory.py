@@ -39,19 +39,9 @@ def deployment(image=None, configured=None):
     return manifest.check(record, image)
 
 
-def observed():
+def observed(configured=None):
     nodes, pods = inventory(armed=True)
-    set_sources(pods, settings())
-    spec = pods["items"][3]["spec"]
-    ledger = next(c for c in spec["containers"] if c["name"] == "receipt-ledger")
-    stage = next(c for c in spec["initContainers"] if c["name"] == "stage-receipt-ledger")
-    ledger["command"] = ["/usr/local/bin/tatarus-extproc-server"]
-    for name in ("data", "head"):
-        volume = "ledger-" + name
-        path = "/var/lib/ledger/" + name
-        spec["volumes"].append({"name": volume, "persistentVolumeClaim": {"claimName": volume}})
-        stage["volumeMounts"].append({"name": volume, "mountPath": path})
-        ledger["volumeMounts"].append({"name": volume, "mountPath": path + "/private", "subPath": "private"})
+    set_sources(pods, settings() if configured is None else configured)
     return nodes, pods
 
 
@@ -229,13 +219,12 @@ class SecuritySidecarInventory(unittest.TestCase):
                 cluster.check(*source, deployment=expected)
 
     def test_revocation_capacity_must_match_both_roles(self):
-        expected = deployment(configured=settings() | {"revocationJournalBudget": "budget.json"})
+        configured = settings() | {"revocationJournalBudget": "budget.json"}
+        expected = deployment(configured=configured)
         nodes, pods = observed()
         with self.assertRaisesRegex(ValueError, "journal-budget"):
             cluster.check(nodes, pods, deployment=expected)
-        for index, option in ((3, "--revocation-journal-budget"), (7, "--journal-budget")):
-            pod = pods["items"][index]
-            pod["spec"]["containers"][0]["args"] += [option, "/run/tatarus/config/budget.json"]
+        nodes, pods = observed(configured)
         cluster.check(nodes, pods, deployment=expected)
         with self.assertRaisesRegex(ValueError, "journal-budget"):
             cluster.check(nodes, pods, deployment=deployment())

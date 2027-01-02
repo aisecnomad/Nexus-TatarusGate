@@ -10,7 +10,8 @@ collector saved from the cluster under test and refuses such a cluster.
 
 For a deployment manifest it also records the image digest that every container
 of the release runs, and refuses a container that the build's image inventory
-does not list, or that runs anything else than the inventory says.
+does not list, or that runs anything else than the inventory says. It refuses a
+Pod that differs from the chart's render of the manifest's values.
 
 It contacts no service. It cannot establish who saved the files or that they
 describe the cluster the observations came from. Virtual machines on one
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -32,6 +34,8 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "ci")]
 from reference_rig import MAX_REPORT_BYTES, hex_value, require  # noqa: E402
 import qualification_profile as profile  # noqa: E402
+import chart_pods  # noqa: E402
+import chart_runtime_args  # noqa: E402
 
 SCHEMA = "tatarus.cluster-record.v1"
 # deploy/helm/tatarusgate/templates/workloads.yaml labels each log replica Pod.
@@ -55,7 +59,15 @@ COMMANDS = {
     "wal": ("/usr/local/bin/tatarus-wald", "serve"),
 }
 PILOT = "--engineering-approval-pilot"
-TEST_OPTIONS = {PILOT, "--test-environment-approval-listen", "--test-environment-evaluation-custody"}
+APPROVAL_LISTEN = "--test-environment-approval-listen"
+TEST_OPTIONS = {PILOT, APPROVAL_LISTEN, "--test-environment-evaluation-custody"}
+# docs/release-1a-approval-pilot.md: what the pilot adds to the chart's
+# processor arguments, and which of the chart's own values it sets again.
+PILOT_ADDS = (PILOT, "--annotation-task", "--annotation-authority", "--approval-origin", "--approval-rp-id")
+PILOT_SETS = ("--listen", "--token-service-address", "--working-certificates",
+              "--envoy-client-certificate-chain", "--envoy-client-private-key")
+PILOT_SWITCHES = ("--refresh-working-certificates", APPROVAL_LISTEN, "--test-environment-evaluation-custody")
+HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
 CALLER_FLAGS = {"--task-grant-caller", "--write-ceremony-caller"}
 WRITE_AUTHORITY_FLAGS = {"--write-authority-listen", "--approval-desk-address"} | CALLER_FLAGS
 RELYING_PARTY_FLAGS = {"--approval-origin", "--approval-rp-id"}
@@ -257,6 +269,76 @@ def given(args: list[str], option: list[str]) -> bool:
     return len(positions) == 1 and args[positions[0]:positions[0] + len(option)] == option
 
 
+def socket_address(value: str):
+    """Return the IP address and nonzero port that a numeric listener names, or None."""
+    match = re.fullmatch(r"(?:\[([0-9a-fA-F:.]+)\]|([0-9.]+)):([1-9][0-9]{0,4})", value)
+    if match is None or int(match[3]) > 65535:
+        return None
+    try:
+        address = ipaddress.ip_address(match[1] or match[2])
+    except ValueError:
+        return None
+    return getattr(address, "ipv4_mapped", None) or address, int(match[3])
+
+
+def documented_pilot(args: list[str], chart: list[str]) -> bool:
+    """Whether these are the chart's processor arguments with the documented approval pilot, and nothing else."""
+    given_values, switches, rest = {}, set(), []
+    words = iter(args)
+    for arg in words:
+        flag, inline, value = arg.partition("=")
+        if flag in PILOT_ADDS + PILOT_SETS:
+            if not inline:
+                value = next(words, "")
+            if flag in given_values:
+                return False
+            given_values[flag] = value
+        elif arg in PILOT_SWITCHES:
+            if arg in switches:
+                return False
+            switches.add(arg)
+        else:
+            rest.append(arg)
+    unchanged, words = [], iter(chart)
+    for arg in words:
+        if arg in PILOT_SETS:
+            next(words, None)
+        # The pilot holds the sender's key, which the program refuses beside keyless binding.
+        elif arg not in PILOT_SWITCHES + ("--keyless-egress-binding",):
+            unchanged.append(arg)
+    if (rest != unchanged or "--refresh-working-certificates" not in switches
+            or given_values.keys() != set(PILOT_ADDS + PILOT_SETS)):
+        return False
+    paths = (PILOT, "--annotation-task", "--annotation-authority", "--working-certificates",
+             "--envoy-client-certificate-chain", "--envoy-client-private-key")
+    if not all(given_values[flag].startswith("/") for flag in paths):
+        return False
+    relying = given_values["--approval-rp-id"]
+    origin = re.fullmatch(r"https://([a-z0-9.-]+)(?::[1-9][0-9]{0,4})?", given_values["--approval-origin"])
+    if not (HOST.fullmatch(relying) and origin and HOST.fullmatch(origin[1])
+            and (origin[1] == relying or origin[1].endswith("." + relying))):
+        return False
+    listen = socket_address(given_values["--listen"])
+    token = socket_address(given_values["--token-service-address"])
+    if listen is None or token is None or not token[0].is_loopback or listen == token:
+        return False
+    # Another Pod reaches the processor only through the documented second switch.
+    return listen[0].is_loopback or (APPROVAL_LISTEN in switches and not listen[0].is_unspecified
+                                     and not listen[0].is_multicast and str(listen[0]) != "255.255.255.255")
+
+
+def check_arguments(name: str, container: str, args: list[str], deployment, pilot: bool) -> list[str]:
+    """Compare the whole argument list with the one that the chart renders from the manifest's values."""
+    try:
+        chart = chart_runtime_args.expected(name, container, deployment.values, deployment.release)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return [f"{name}/{container} arguments cannot be derived from the manifest's values"]
+    if pilot and documented_pilot(args, chart) or not pilot and args == chart:
+        return []
+    return [f"{name}/{container} arguments differ from the chart"
+            + (" and the documented approval pilot" if pilot else "")]
+
+
 def check_command(name: str, container: str, image: dict, deployment, qualification: str) -> list[str]:
     """Check the program, its mode and the options pinned by this deployment."""
     refusals = []
@@ -312,8 +394,9 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
     flags = {arg.partition("=")[0] for arg in args}
     if "--initialize-accounting" in flags:
         refusals.append("accounting initialization must finish before collecting deployment evidence")
-    if flags & TEST_OPTIONS and not (qualification == profile.TEST_ENVIRONMENT
-                                     and container == "processor" and deployment.adapters and PILOT in flags):
+    may_pilot = (qualification == profile.TEST_ENVIRONMENT and container == "processor" and deployment.adapters
+                 and PILOT in flags)
+    if flags & TEST_OPTIONS and not may_pilot:
         refusals.append(f"{name}/{container} uses approval pilot options outside an armed test environment")
     for probe, role, enabled in (
         ("delegation", "connector", deployment.delegation_check),
@@ -352,7 +435,8 @@ def check_command(name: str, container: str, image: dict, deployment, qualificat
             refusals.append(f"{name}/{container} declares {sensitive} outside the manifest")
     refusals += [f"{name} is not started with the manifest's {option[0]}"
                  for option in options if option[0] not in CALLER_FLAGS and not given(args, option)]
-    return refusals
+    # A reason above already refuses this container and says why.
+    return refusals or check_arguments(name, container, args, deployment, may_pilot)
 
 
 def check_workload(name: str, running: dict[str, dict], deployment, qualification: str) -> list[str]:
@@ -396,6 +480,7 @@ def check_deployment(nodes, pods, deployment, qualification: str = profile.PRODU
             extra += 1
             continue
         found[name] = containers(pod)
+        refusals += chart_pods.differences(pod, name, deployment.values, deployment.release)
         if pod["spec"].get("hostNetwork", False) is not False:
             refusals.append(f"{name} uses the host network")
         if name == "connector" and named(pod["spec"], "containers").get("backend", {}).get("ports"):

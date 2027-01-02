@@ -395,7 +395,6 @@ def verify(bundle, candidate, deployment, image_inventory: bytes, start_ms: int,
                                                  deployment.release, deployment.namespace)
         require(deployment_manifest.check(manifest, image_inventory).sha256 == deployment.sha256,
                 "deployment candidate changed during the drill series")
-        cluster_record.check(nodes, pods, profile.PRODUCTION, deployment)
 
         inputs = state["staged_inputs"]
         names = effective_references(values, deployment.release)
@@ -406,6 +405,8 @@ def verify(bundle, candidate, deployment, image_inventory: bytes, start_ms: int,
                 "missing, extra or invalid staged-input digest")
         sources = pod_sources(names)
         uids = installed_sources(pods, deployment, sources, values)
+        # The whole record of this snapshot, after the reasons that name a staged input.
+        cluster_record.check(nodes, pods, profile.PRODUCTION, deployment)
         review = state["review"]
         fields(review, {"reviewer", "record_sha256"})
         require(cluster_record.text(review["reviewer"])

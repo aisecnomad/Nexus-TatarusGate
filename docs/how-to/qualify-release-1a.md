@@ -151,6 +151,17 @@ checks the others.
   a container that is not ready and running on a listed node
 * the container role or command differs from the chart, or a production
   processor uses a test-only approval or custody option
+* a container's arguments are not those that the chart renders from the values
+  of the manifest, in the same order. The one exception is the
+  test-environment profile: the processor of an armed deployment may set the
+  options of the [approval pilot](../release-1a-approval-pilot.md#start-one-attempt)
+  and its two test-only switches, and nothing else
+* a Pod differs from the chart's Pod in a volume, mount, variable, hook, probe,
+  port, securityContext, host namespace, service account, host alias or another
+  member that decides what runs, or keeps state in an `emptyDir` where the chart
+  uses a claim. Members that only choose a machine or repeat a Kubernetes
+  default are let through, as are CPU, memory and ephemeral storage amounts.
+  The Secret and ConfigMap names that a renewal replaces are not compared
 * a node runs another Kubernetes version than the manifest names, or the Pods are
   in another namespace
 * the processor or the connector is not started with the trust roots, the WAL
@@ -172,9 +183,8 @@ the [candidate preflight](review-release-candidate.md) signs the record digest a
 RC-9 requires armed security adapters. The checker refuses receipt claims for
 evaluation deployments. A manifest that selects an adapter configuration
 does not establish that the required peers are present. The processor
-reaches OPA and the receipt ledger over Unix sockets in its own Pod. The chart has
-no container for either, and one that an overlay adds is in no image inventory.
-RC-9 needs the receipts of such a deployment, so it cannot pass yet
+reaches OPA and the receipt ledger over Unix sockets in its own Pod. The record
+checks both containers of an armed processor
 ([QL-4](../kernel/known-limits.md#release-artifacts-and-qualification)).
 
 When installing the distribution, pass its `image-values.yaml` to Helm to pin

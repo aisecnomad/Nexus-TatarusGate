@@ -41,13 +41,7 @@ class InstalledChart(unittest.TestCase):
             meta.update(name=key + "-hash" if role == "gateway" else key, namespace=commission.NAMESPACE,
                         uid=self.uids[key])
             pod["status"]["conditions"] = [{"type": "Ready", "status": "True"}]
-            if role == "processor":
-                staging = pod["spec"]["initContainers"][0]["args"]
-                staging[staging.index("--require-pod-name") + 1] = key
-                args = pod["spec"]["containers"][0]["args"]
-                args[args.index("--wal-access-version") + 1] = str(settings["walAccess"]["version"])
-            if role == "revocation":
-                pod["spec"]["containers"][0]["args"].append("--drill-timing")
+        fixtures.set_sources(self.pods, self.values, commission.RELEASE)
         fixtures.write(self.fixture / "pod-uids.json", self.uids)
         pin = fixtures.write(self.root / "distribution.json", fixtures.distribution())
         self.receipt = {"source_commit": "b" * 40, "distribution_sha256": pin, "chart_sha256": "9" * 64,
