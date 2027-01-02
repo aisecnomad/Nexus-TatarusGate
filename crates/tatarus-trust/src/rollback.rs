@@ -1699,6 +1699,55 @@ mod tests {
         assert!(VersionGuard::open(&state_path(&dir)).is_ok());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn descriptor_guard_keeps_the_same_state_and_lock_after_directory_rename() {
+        let parent = TempDir::new().unwrap();
+        let original = parent.path().join("state");
+        let moved = parent.path().join("moved");
+        fs::create_dir(&original).unwrap();
+        set_mode(&original, 0o700);
+        let directory = File::open(&original).unwrap();
+        let name = "versions.json";
+        let guard = VersionGuard::open_in_dir(directory.try_clone().unwrap(), name).unwrap();
+        guard.accept("registry", "a", 1, &digest("a")).unwrap();
+        fs::rename(&original, &moved).unwrap();
+        fs::create_dir(&original).unwrap();
+
+        guard.accept("registry", "a", 2, &digest("b")).unwrap();
+        assert!(matches!(
+            VersionGuard::open(&moved.join(name)),
+            Err(RollbackError::Locked)
+        ));
+        let expected = Some((2, digest("b")));
+        assert_eq!(
+            VersionGuard::read_highest_in_dir(&directory, name, "registry", "a").unwrap(),
+            expected
+        );
+        assert_eq!(fs::read_dir(&original).unwrap().count(), 0);
+        drop(guard);
+        let reopened = VersionGuard::open_in_dir(directory, name).unwrap();
+        assert_eq!(reopened.highest("registry", "a").unwrap(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descriptor_guards_require_a_single_entry_name_before_access() {
+        let dir = TempDir::new().unwrap();
+        let directory = File::open(dir.path()).unwrap();
+        for name in ["", ".", "..", "sub/state", "state/", "/state", "a\0b"] {
+            assert!(matches!(
+                VersionGuard::open_in_dir(directory.try_clone().unwrap(), name),
+                Err(RollbackError::InvalidPath)
+            ));
+            assert!(matches!(
+                VersionGuard::read_highest_in_dir(&directory, name, "registry", "a"),
+                Err(RollbackError::InvalidPath)
+            ));
+        }
+        assert!(directory_listing(&dir).is_empty());
+    }
+
     #[test]
     fn the_state_file_is_private_to_its_owner() {
         let dir = TempDir::new().unwrap();
