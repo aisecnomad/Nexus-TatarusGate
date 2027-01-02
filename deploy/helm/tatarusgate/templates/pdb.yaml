@@ -1,0 +1,22 @@
+{{- $root := . -}}
+{{- $pdb := $root.Values.podDisruptionBudget | default dict -}}
+{{- if ($pdb.enabled | default false) -}}
+{{- $walMaxUnavail := 1 -}}
+{{- if hasKey $pdb "walMaxUnavailable" }}{{- $walMaxUnavail = int $pdb.walMaxUnavailable -}}{{- end -}}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ printf "%s-wal-quorum" $root.Release.Name }}
+  labels:
+    app.kubernetes.io/name: tatarusgate
+    app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+    app.kubernetes.io/component: wal
+spec:
+  maxUnavailable: {{ $walMaxUnavail }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tatarusgate
+      app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+      app.kubernetes.io/component: wal
+{{- end }}

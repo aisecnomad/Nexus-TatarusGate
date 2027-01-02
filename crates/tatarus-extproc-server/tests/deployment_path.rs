@@ -84,6 +84,7 @@ fn request_headers_of(token: &str, session: &str) -> Vec<(String, String)> {
 
 /// The session a client holds after `initialize` on the route.
 async fn session_of(envoy: &mut common::envoy::Client, world: &World, token: &str) -> String {
+    world.refresh_heartbeat();
     open_session(envoy, &world.agent_certificate, ROUTE, token).await
 }
 
@@ -111,6 +112,7 @@ async fn admitted_with_headers(
     world: &World,
     headers: &[(String, String)],
 ) -> (CheckResponse, String) {
+    world.refresh_heartbeat();
     let check = envoy
         .check(&check_request(
             Some(world.agent_certificate.clone()),

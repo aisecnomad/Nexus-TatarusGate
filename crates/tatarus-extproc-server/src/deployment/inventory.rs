@@ -4,6 +4,9 @@
 //! the backend. Only a complete response from the signed destination can
 //! establish that a pin is current. All policy remains in the Registry.
 
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -11,14 +14,19 @@ use http::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use http::{Request, StatusCode};
 use http_body_util::Full;
 use tatarus_canon::Value;
-use tatarus_core::ResourceUri;
 use tatarus_core::limits::size::MCP_RESPONSE_MAX;
+use tatarus_core::{ResourceUri, SpiffeId};
 use tatarus_crypto::random::random_array;
 use tatarus_mcp::{JsonRpcResponse, RequestId, ResponseLimits, parse_response};
 use tatarus_net::{Address, Client, Destination, ExpectedServer, read_limited_within};
 use tatarus_registry::BackendEntry;
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 use tokio::time::Instant;
+
+/// Maximum distinct backend endpoints tracked concurrently in the singleflight
+/// table and optional positive TTL cache.
+const MAX_TRACKED_BACKENDS: usize = 256;
 
 /// A complete authenticated list could not be obtained.
 #[derive(Debug, thiserror::Error)]
@@ -32,11 +40,159 @@ pub trait ToolInventory: Send + Sync + 'static {
     fn list(&self, backend: &BackendEntry) -> Result<Vec<Value>, InventoryUnavailable>;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct BackendKey {
+    address: String,
+    spiffe_id: SpiffeId,
+    resource: ResourceUri,
+}
+
+#[derive(Clone)]
+struct CachedTools {
+    tools: Vec<Value>,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct ProbeState {
+    in_flight: BTreeMap<BackendKey, watch::Receiver<Option<Option<Vec<Value>>>>>,
+    cache: BTreeMap<BackendKey, CachedTools>,
+}
+
+struct ProbeCoordinator {
+    cache_ttl: Duration,
+    state: Mutex<ProbeState>,
+}
+
+struct InFlightCleanup<'a> {
+    coordinator: &'a ProbeCoordinator,
+    key: Option<BackendKey>,
+}
+
+impl Drop for InFlightCleanup<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take()
+            && let Ok(mut state) = self.coordinator.state.lock()
+        {
+            state.in_flight.remove(&key);
+        }
+    }
+}
+
+enum ProbeRole {
+    Follower(watch::Receiver<Option<Option<Vec<Value>>>>),
+    Leader(watch::Sender<Option<Option<Vec<Value>>>>),
+    Uncoalesced,
+}
+
+impl ProbeCoordinator {
+    fn new(cache_ttl: Duration) -> Self {
+        Self {
+            cache_ttl,
+            state: Mutex::new(ProbeState::default()),
+        }
+    }
+
+    async fn resolve<F, Fut>(
+        &self,
+        key: BackendKey,
+        timeout: Duration,
+        probe: F,
+    ) -> Option<Vec<Value>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Option<Vec<Value>>>,
+    {
+        let now = Instant::now();
+        let deadline = now.checked_add(timeout)?;
+        let role = {
+            let Ok(mut state) = self.state.lock() else {
+                return None;
+            };
+            if !self.cache_ttl.is_zero() {
+                state.cache.retain(|_, entry| entry.expires_at > now);
+                if let Some(hit) = state.cache.get(&key) {
+                    return Some(hit.tools.clone());
+                }
+            }
+            if let Some(rx) = state.in_flight.get(&key) {
+                ProbeRole::Follower(rx.clone())
+            } else if state.in_flight.len() >= MAX_TRACKED_BACKENDS {
+                ProbeRole::Uncoalesced
+            } else {
+                let (tx, rx) = watch::channel(None);
+                state.in_flight.insert(key.clone(), rx);
+                ProbeRole::Leader(tx)
+            }
+        };
+
+        match role {
+            ProbeRole::Uncoalesced => probe().await,
+            ProbeRole::Follower(mut rx) => loop {
+                let ready = rx.borrow_and_update().clone();
+                if let Some(outcome) = ready {
+                    return outcome;
+                }
+                match tokio::time::timeout_at(deadline, rx.changed()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) | Err(_) => return None,
+                }
+            },
+            ProbeRole::Leader(tx) => {
+                let mut cleanup = InFlightCleanup {
+                    coordinator: self,
+                    key: Some(key.clone()),
+                };
+                let outcome = probe().await;
+                if let Ok(mut state) = self.state.lock() {
+                    state.in_flight.remove(&key);
+                    cleanup.key = None;
+                    if let Some(tools) = &outcome
+                        && !self.cache_ttl.is_zero()
+                    {
+                        let finished = Instant::now();
+                        if let Some(expires_at) = finished.checked_add(self.cache_ttl) {
+                            state.cache.retain(|_, entry| entry.expires_at > finished);
+                            if !state.cache.contains_key(&key)
+                                && state.cache.len() >= MAX_TRACKED_BACKENDS
+                                && let Some(oldest_key) = state
+                                    .cache
+                                    .iter()
+                                    .min_by_key(|(_, entry)| entry.expires_at)
+                                    .map(|(k, _)| k.clone())
+                            {
+                                state.cache.remove(&oldest_key);
+                            }
+                            state.cache.insert(
+                                key,
+                                CachedTools {
+                                    tools: tools.clone(),
+                                    expires_at,
+                                },
+                            );
+                        }
+                    }
+                }
+                drop(tx.send(Some(outcome.clone())));
+                outcome
+            }
+        }
+    }
+}
+
 /// The outbound workload identity and connection pool of the gateway.
+///
+/// Concurrent in-flight `tools/list` probes to the same registered backend
+/// share a single network round-trip (singleflight coalescing). By default
+/// (`cache_ttl == Duration::ZERO`), completed probes are not retained across
+/// sequential calls so mid-session tool-definition mutations are detected
+/// immediately; deployments may opt into a bounded positive TTL via
+/// [`Self::with_cache_ttl`].
 pub struct MtlsInventory {
     client: Client,
     runtime: Handle,
     timeout: Duration,
+    coordinator: ProbeCoordinator,
 }
 
 impl MtlsInventory {
@@ -47,10 +203,36 @@ impl MtlsInventory {
             client,
             runtime,
             timeout,
+            coordinator: ProbeCoordinator::new(Duration::ZERO),
         }
     }
 
+    /// Configures an optional positive cache TTL for verified `tools/list`
+    /// responses. Failed probes are never cached.
+    #[must_use]
+    pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.coordinator = ProbeCoordinator::new(ttl);
+        self
+    }
+
+    /// Returns the configured positive cache TTL (`Duration::ZERO` by default).
+    #[must_use]
+    pub const fn cache_ttl(&self) -> Duration {
+        self.coordinator.cache_ttl
+    }
+
     async fn fetch(&self, backend: &BackendEntry) -> Option<Vec<Value>> {
+        let key = BackendKey {
+            address: backend.address.clone(),
+            spiffe_id: backend.spiffe_id.clone(),
+            resource: backend.resource.clone(),
+        };
+        self.coordinator
+            .resolve(key, self.timeout, || self.fetch_direct(backend))
+            .await
+    }
+
+    async fn fetch_direct(&self, backend: &BackendEntry) -> Option<Vec<Value>> {
         let deadline = Instant::now().checked_add(self.timeout)?;
         let (host, port) = backend.address.rsplit_once(':')?;
         let destination = Destination {
@@ -275,5 +457,94 @@ mod tests {
                 "{spelling} must not be a signed resource"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn probe_coordinator_coalesces_concurrent_flights_and_respects_ttl() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let spiffe_id =
+            SpiffeId::parse("spiffe://eval.example/ns/finance/sa/records").expect("test SPIFFE ID");
+        let resource = ResourceUri::parse("https://records.internal/mcp").expect("test resource");
+        let key = BackendKey {
+            address: "records.internal:8443".to_owned(),
+            spiffe_id,
+            resource,
+        };
+
+        // 1. Default zero-TTL mode coalesces 8 concurrent flights into 1 probe,
+        //    then re-probes immediately on the next sequential call (0ms staleness).
+        let zero_ttl = ProbeCoordinator::new(Duration::ZERO);
+        let calls = AtomicUsize::new(0);
+        let release = tokio::sync::Notify::new();
+        let mut probes: Vec<_> = (0..8)
+            .map(|_| {
+                Box::pin(
+                    zero_ttl.resolve(key.clone(), Duration::from_secs(5), || async {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        release.notified().await;
+                        Some(vec![Value::from("v1")])
+                    }),
+                )
+            })
+            .collect();
+
+        // Poll each future through registration before allowing the leader
+        // to finish. This makes the overlap independent of scheduler timing.
+        std::future::poll_fn(|cx| {
+            for probe in &mut probes {
+                assert!(probe.as_mut().poll(cx).is_pending());
+            }
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        release.notify_waiters();
+        for probe in probes {
+            let out = tokio::time::timeout(Duration::from_secs(2), probe)
+                .await
+                .expect("probe finishes");
+            assert_eq!(out, Some(vec![Value::from("v1")]));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Sequential follow-up with zero TTL must re-probe immediately (detecting rug-pulls).
+        let second = zero_ttl
+            .resolve(key.clone(), Duration::from_secs(5), || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(vec![Value::from("v2")])
+            })
+            .await;
+        assert_eq!(second, Some(vec![Value::from("v2")]));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 2. Positive-TTL mode serves cached successes within TTL and never caches failures.
+        let cached = ProbeCoordinator::new(Duration::from_secs(30));
+        let ttl_calls = AtomicUsize::new(0);
+        let failed = cached
+            .resolve(key.clone(), Duration::from_secs(5), || async {
+                ttl_calls.fetch_add(1, Ordering::SeqCst);
+                None
+            })
+            .await;
+        assert_eq!(failed, None);
+        assert_eq!(ttl_calls.load(Ordering::SeqCst), 1);
+
+        let populated = cached
+            .resolve(key.clone(), Duration::from_secs(5), || async {
+                ttl_calls.fetch_add(1, Ordering::SeqCst);
+                Some(vec![Value::from("cached-v1")])
+            })
+            .await;
+        assert_eq!(populated, Some(vec![Value::from("cached-v1")]));
+        assert_eq!(ttl_calls.load(Ordering::SeqCst), 2);
+
+        let hit = cached
+            .resolve(key, Duration::from_secs(5), || async {
+                ttl_calls.fetch_add(1, Ordering::SeqCst);
+                Some(vec![Value::from("unreachable")])
+            })
+            .await;
+        assert_eq!(hit, Some(vec![Value::from("cached-v1")]));
+        assert_eq!(ttl_calls.load(Ordering::SeqCst), 2);
     }
 }

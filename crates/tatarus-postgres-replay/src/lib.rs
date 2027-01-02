@@ -492,20 +492,29 @@ impl PostgresReplay {
     }
 }
 
+/// True when the local clock rolled backwards or the database missed its
+/// monotonic transaction deadline, making the session untrusted for reuse.
+fn session_untrusted(before: UnixMillis, after: UnixMillis, elapsed: Duration) -> bool {
+    after < before || elapsed >= POSTGRES
+}
+
 /// True when a completed transaction must not admit the nonce: the clock
 /// moved backwards, the proof expired, or the primary's database deadline has
 /// elapsed. `elapsed` is measured on a monotonic clock since admission began.
+#[cfg(test)]
 fn must_refuse(
     before: UnixMillis,
     after: UnixMillis,
     expires_at: UnixMillis,
     elapsed: Duration,
 ) -> bool {
-    after < before || after >= expires_at || elapsed >= POSTGRES
+    session_untrusted(before, after, elapsed) || after >= expires_at
 }
 
-/// Only a timely decision returns the session to its slot. Check the clock
-/// before and after the transaction, the expiry and the monotonic deadline.
+/// Only a timely decision on a monotonic clock returns the session to its slot.
+/// When the database answered within [`POSTGRES`] and the clock did not roll
+/// back, a caller whose own proof expired in flight (`after >= expires_at`) is
+/// refused without tearing down the healthy shared database connection.
 fn conclude<T>(
     slot: &mut Option<Session>,
     session: Session,
@@ -514,10 +523,13 @@ fn conclude<T>(
     elapsed: Duration,
 ) -> Result<T, ReplayError> {
     let (before, after, expires_at) = times;
-    if must_refuse(before, after, expires_at, elapsed) {
+    if session_untrusted(before, after, elapsed) {
         return Err(ReplayError::Unavailable);
     }
     *slot = Some(session);
+    if after >= expires_at {
+        return Err(ReplayError::Unavailable);
+    }
     Ok(decision)
 }
 
@@ -969,6 +981,25 @@ mod tests {
             Err(ReplayError::Unavailable)
         );
         assert!(slot.is_none());
+
+        // Near-expiry proof (`before < expires_at <= after`) completed within
+        // `POSTGRES` on a monotonic clock: the proof is refused, AND the
+        // healthy TLS session is preserved in `slot` against caller DoS.
+        let (session, _) = scripted_session(false).await;
+        let mut slot = None;
+        let expired_in_flight = (
+            UnixMillis::from_secs(59),
+            UnixMillis::from_secs(60),
+            UnixMillis::from_secs(60),
+        );
+        assert_eq!(
+            conclude(&mut slot, session, true, expired_in_flight, fast),
+            Err(ReplayError::Unavailable)
+        );
+        assert!(
+            slot.is_some(),
+            "a caller proof expiring in flight must not tear down a healthy DB session"
+        );
     }
 
     #[test]

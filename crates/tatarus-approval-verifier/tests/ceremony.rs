@@ -1286,3 +1286,91 @@ async fn duplicate_approver_rejection_does_not_burn_sign_count() {
         OutcomeKind::Recorded
     );
 }
+
+#[tokio::test]
+async fn cross_midnight_entry_code_honours_grace_window_and_rotates_after_grace() {
+    let world = TestWorld::new();
+    // T0 = 1_800_000_000_000 is 08:00:00 UTC on day 20833.
+    // Advance to 23:55:00 UTC on day 20833 (5 minutes before UTC midnight).
+    let pre_midnight = T0.plus(Duration::from_secs(15 * 3600 + 55 * 60));
+    let clock = Arc::new(ManualClock::new(pre_midnight));
+    let desk = desk(
+        &world,
+        &clock,
+        DeskLimits {
+            cross_midnight_grace: Duration::from_secs(10 * 60),
+            ..DeskLimits::default()
+        },
+    );
+
+    let make_audit_intake = |id: &str, nonce_byte: &str| {
+        let mut intake = world.intake(
+            id,
+            vec![group_hold_wire(RULE, "audit-leads", "audit-oncall", 1)],
+            true,
+        );
+        intake.created_at = pre_midnight;
+        intake.async_ttl_ms = Some(60 * 60 * 1000);
+        intake.subject.expires_at = pre_midnight.plus(Duration::from_secs(60 * 60));
+        intake.subject.ticket_nonce = nonce_byte.repeat(32);
+        intake
+    };
+
+    // Ticket 1 & Ticket 2 are both created at 23:55:00 UTC (day 20833).
+    let (receipt_in_grace, _) = desk.intake(make_audit_intake(TICKET_ID, "a1")).unwrap();
+    let late_id_str = "apr-46464646-4646-4646-8646-464646464646";
+    let (receipt_after_grace, _) = desk.intake(make_audit_intake(late_id_str, "b2")).unwrap();
+
+    // Advance 8 minutes -> 00:03:00 UTC on day 20834 (inside 10m grace window).
+    clock.advance(Duration::from_secs(8 * 60));
+    let approved = decide(
+        &desk,
+        &clock,
+        &world,
+        "person:carol",
+        Decision::Approve,
+        Some(&receipt_in_grace.notice.code),
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(approved.outcome, OutcomeKind::Approved);
+
+    // Advance another 10 minutes -> 00:13:04 UTC on day 20834 (past 10m grace window).
+    // The pre-midnight day-20833 entry code must now be rejected by daily rotation.
+    clock.advance(Duration::from_secs(10 * 60));
+    let late_id = TicketId::parse(late_id_str).unwrap();
+    let page = desk.page(&late_id).await.unwrap();
+    let chal = desk
+        .challenge(&late_id, &RuleId::parse(RULE).unwrap(), Decision::Approve)
+        .await
+        .unwrap();
+    clock.advance(Duration::from_secs(4));
+    let built = sign_decision(
+        Decision::Approve.into(),
+        desk.relying_party(),
+        world.key_of("person:carol"),
+        &chal.challenge_id,
+        &page.h,
+        2,
+    );
+    let stale_sub = AssertionSubmission {
+        rule: RULE.to_owned(),
+        decision: Decision::Approve,
+        challenge_id: chal.challenge_id,
+        credential_id: world.credential_of("person:carol"),
+        authenticator_data: tatarus_crypto::b64url_encode(&built.auth_data),
+        client_data_json: tatarus_crypto::b64url_encode(&built.client_data_json),
+        signature: tatarus_crypto::b64url_encode(&built.signature_der),
+        entry_code: Some(receipt_after_grace.notice.code),
+        spc_used: false,
+    };
+    let err = desk.submit(&late_id, stale_sub).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DeskError::Ticket(tatarus_approval::ApprovalError::EntryCodeInvalid)
+        ),
+        "rotated-out previous-day entry code must be rejected after grace window: {err:?}"
+    );
+}

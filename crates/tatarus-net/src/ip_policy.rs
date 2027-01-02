@@ -2,12 +2,15 @@
 //!
 //! [`Client`](crate::Client) resolves a destination hostname **once**, validates every
 //! returned [`IpAddr`] against its [`IpPolicy`], and connects directly to the validated
-//! socket addresses without issuing a second DNS lookup. If resolution returns no
-//! addresses or **any** returned address is denied (including dual-stack or multi-record
-//! responses mixing allowed and metadata/link-local addresses), the connection is refused
-//! before a TCP SYN leaves the process (`Outcome::NotSent`).
+//! socket addresses without issuing a second DNS lookup. Empty or oversized
+//! answers and answers containing even one denied address are refused before
+//! a TCP SYN leaves the process (`Outcome::NotSent`).
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+/// Largest DNS answer the client will consider for one connection.
+/// The entire answer is rejected if the resolver returns more records.
+pub const MAX_RESOLVED_ADDRESSES: usize = 64;
 
 /// AWS IPv6 instance-metadata service (`fd00:ec2::254`), inside `fc00::/7`.
 const AWS_METADATA_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
@@ -58,12 +61,72 @@ impl IpPolicy {
         }
     }
 
-    /// Verifies that a resolved address set is non-empty and that **every** resolved
-    /// address satisfies [`Self::allows`].
+    /// Checks the record limit, rejects empty answers and requires every IP
+    /// to pass [`Self::allows`].
     #[must_use]
     pub fn allows_all(self, resolved: &[IpAddr]) -> bool {
-        !resolved.is_empty() && resolved.iter().all(|ip| self.allows(*ip))
+        self.validate_ips(resolved.iter().copied()).is_ok()
     }
+
+    /// Checks a resolved address list, requiring at least one address, at most
+    /// [`MAX_RESOLVED_ADDRESSES`] addresses, and that **every** resolved IP
+    /// passes [`Self::allows`].
+    ///
+    /// Refusing the entire answer when *any* record fails prevents split-horizon
+    /// and multi-record DNS-rebinding bypasses when an earlier record resets.
+    ///
+    /// # Errors
+    /// Returns [`RefusedAddressError`] when the set is empty, oversized, or
+    /// contains a disallowed IP address.
+    pub fn validate_addrs(self, addrs: &[SocketAddr]) -> Result<(), RefusedAddressError> {
+        self.validate_ips(addrs.iter().map(SocketAddr::ip))
+    }
+
+    fn validate_ips(
+        self,
+        ips: impl ExactSizeIterator<Item = IpAddr>,
+    ) -> Result<(), RefusedAddressError> {
+        let count = ips.len();
+        if count == 0 {
+            return Err(RefusedAddressError::EmptyResolution);
+        }
+        if count > MAX_RESOLVED_ADDRESSES {
+            return Err(RefusedAddressError::TooManyAddresses {
+                count,
+                max: MAX_RESOLVED_ADDRESSES,
+            });
+        }
+        for ip in ips {
+            if !self.allows(ip) {
+                return Err(RefusedAddressError::DisallowedIp { policy: self, ip });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Why connect-time destination validation refused a dial before opening a socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RefusedAddressError {
+    /// DNS resolution returned zero addresses.
+    #[error("destination host resolved to zero socket addresses")]
+    EmptyResolution,
+    /// DNS resolution returned more than [`MAX_RESOLVED_ADDRESSES`] records.
+    #[error("destination host resolved to {count} addresses, exceeding limit of {max}")]
+    TooManyAddresses {
+        /// Observed address count.
+        count: usize,
+        /// Configured ceiling.
+        max: usize,
+    },
+    /// At least one literal or resolved IP violates the client's [`IpPolicy`].
+    #[error("destination IP {ip} is refused by dial policy {policy:?}")]
+    DisallowedIp {
+        /// Active dial policy that rejected the address.
+        policy: IpPolicy,
+        /// Disallowed IP address.
+        ip: IpAddr,
+    },
 }
 
 /// Strictly globally routable unicast IP check.
@@ -314,5 +377,125 @@ mod tests {
         assert!(!IpPolicy::InternalBackend.allows_all(&[ip("10.0.0.5"), ip("127.0.0.1")]));
         assert!(!IpPolicy::ClusterAndLoopback.allows_all(&[ip("10.0.0.5"), ip("fd00:ec2::254")]));
         assert!(IpPolicy::InternalBackend.allows_all(&[ip("10.0.0.5"), ip("fd12::1")]));
+    }
+
+    #[test]
+    fn default_policy_blocks_metadata_link_local_unspecified_and_tunnels_while_allowing_loopback() {
+        for allowed in [
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "10.0.0.5",
+            "172.16.10.2",
+            "192.168.1.20",
+            "100.64.0.10",
+            "fd12:3456::1",
+            "93.184.216.34",
+            "2606:2800:220:1:248:1893:25c8:1946",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(
+                IpPolicy::ClusterAndLoopback.allows(ip),
+                "Default should allow {allowed}"
+            );
+        }
+
+        for blocked in [
+            "169.254.169.254",
+            "169.254.0.1",
+            "::ffff:169.254.169.254",
+            "100.100.100.200",
+            "::ffff:100.100.100.200",
+            "fd00:ec2::254",
+            "0.0.0.0",
+            "0.0.0.1",
+            "::",
+            "fe80::1",
+            "fec0::1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "ff02::1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "2001:db8::1",
+            "2002:7f00:1::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "::ffff:0:127.0.0.1",
+            "100::1",
+            "5f00::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                !IpPolicy::ClusterAndLoopback.allows(ip),
+                "Default must block {blocked}"
+            );
+            assert!(
+                !IpPolicy::InternalBackend.allows(ip),
+                "InternalBackend must block {blocked}"
+            );
+            assert!(
+                !IpPolicy::PublicOnly.allows(ip),
+                "PublicOnly must block {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn cluster_internal_and_public_only_enforce_stricter_tiers() {
+        for loopback in ["127.0.0.1", "127.255.255.254", "::1", "::ffff:127.0.0.1"] {
+            let ip: IpAddr = loopback.parse().unwrap();
+            assert!(IpPolicy::ClusterAndLoopback.allows(ip));
+            assert!(!IpPolicy::InternalBackend.allows(ip));
+            assert!(!IpPolicy::PublicOnly.allows(ip));
+        }
+
+        for private in [
+            "10.1.2.3",
+            "172.20.0.1",
+            "192.168.1.1",
+            "100.64.1.1",
+            "fd00::1",
+        ] {
+            let ip: IpAddr = private.parse().unwrap();
+            assert!(IpPolicy::InternalBackend.allows(ip));
+            assert!(!IpPolicy::PublicOnly.allows(ip));
+        }
+
+        let public_ip: IpAddr = "93.184.216.34".parse().unwrap();
+        assert!(IpPolicy::PublicOnly.allows(public_ip));
+    }
+
+    #[test]
+    fn validate_addrs_rejects_empty_oversized_and_mixed_rebinding_sets() {
+        assert_eq!(
+            IpPolicy::ClusterAndLoopback.validate_addrs(&[]),
+            Err(RefusedAddressError::EmptyResolution)
+        );
+
+        let good: SocketAddr = "10.0.0.5:8443".parse().unwrap();
+        let imds: SocketAddr = "169.254.169.254:8443".parse().unwrap();
+        assert_eq!(
+            IpPolicy::ClusterAndLoopback.validate_addrs(&[good, imds]),
+            Err(RefusedAddressError::DisallowedIp {
+                policy: IpPolicy::ClusterAndLoopback,
+                ip: imds.ip(),
+            })
+        );
+
+        let boundary = [good; MAX_RESOLVED_ADDRESSES];
+        assert_eq!(IpPolicy::InternalBackend.validate_addrs(&boundary), Ok(()));
+        assert!(IpPolicy::InternalBackend.allows_all(&[good.ip(); MAX_RESOLVED_ADDRESSES]));
+        assert!(!IpPolicy::InternalBackend.allows_all(&[good.ip(); MAX_RESOLVED_ADDRESSES + 1]));
+        let oversized = vec![good; MAX_RESOLVED_ADDRESSES + 1];
+        assert_eq!(
+            IpPolicy::ClusterAndLoopback.validate_addrs(&oversized),
+            Err(RefusedAddressError::TooManyAddresses {
+                count: MAX_RESOLVED_ADDRESSES + 1,
+                max: MAX_RESOLVED_ADDRESSES,
+            })
+        );
     }
 }

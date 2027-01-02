@@ -108,8 +108,11 @@ def _target(ns, nodes, uids, role, *, restarts=0):
     if component == "tokend":
         # With the checked Pod UID these Kubernetes volume bindings are immutable.
         state, = [v for v in pod["spec"]["volumes"] if v["name"] == "state"]
-        mount, = [m for m in spec["volumeMounts"] if m["mountPath"] == "/var/lib/tatarus"]
+        # A second state mount would expose the claim outside the private subdirectory.
+        private = "/var/lib/tatarus/private"
+        mount, = [m for m in spec["volumeMounts"] if m["name"] == "state" or m["mountPath"] == private]
         _require(state["persistentVolumeClaim"]["claimName"] and mount["name"] == "state"
+                 and mount["mountPath"] == private and mount.get("subPath") == "private" and not mount.get("subPathExpr")
                  and not mount.get("readOnly") and not state["persistentVolumeClaim"].get("readOnly"))
     node = nodes[pod["spec"]["nodeName"]]
     container, = pod["status"]["containerStatuses"]

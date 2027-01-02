@@ -791,3 +791,207 @@ fn the_shared_refund_vectors_run_through_owner_signing_and_the_engine() {
         assert_eq!(outcome, proposal.expect, "{}", proposal.id);
     }
 }
+
+#[test]
+fn blocked_grant_debit_does_not_block_other_shared_engine_calls_and_panics_fail_closed() {
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+
+    struct BlockingCounter {
+        entered_tx: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+        release_rx: std::sync::Mutex<std::sync::mpsc::Receiver<bool>>,
+    }
+
+    impl GrantCounter for BlockingCounter {
+        fn debit(
+            &self,
+            _grant: tatarus_core::Sha256Digest,
+            _operation_key: &OperationId,
+            _charges: &[GrantDebit],
+            _now: UnixMillis,
+        ) -> bool {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                tx.send(()).unwrap();
+            }
+            self.release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(support::PATIENCE)
+                .unwrap()
+        }
+    }
+
+    struct PanickingCounter;
+
+    impl GrantCounter for PanickingCounter {
+        fn debit(
+            &self,
+            _grant: tatarus_core::Sha256Digest,
+            _operation_key: &OperationId,
+            _charges: &[GrantDebit],
+            _now: UnixMillis,
+        ) -> bool {
+            panic!("simulated external GrantCounter panic");
+        }
+    }
+
+    let f = Fixture::new();
+    let workflow = f.refund_workflow();
+    let cumulative_grant = f.workflow_grant(&workflow, case_bounds());
+    let (entered_tx, entered_rx) = sync_channel(1);
+    let (release_tx, release_rx) = sync_channel(1);
+    let engine = SharedEngine::new(
+        f.engine()
+            .with_record_check(Arc::new(CaseRecord))
+            .with_grant_counter(Arc::new(BlockingCounter {
+                entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+                release_rx: std::sync::Mutex::new(release_rx),
+            })),
+    );
+    let clock = tatarus_core::ManualClock::new(NOW);
+
+    std::thread::scope(|scope| {
+        let mut debit_req = f.refund_under(&cumulative_grant, &workflow);
+        debit_req.operation_id = OperationId::from_random([0x11; 16]);
+        let (engine_ref, clock_ref) = (&engine, &clock);
+        let debit_handle = scope.spawn(move || {
+            engine_ref
+                .evaluate_gateway_call(&debit_req, &mut NoOpAdvisor, clock_ref)
+                .unwrap()
+        });
+
+        // Wait until Thread 1 is parked inside `GrantCounter::debit`.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("call did not reach GrantCounter::debit");
+
+        // While Thread 1 is blocked inside `GrantCounter::debit`, a concurrent
+        // non-cumulative call MUST evaluate and commit without waiting on Thread 1!
+        let mut fast_req = f.request(bound(), true);
+        fast_req.operation_id = OperationId::from_random([0x22; 16]);
+        let (fast_tx, fast_rx) = sync_channel(1);
+        let (engine_ref, clock_ref) = (&engine, &clock);
+        scope.spawn(move || {
+            let out = engine_ref
+                .evaluate_call(&fast_req, &mut NoOpAdvisor, clock_ref)
+                .unwrap();
+            fast_tx.send(out.record.outcome).unwrap();
+        });
+        assert_eq!(
+            fast_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("SharedEngine remained locked during GrantCounter::debit"),
+            RecordedOutcome::Allow
+        );
+
+        // Premature closure of Thread 1's in-flight operation while debit is pending must be refused.
+        let pending_op = OperationId::from_random([0x11; 16]);
+        assert!(
+            !engine
+                .with(|e| e.close_tenant_operation(
+                    "payments",
+                    &pending_op,
+                    tatarus_core::Outcome::Committed,
+                    None
+                ))
+                .unwrap()
+        );
+
+        // A live engine replacement must not drop the pending-debit fence.
+        assert!(engine.replace_engine(f.engine()).is_err());
+
+        // Release Thread 1's debit and verify it commits cleanly.
+        release_tx.send(true).unwrap();
+        assert_eq!(
+            debit_handle.join().unwrap().record.outcome,
+            RecordedOutcome::Allow
+        );
+    });
+
+    let (entered_tx, entered_rx) = sync_channel(1);
+    let (release_tx, release_rx) = sync_channel(1);
+    let expiry_engine = SharedEngine::new(
+        f.engine()
+            .with_record_check(Arc::new(CaseRecord))
+            .with_grant_counter(Arc::new(BlockingCounter {
+                entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+                release_rx: std::sync::Mutex::new(release_rx),
+            })),
+    );
+    #[cfg(unix)]
+    let accounting = {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        expiry_engine
+            .enable_local_accounting(dir.path(), true)
+            .unwrap();
+        dir
+    };
+    let expiry_clock = tatarus_core::ManualClock::new(NOW);
+    std::thread::scope(|scope| {
+        let mut debit_req = f.refund_under(&cumulative_grant, &workflow);
+        debit_req.operation_id = OperationId::from_random([0x55; 16]);
+        let (engine_ref, clock_ref) = (&expiry_engine, &expiry_clock);
+        let debit_handle = scope.spawn(move || {
+            engine_ref
+                .evaluate_call(&debit_req, &mut NoOpAdvisor, clock_ref)
+                .unwrap()
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("call did not reach GrantCounter::debit");
+        assert!(expiry_engine.replace_engine(f.engine()).is_err());
+        expiry_clock.set(
+            NOW.plus(TEN_MINUTES)
+                .plus(std::time::Duration::from_millis(1)),
+        );
+        release_tx.send(true).unwrap();
+        assert_eq!(
+            debit_handle.join().unwrap().record.outcome,
+            RecordedOutcome::Deny
+        );
+    });
+
+    // Expiry releases both the budget and the detector slot, including
+    // the persisted reservation from before the external debit.
+    let assert_released = |engine: &SharedEngine| {
+        engine
+            .inspect(|e| {
+                assert_eq!(e.budgets().txn_call_count("payments", &f.txn), 0);
+                assert_eq!(e.behaviour().counters(&f.txn).map_or(0, |c| c.in_flight), 0);
+            })
+            .unwrap();
+    };
+    assert_released(&expiry_engine);
+    #[cfg(unix)]
+    {
+        drop(expiry_engine);
+        let restored = SharedEngine::new(f.engine());
+        restored
+            .enable_local_accounting(accounting.path(), false)
+            .unwrap();
+        assert_released(&restored);
+    }
+
+    // If an external `GrantCounter::debit` panics while unlocked, `SharedEngine`
+    // latches `EnginePoisoned` fail-closed for all subsequent calls.
+    let poisoned_engine = SharedEngine::new(
+        f.engine()
+            .with_record_check(Arc::new(CaseRecord))
+            .with_grant_counter(Arc::new(PanickingCounter)),
+    );
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut req = f.refund_under(&cumulative_grant, &workflow);
+        req.operation_id = OperationId::from_random([0x33; 16]);
+        poisoned_engine.evaluate_call(&req, &mut NoOpAdvisor, &clock)
+    }));
+    assert!(panic_res.is_err());
+    let mut after_req = f.request(bound(), true);
+    after_req.operation_id = OperationId::from_random([0x44; 16]);
+    assert!(
+        poisoned_engine
+            .evaluate_call(&after_req, &mut NoOpAdvisor, &clock)
+            .is_err()
+    );
+}

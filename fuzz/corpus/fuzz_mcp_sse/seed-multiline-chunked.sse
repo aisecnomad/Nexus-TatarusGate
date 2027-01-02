@@ -1,0 +1,4 @@
+event: message
+data: {"jsonrpc":"2.0",
+data: "id":1,"result":{"isError":false,"content":[{"type":"text","text":"chunked"}]}}
+

@@ -14,17 +14,51 @@
 
 mod support;
 
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use http::Method;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use support::{
     Phase1World, T0, catalog_with_self_grant, forwarded_of, issue, mint_root, name, peer_of, pod,
     scopes, service_root, spiffe,
 };
-use tatarus_core::PodUid;
+use tatarus_core::{Jti, ManualClock, PodUid, ResourceUri, SpiffeId, UnixMillis};
+use tatarus_crypto::{SignatureAlgorithm, SigningKey};
+use tatarus_exchange_proof::{
+    ExchangeRequest as ProofExchangeRequest, ReplayError, ReplayStore, sign as sign_exchange_proof,
+};
+use tatarus_net::{IdentitySource, WorkloadIdentity};
 use tatarus_token_service::claims::verify_token_cryptography_and_profile;
 use tatarus_token_service::{
-    Confirmation, ExchangeCaller, ExchangeRequest, MintError, RevocationSelector, RevocationSet,
+    ActorChain, Confirmation, ExchangeCaller, ExchangeRequest, ForwardedProof, MintError,
+    RevocationSelector, RevocationSet,
 };
+
+#[derive(Default)]
+struct InMemoryNonceStore(Mutex<BTreeSet<(SpiffeId, Jti)>>);
+
+impl ReplayStore for InMemoryNonceStore {
+    fn consume(
+        &self,
+        actor: &SpiffeId,
+        nonce: &Jti,
+        _expires_at: UnixMillis,
+    ) -> Result<(), ReplayError> {
+        if self
+            .0
+            .lock()
+            .unwrap()
+            .insert((actor.clone(), nonce.clone()))
+        {
+            Ok(())
+        } else {
+            Err(ReplayError::AlreadyUsed)
+        }
+    }
+}
 
 fn setup_two_gateways() -> (
     Phase1World,
@@ -389,4 +423,232 @@ fn keyless_gateway_exchange_refuses_revoked_processor_revoked_egress_or_expired_
         err,
         MintError::InvalidParameter("peer certificate is outside its validity period")
     );
+}
+
+#[test]
+fn keyless_gateway_proof_exchange_binds_child_cnf_to_envoy_and_refuses_replay_tamper_or_revocation()
+{
+    let (world, mut svc, agent, processor, envoy, agent_pod, proc_pod, envoy_pod) =
+        setup_two_gateways();
+    let revocations = RevocationSet::new();
+
+    let agent_spiffe = spiffe("finance", "specialist-agent");
+    let agent_leaf = CertificateDer::from(agent.certificate_der().to_vec());
+    let agent_pkcs8 =
+        PrivatePkcs8KeyDer::from_pem_slice(agent.private_key_pem().as_bytes()).unwrap();
+    let agent_signer =
+        SigningKey::from_pkcs8(SignatureAlgorithm::Es256, agent_pkcs8.secret_pkcs8_der()).unwrap();
+
+    let agent_peer = peer_of(&world.transport_ca, &agent);
+    let proc_peer = peer_of(&world.transport_ca, &processor);
+    let envoy_forwarded = forwarded_of(
+        &world.transport_ca,
+        &envoy,
+        &spiffe("tatarus-system", "gateway-egress"),
+        &envoy_pod,
+    );
+    let agent_forwarded = forwarded_of(&world.transport_ca, &agent, &agent_spiffe, &agent_pod);
+
+    let server_issued = issue(&world.transport_ca, &world.token_svc_spiffe, None);
+    let server_workload = WorkloadIdentity::from_pem(
+        server_issued.cert_chain_pem().as_bytes(),
+        server_issued.private_key_pem().as_bytes(),
+        world.transport_ca.bundle_pem().as_bytes(),
+    )
+    .unwrap();
+    let identity_source = IdentitySource::fixed(server_workload, Arc::new(ManualClock::new(T0)));
+    let replay_store = InMemoryNonceStore::default();
+
+    let mut ha_root_req = service_root(
+        &world,
+        "specialist-agent",
+        &agent_pod,
+        Confirmation::SvidThumbprint(*agent_peer.certificate_thumbprint()),
+        "specialist-agent",
+        &["a2a:invoke"],
+    );
+    ha_root_req.high_assurance = true;
+    let ha_root = mint_root(&mut svc, &world, ha_root_req, &revocations, T0).unwrap();
+
+    let target_uri = ResourceUri::parse("https://payments.internal/mcp").unwrap();
+    let body = br#"{"jsonrpc":"2.0","id":7,"method":"tools/call"}"#.to_vec();
+    let proof_req =
+        ProofExchangeRequest::new(&target_uri, &Method::POST, &body, &ha_root.compact_jws).unwrap();
+    let compact_proof = sign_exchange_proof(&agent_signer, &agent_leaf, &proof_req, T0).unwrap();
+
+    let make_req = |peer, egress, compact: String, payload: Vec<u8>| ExchangeRequest {
+        approval: None,
+        subject_token: ha_root.compact_jws.clone(),
+        caller: ExchangeCaller::GatewayForEgressWithProof {
+            peer,
+            egress,
+            actor: agent_forwarded.clone(),
+            proof: ForwardedProof {
+                chain: vec![agent_leaf.clone()],
+                compact_proof: compact,
+                method: Method::POST,
+                body: payload,
+            },
+        },
+        target_backend: name("payments-mcp"),
+        target_tool: None,
+        requested_scopes: scopes(&["payments:refund"]),
+        operation_binding: None,
+        canonical_request: None,
+    };
+
+    // 1. Calling `exchange()` without a proof/replay store fails closed.
+    let valid_req = make_req(
+        proc_peer.clone(),
+        envoy_forwarded.clone(),
+        compact_proof.clone(),
+        body.clone(),
+    );
+    assert_eq!(
+        svc.exchange(valid_req.clone(), &world.roots, &revocations, T0)
+            .unwrap_err(),
+        MintError::HighAssuranceRequiresFreshPop
+    );
+
+    // 2. Modified request body (tampered payload) fails proof verification.
+    let tampered_body_req = make_req(
+        proc_peer.clone(),
+        envoy_forwarded.clone(),
+        compact_proof.clone(),
+        br#"{"jsonrpc":"2.0","id":7,"method":"tools/tampered"}"#.to_vec(),
+    );
+    assert!(matches!(
+        svc.exchange_with_proof(
+            tampered_body_req,
+            &world.roots,
+            &revocations,
+            &identity_source,
+            &replay_store,
+            T0,
+        ),
+        Err(MintError::InvalidActorProof(_))
+    ));
+
+    // 3. Modified compact proof signature fails proof verification.
+    let mut tampered_compact = compact_proof.clone();
+    let replacement = if tampered_compact.ends_with('A') {
+        'B'
+    } else {
+        'A'
+    };
+    tampered_compact.pop();
+    tampered_compact.push(replacement);
+    let tampered_sig_req = make_req(
+        proc_peer.clone(),
+        envoy_forwarded.clone(),
+        tampered_compact,
+        body.clone(),
+    );
+    assert!(matches!(
+        svc.exchange_with_proof(
+            tampered_sig_req,
+            &world.roots,
+            &revocations,
+            &identity_source,
+            &replay_store,
+            T0,
+        ),
+        Err(MintError::InvalidActorProof(_))
+    ));
+
+    // 4. Revoked processor pod or revoked Envoy pod is refused before minting.
+    let mut proc_revoked = RevocationSet::new();
+    proc_revoked.insert(RevocationSelector::PodInstance(proc_pod));
+    assert!(matches!(
+        svc.exchange_with_proof(
+            valid_req.clone(),
+            &world.roots,
+            &proc_revoked,
+            &identity_source,
+            &replay_store,
+            T0,
+        ),
+        Err(MintError::Revoked { .. })
+    ));
+
+    let mut envoy_revoked = RevocationSet::new();
+    envoy_revoked.insert(RevocationSelector::PodInstance(envoy_pod));
+    assert!(matches!(
+        svc.exchange_with_proof(
+            valid_req.clone(),
+            &world.roots,
+            &envoy_revoked,
+            &identity_source,
+            &replay_store,
+            T0,
+        ),
+        Err(MintError::Revoked { .. })
+    ));
+
+    // 5. Unregistered egress identity is refused on the proof-bearing path.
+    let unregistered_egress_req = make_req(
+        proc_peer.clone(),
+        agent_forwarded.clone(),
+        compact_proof.clone(),
+        body.clone(),
+    );
+    assert_eq!(
+        svc.exchange_with_proof(
+            unregistered_egress_req,
+            &world.roots,
+            &revocations,
+            &identity_source,
+            &replay_store,
+            T0,
+        )
+        .unwrap_err(),
+        MintError::UnregisteredEntry(agent_spiffe.as_str().to_owned())
+    );
+
+    // 6. Valid proof-bearing keyless exchange succeeds and binds child `cnf` to
+    // Envoy's thumbprint (NOT the processor's) and `act` to `specialist-agent`.
+    let child = svc
+        .exchange_with_proof(
+            valid_req.clone(),
+            &world.roots,
+            &revocations,
+            &identity_source,
+            &replay_store,
+            T0,
+        )
+        .unwrap();
+    let verified = verify_token_cryptography_and_profile(
+        Some(&child.compact_jws),
+        &world.issuer_uri,
+        &world.token_svc_spiffe,
+        svc.published_working_certificates(),
+        &world.roots,
+        T0,
+    )
+    .unwrap();
+    assert_eq!(
+        verified.claims().act.as_ref().map(ActorChain::current),
+        Some(&agent_spiffe)
+    );
+    assert_eq!(
+        verified.claims().cnf,
+        Confirmation::SvidThumbprint(*envoy_forwarded.certificate_thumbprint())
+    );
+    assert_ne!(
+        verified.claims().cnf,
+        Confirmation::SvidThumbprint(*proc_peer.certificate_thumbprint())
+    );
+
+    // 7. Replaying the exact same proof is refused.
+    assert!(matches!(
+        svc.exchange_with_proof(
+            valid_req,
+            &world.roots,
+            &revocations,
+            &identity_source,
+            &replay_store,
+            T0,
+        ),
+        Err(MintError::InvalidActorProof(_))
+    ));
 }

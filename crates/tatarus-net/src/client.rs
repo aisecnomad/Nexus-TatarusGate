@@ -39,7 +39,7 @@ use tokio::time::Instant;
 use tokio::time::error::Elapsed;
 
 use crate::identity::IdentitySource;
-use crate::ip_policy::IpPolicy;
+use crate::ip_policy::{IpPolicy, MAX_RESOLVED_ADDRESSES};
 use crate::peer::{PeerIdentity, PeerIdentityError};
 use crate::tls::{
     ExpectedServer, HandshakeError, Protocol, TlsConfigError, client_config, client_protocol,
@@ -121,10 +121,22 @@ impl Address {
             && host.split('.').all(|label| {
                 !label.is_empty()
                     && label.len() <= MAX_LABEL_BYTES
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
                     && label
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            });
+            })
+            // Reject a numeric final label (decimal/octal digits or 0x/0X hex),
+            // matching `tatarus-registry::rules::is_dns_name`. This blocks
+            // non-canonical `inet_aton`/`getaddrinfo` IPv4 disguises such as
+            // `0177.0.0.1`, `0x7f.0x1`, `127.1`, `2130706433` and `0x7f000001`
+            // while still accepting legitimate RFC 1123 digit-leading hostnames
+            // such as `3backend`.
+            && host
+                .rsplit('.')
+                .next()
+                .is_some_and(|tld| !is_numeric_label(tld.as_bytes()));
         if !well_formed {
             return Err(AddressError::InvalidHost);
         }
@@ -144,6 +156,20 @@ impl Address {
     #[must_use]
     pub fn port(&self) -> u16 {
         self.port
+    }
+}
+
+/// Whether a DNS label is a number as `inet_aton`/`getaddrinfo` reads an IPv4
+/// literal part: decimal/octal digits only, or `0x`/`0X` followed by zero or
+/// more ASCII hex digits.
+fn is_numeric_label(label: &[u8]) -> bool {
+    if let Some(digits) = label
+        .strip_prefix(b"0x")
+        .or_else(|| label.strip_prefix(b"0X"))
+    {
+        digits.iter().all(u8::is_ascii_hexdigit)
+    } else {
+        label.iter().all(u8::is_ascii_digit)
     }
 }
 
@@ -216,8 +242,8 @@ pub enum ClientError {
     /// Nothing was sent: the request is not one this client sends.
     #[error("the request cannot be sent")]
     InvalidRequest(#[source] InvalidRequest),
-    /// Nothing was sent: DNS resolution returned no addresses or an IP denied by
-    /// the client's connect-time [`IpPolicy`] (SSRF / DNS-rebinding defense, `R1`).
+    /// The client's [`IpPolicy`] refused an empty or oversized answer or a
+    /// disallowed address before opening any connection (`R1`).
     #[error("resolved destination address denied by connect-time IP policy ({policy:?})")]
     AddressDenied {
         /// The active policy that refused the resolved address.
@@ -900,21 +926,20 @@ impl Client {
         let address = &destination.address;
         let ip_policy = self.inner.ip_policy;
         let setup = async {
-            // Resolve ONCE and validate EVERY returned IP before opening a TCP
-            // socket, eliminating DNS-rebinding TOCTOU and multi-record split-horizon
-            // SSRF bypasses (`R1`, `DEP-035`).
-            let resolved: Vec<SocketAddr> =
+            // Resolve exactly once, keeping one extra record to distinguish
+            // an oversized answer from one that is exactly at the limit.
+            let resolved = if let Ok(ip) = address.host().parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, address.port())]
+            } else {
                 tokio::net::lookup_host((address.host(), address.port()))
                     .await
                     .map_err(ClientError::Connect)?
-                    .collect();
-            if resolved.is_empty()
-                || !resolved
-                    .iter()
-                    .all(|socket_addr| ip_policy.allows(socket_addr.ip()))
-            {
-                return Err(ClientError::AddressDenied { policy: ip_policy });
-            }
+                    .take(MAX_RESOLVED_ADDRESSES + 1)
+                    .collect()
+            };
+            ip_policy
+                .validate_addrs(&resolved)
+                .map_err(|_| ClientError::AddressDenied { policy: ip_policy })?;
             let tcp = TcpStream::connect(resolved.as_slice())
                 .await
                 .map_err(ClientError::Connect)?;
@@ -1112,6 +1137,14 @@ mod tests {
             Address::new("Backend.Internal", 8443).unwrap().host(),
             "backend.internal"
         );
+        assert_eq!(Address::new("3backend", 8443).unwrap().host(), "3backend");
+        assert_eq!(
+            Address::new("3backend.svc.cluster.local", 8443)
+                .unwrap()
+                .host(),
+            "3backend.svc.cluster.local"
+        );
+        assert_eq!(Address::new("0xfoo", 443).unwrap().host(), "0xfoo");
         let socket: SocketAddr = "[::1]:9".parse().unwrap();
         assert_eq!(Address::from(socket).to_string(), "[::1]:9");
     }
@@ -1125,6 +1158,17 @@ mod tests {
             ".",
             "a..b",
             "a.b.",
+            "-bad.internal",
+            "bad-.internal",
+            "0177.0.0.1",
+            "0x7f.0x1",
+            "0X7F.0X1",
+            "127.1",
+            "2130706433",
+            "169.254.0xa9fe",
+            "0x7f000001",
+            "0X7F000001",
+            "0x",
             "host name",
             "host/path",
             "user@host",
@@ -1376,5 +1420,107 @@ mod tests {
         h1_task.abort();
         h2_task.abort();
         h1_exp_task.abort();
+    }
+
+    #[tokio::test]
+    async fn client_refuses_disallowed_addresses_before_opening_a_socket() {
+        use tatarus_core::{ManualClock, TrustDomain};
+        use tatarus_devpki::{DevCa, LeafTemplate};
+
+        use crate::identity::{IdentitySource, WorkloadIdentity};
+
+        let now = UnixMillis(1_795_478_400_000);
+        let hour = Duration::from_secs(3600);
+        let domain = TrustDomain::parse("dev.example").unwrap();
+        let ca = DevCa::generate(&domain).unwrap();
+        let client_id = SpiffeId::parse("spiffe://dev.example/ns/tools/sa/client").unwrap();
+        let server_id = SpiffeId::parse("spiffe://dev.example/ns/tools/sa/backend").unwrap();
+        let leaf = ca
+            .issue_unchecked(&LeafTemplate::workload(&client_id, None, hour, now))
+            .unwrap();
+        let identity = WorkloadIdentity::from_pem(
+            leaf.cert_chain_pem().as_bytes(),
+            leaf.private_key_pem().as_bytes(),
+            ca.bundle_pem().as_bytes(),
+        )
+        .unwrap();
+        let source = IdentitySource::fixed(identity, Arc::new(ManualClock::new(now)));
+
+        let default_client = Client::new(source.clone());
+        assert_eq!(default_client.ip_policy(), IpPolicy::ClusterAndLoopback);
+        for blocked in [
+            "169.254.169.254",
+            "100.100.100.200",
+            "fd00:ec2::254",
+            "0.0.0.0",
+            "::",
+        ] {
+            let dest = Destination {
+                address: Address::new(blocked, 8443).unwrap(),
+                expected: ExpectedServer::Exact(server_id.clone()),
+            };
+            let err = default_client
+                .send(&dest, request("/health"), Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            assert!(err.nothing_was_sent());
+            assert!(
+                matches!(
+                    err,
+                    ClientError::AddressDenied {
+                        policy: IpPolicy::ClusterAndLoopback
+                    }
+                ),
+                "expected connect-time IpPolicy refusal for {blocked}, got {err:?}"
+            );
+        }
+
+        let cluster_client = Client::with_ip_policy(source, IpPolicy::InternalBackend);
+        let loopback_dest = Destination {
+            address: Address::new("127.0.0.1", 8443).unwrap(),
+            expected: ExpectedServer::Exact(server_id),
+        };
+        let err = cluster_client
+            .send(&loopback_dest, request("/health"), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(err.nothing_was_sent());
+        assert!(matches!(
+            err,
+            ClientError::AddressDenied {
+                policy: IpPolicy::InternalBackend
+            }
+        ));
+    }
+
+    #[test]
+    fn address_accepts_digit_leading_dns_names_while_refusing_numeric_ip_disguises() {
+        for valid in [
+            "3backend",
+            "3backend.internal",
+            "0-edge.internal",
+            "1st-proxy",
+            "0xfoo",
+        ] {
+            let addr = Address::new(valid, 8443)
+                .unwrap_or_else(|err| panic!("expected valid DNS address for {valid}: {err:?}"));
+            assert_eq!(addr.host(), valid);
+        }
+        for invalid in [
+            "0177.0.0.1",
+            "0x7f.0x1",
+            "127.1",
+            "2130706433",
+            "0x7f000001",
+            "0X7F",
+            "017700000001",
+            "0x",
+        ] {
+            assert_eq!(
+                Address::new(invalid, 8443),
+                Err(AddressError::InvalidHost),
+                "expected InvalidHost for numeric disguise {invalid}"
+            );
+        }
     }
 }

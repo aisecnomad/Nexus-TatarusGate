@@ -66,6 +66,7 @@ fn as_refs(headers: &[(String, String)]) -> Vec<(&str, &str)> {
 
 /// Opens a session on the route and admits one request under it.
 async fn admit(envoy: &mut common::envoy::Client, world: &World, token: &str) -> String {
+    world.refresh_heartbeat();
     let session = open_session(envoy, &world.agent_certificate, ROUTE, token).await;
     admit_in(envoy, world, token, &session).await
 }
@@ -77,6 +78,7 @@ async fn admit_in(
     token: &str,
     session: &str,
 ) -> String {
+    world.refresh_heartbeat();
     let headers = request_headers_of(token, session);
     let check = envoy
         .check(&check_request(

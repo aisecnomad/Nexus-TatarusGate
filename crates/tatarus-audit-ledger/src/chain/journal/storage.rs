@@ -1,7 +1,7 @@
 //! The independent VersionGuard is the commit point. Encrypted data is flushed first.
 //! Replay validates a second, externally retained minimum in case both files were restored.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 
@@ -54,16 +54,16 @@ struct ExclusiveGuards {
 
 enum GuardMode {
     Exclusive(Box<ExclusiveGuards>),
-    ReadOnly { commit_path: std::path::PathBuf },
+    ReadOnly { head_dir: File, name: &'static str },
 }
 
 impl GuardMode {
     fn highest(&self) -> Result<Option<(u64, Sha256Digest)>, Error> {
         match self {
             Self::Exclusive(guards) => Ok(guards.commit.highest(KIND, "tip")?),
-            Self::ReadOnly { commit_path } => {
-                Ok(VersionGuard::read_highest(commit_path, KIND, "tip")?)
-            }
+            Self::ReadOnly { head_dir, name } => Ok(VersionGuard::read_highest_in_dir(
+                head_dir, name, KIND, "tip",
+            )?),
         }
     }
 
@@ -78,8 +78,32 @@ impl GuardMode {
     }
 }
 
+// Descriptor-relative operations keep I/O on the original directories. Also
+// check their public names so a writer cannot acknowledge a detached history.
+struct DirectoryPin {
+    path: std::path::PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl DirectoryPin {
+    fn same_directory(&self, other: &Self) -> bool {
+        self.dev == other.dev && self.ino == other.ino
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        let (_, current) = open_verified_dir(&self.path)?;
+        if !self.same_directory(&current) {
+            return Err(Error::Mismatch);
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Storage<'a> {
     guard: GuardMode,
+    data_pin: DirectoryPin,
+    head_pin: DirectoryPin,
     file: File,
     key: &'a Secret<32>,
     binding: Sha256Digest,
@@ -87,6 +111,11 @@ pub(super) struct Storage<'a> {
 }
 
 impl<'a> Storage<'a> {
+    fn check_directories(&self) -> Result<(), Error> {
+        self.data_pin.check()?;
+        self.head_pin.check()
+    }
+
     /// Reauthenticate committed frames without moving the writer's file offset.
     /// The caller publishes an export only after this pass reaches the retained head.
     pub(super) fn visit(
@@ -94,6 +123,7 @@ impl<'a> Storage<'a> {
         mut apply: impl FnMut(Event) -> Result<(), Error>,
     ) -> Result<(), Error> {
         use std::os::unix::fs::FileExt as _;
+        self.check_directories()?;
         let expected = self.head;
         let is_exclusive = matches!(self.guard, GuardMode::Exclusive(_));
         let pin = self.guard.highest()?.ok_or(Error::Mismatch)?;
@@ -182,20 +212,113 @@ impl<'a> Storage<'a> {
         } else if after.0 < pin.0 || (after.0 == pin.0 && after.1 != pin.1) || final_len < after.0 {
             return Err(Error::Mismatch);
         }
-        Ok(())
+        self.check_directories()
     }
+}
 
-    pub(super) fn open(config: &JournalConfig<'a>, create: bool) -> Result<Self, Error> {
-        // Lock both directories. Another process cannot point a second checkpoint at
-        // this journal, or replace the writer's data while retaining its checkpoint.
-        let writer = VersionGuard::open(&config.data_dir.join("audit-writer"))?;
-        let commit = VersionGuard::open(&config.head_dir.join("audit-head"))?;
-        let data = fs::metadata(config.data_dir)?;
-        let head = fs::metadata(config.head_dir)?;
-        if data.dev() == head.dev() && data.ino() == head.ino() {
+fn path_spelling_is_plain(path: &std::path::Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || (bytes != b"/" && bytes.ends_with(b"/")) {
+        return false;
+    }
+    let absolute = bytes.first() == Some(&b'/');
+    bytes
+        .split(|byte| *byte == b'/')
+        .enumerate()
+        .all(|(index, segment)| {
+            if segment.is_empty() {
+                absolute && index == 0
+            } else {
+                segment != b"." && segment != b".."
+            }
+        })
+}
+
+fn open_verified_dir(path: &std::path::Path) -> Result<(File, DirectoryPin), Error> {
+    if !path_spelling_is_plain(path)
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(Error::Mismatch);
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let euid = rustix::process::geteuid().as_raw();
+    let dir_flags = rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC;
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => parts.push(seg.to_os_string()),
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
+                return Err(Error::Mismatch);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(Error::Mismatch);
+    }
+    let mut cur = File::from(
+        rustix::fs::open("/", dir_flags, rustix::fs::Mode::empty())
+            .map_err(std::io::Error::from)?,
+    );
+    let root_meta = cur.metadata()?;
+    if !root_meta.is_dir()
+        || (root_meta.uid() != 0 && root_meta.uid() != euid)
+        || (root_meta.mode() & 0o022 != 0 && root_meta.mode() & 0o1000 == 0)
+    {
+        return Err(Error::Mismatch);
+    }
+    let last_idx = parts.len().saturating_sub(1);
+    for (idx, seg) in parts.iter().enumerate() {
+        let next = File::from(
+            rustix::fs::openat(&cur, seg.as_os_str(), dir_flags, rustix::fs::Mode::empty())
+                .map_err(std::io::Error::from)?,
+        );
+        let meta = next.metadata()?;
+        if !meta.is_dir() {
             return Err(Error::Mismatch);
         }
-        let path = config.data_dir.join("audit.log");
+        if idx < last_idx {
+            let trusted_owner = meta.uid() == 0 || meta.uid() == euid;
+            let safe_mode = meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0;
+            if !trusted_owner || !safe_mode {
+                return Err(Error::Mismatch);
+            }
+        } else if meta.uid() != euid || meta.mode() & 0o022 != 0 {
+            return Err(Error::Mismatch);
+        }
+        cur = next;
+    }
+    let meta = cur.metadata()?;
+    Ok((
+        cur,
+        DirectoryPin {
+            path: absolute,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+    ))
+}
+
+impl<'a> Storage<'a> {
+    pub(super) fn open(config: &JournalConfig<'a>, create: bool) -> Result<Self, Error> {
+        let (data_dir, data) = open_verified_dir(config.data_dir)?;
+        let (head_dir, head) = open_verified_dir(config.head_dir)?;
+        if data.same_directory(&head) {
+            return Err(Error::Mismatch);
+        }
+        // Lock both pinned directory descriptors. Another process cannot point
+        // a second checkpoint at this journal or swap an ancestor pathname.
+        let writer = VersionGuard::open_in_dir(data_dir.try_clone()?, "audit-writer")?;
+        let commit = VersionGuard::open_in_dir(head_dir, "audit-head")?;
         let binding = sha256(&frame_fields(&[
             KIND.as_bytes(),
             config.identity.as_str().as_bytes(),
@@ -213,36 +336,29 @@ impl<'a> Storage<'a> {
             flags |= rustix::fs::OFlags::CREATE | rustix::fs::OFlags::EXCL;
         }
         let file = File::from(
-            rustix::fs::open(&path, flags, rustix::fs::Mode::from_raw_mode(0o600))
-                .map_err(std::io::Error::from)?,
+            rustix::fs::openat(
+                &data_dir,
+                "audit.log",
+                flags,
+                rustix::fs::Mode::from_raw_mode(0o600),
+            )
+            .map_err(std::io::Error::from)?,
         );
         let meta = file.metadata()?;
-        if !meta.is_file()
-            || meta.nlink() != 1
-            || meta.mode() & 0o077 != 0
-            || meta.uid() != data.uid()
-        {
+        let euid = rustix::process::geteuid().as_raw();
+        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.uid() != euid {
             return Err(Error::Mismatch);
         }
         if create {
-            let dir = File::from(
-                rustix::fs::open(
-                    config.data_dir,
-                    rustix::fs::OFlags::RDONLY
-                        | rustix::fs::OFlags::DIRECTORY
-                        | rustix::fs::OFlags::NOFOLLOW
-                        | rustix::fs::OFlags::CLOEXEC,
-                    rustix::fs::Mode::empty(),
-                )
-                .map_err(std::io::Error::from)?,
-            );
-            dir.sync_all()?;
+            data_dir.sync_all()?;
         }
         Ok(Self {
             guard: GuardMode::Exclusive(Box::new(ExclusiveGuards {
                 _writer: writer,
                 commit,
             })),
+            data_pin: data,
+            head_pin: head,
             file,
             key: config.key,
             binding,
@@ -254,14 +370,12 @@ impl<'a> Storage<'a> {
     }
 
     pub(super) fn open_read_only(config: &JournalConfig<'a>) -> Result<Self, Error> {
-        let data = fs::metadata(config.data_dir)?;
-        let head = fs::metadata(config.head_dir)?;
-        if data.dev() == head.dev() && data.ino() == head.ino() {
+        let (data_dir, data) = open_verified_dir(config.data_dir)?;
+        let (head_dir, head) = open_verified_dir(config.head_dir)?;
+        if data.same_directory(&head) {
             return Err(Error::Mismatch);
         }
-        let commit_path = config.head_dir.join("audit-head");
-        let _ = VersionGuard::read_highest(&commit_path, KIND, "tip")?;
-        let path = config.data_dir.join("audit.log");
+        let _ = VersionGuard::read_highest_in_dir(&head_dir, "audit-head", KIND, "tip")?;
         let binding = sha256(&frame_fields(&[
             KIND.as_bytes(),
             config.identity.as_str().as_bytes(),
@@ -272,19 +386,21 @@ impl<'a> Storage<'a> {
             | rustix::fs::OFlags::NONBLOCK
             | rustix::fs::OFlags::CLOEXEC;
         let file = File::from(
-            rustix::fs::open(&path, flags, rustix::fs::Mode::empty())
+            rustix::fs::openat(&data_dir, "audit.log", flags, rustix::fs::Mode::empty())
                 .map_err(std::io::Error::from)?,
         );
         let meta = file.metadata()?;
-        if !meta.is_file()
-            || meta.nlink() != 1
-            || meta.mode() & 0o077 != 0
-            || meta.uid() != data.uid()
-        {
+        let euid = rustix::process::geteuid().as_raw();
+        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.uid() != euid {
             return Err(Error::Mismatch);
         }
         Ok(Self {
-            guard: GuardMode::ReadOnly { commit_path },
+            guard: GuardMode::ReadOnly {
+                head_dir,
+                name: "audit-head",
+            },
+            data_pin: data,
+            head_pin: head,
             file,
             key: config.key,
             binding,
@@ -334,6 +450,7 @@ impl<'a> Storage<'a> {
     }
 
     pub(super) fn append(&mut self, plain: &[u8]) -> Result<(), Error> {
+        self.check_directories()?;
         if self.file.metadata()?.len() != self.head.bytes {
             return Err(Error::Mismatch);
         }
@@ -351,6 +468,7 @@ impl<'a> Storage<'a> {
         self.file.write_all(&sealed)?;
         self.file.sync_all()?;
         self.guard.accept(next.bytes, &next.digest)?;
+        self.check_directories()?;
         self.head = next;
         Ok(())
     }
@@ -360,6 +478,7 @@ impl<'a> Storage<'a> {
         floor: JournalHead,
         mut apply: impl FnMut(Event) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.check_directories()?;
         let (bytes, digest) = self.guard.highest()?.ok_or(Error::Mismatch)?;
         let size = self.file.metadata()?.len();
         if floor.bytes == 0 || bytes < floor.bytes || size < bytes {
@@ -393,11 +512,12 @@ impl<'a> Storage<'a> {
         if !saw_floor || self.head.digest != digest {
             return Err(Error::Mismatch);
         }
-        Ok(())
+        self.check_directories()
     }
 
     // Only after ALL signature checks pass. Never remove a suffix on ordinary startup.
     pub(super) fn finish(&mut self, repair: bool, floor: JournalHead) -> Result<(), Error> {
+        self.check_directories()?;
         if repair && self.head != floor {
             return Err(Error::Mismatch);
         }

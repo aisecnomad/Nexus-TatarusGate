@@ -758,3 +758,97 @@ fn clock_refusal_after_verifying_pending_receipts_is_consistent_across_replay() 
         1
     );
 }
+
+#[test]
+fn journal_refuses_symlinked_directories_parent_traversal_and_writable_modes() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new();
+    let j = DurableAuditLedger::create(f.config()).unwrap();
+    let floor = j.head().unwrap();
+    drop(j);
+
+    let outer = TempDir::new().unwrap();
+    fs::set_permissions(outer.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let data_link = outer.path().join("data-link");
+    symlink(f.data.path(), &data_link).unwrap();
+    let head_link = outer.path().join("head-link");
+    symlink(f.witness.path(), &head_link).unwrap();
+
+    // Symlinked data_dir or head_dir must be refused on both open and open_read_only.
+    let mut cfg = f.config();
+    cfg.data_dir = &data_link;
+    assert!(DurableAuditLedger::open(cfg, floor).is_err());
+    let mut cfg = f.config();
+    cfg.data_dir = &data_link;
+    assert!(DurableAuditLedger::open_read_only(cfg, floor).is_err());
+
+    let mut cfg = f.config();
+    cfg.head_dir = &head_link;
+    assert!(DurableAuditLedger::open(cfg, floor).is_err());
+    let mut cfg = f.config();
+    cfg.head_dir = &head_link;
+    assert!(DurableAuditLedger::open_read_only(cfg, floor).is_err());
+
+    // Parent traversal (`..`), trailing `/`, and `.` segments must be refused even on symlinks.
+    let data_name = f.data.path().file_name().unwrap();
+    let traversal = f.data.path().join("..").join(data_name);
+    let mut cfg = f.config();
+    cfg.data_dir = &traversal;
+    assert!(DurableAuditLedger::open(cfg, floor).is_err());
+    let mut cfg = f.config();
+    cfg.data_dir = &traversal;
+    assert!(DurableAuditLedger::open_read_only(cfg, floor).is_err());
+
+    let trailing = std::path::PathBuf::from(format!("{}/", data_link.display()));
+    let dotted = data_link.join(".");
+    for bad in [&trailing, &dotted] {
+        let mut cfg = f.config();
+        cfg.data_dir = bad;
+        assert!(DurableAuditLedger::open(cfg, floor).is_err());
+        let mut cfg = f.config();
+        cfg.data_dir = bad;
+        assert!(DurableAuditLedger::open_read_only(cfg, floor).is_err());
+    }
+
+    // Group-writable data_dir must be refused even in open_read_only.
+    fs::set_permissions(f.data.path(), fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(DurableAuditLedger::open_read_only(f.config(), floor).is_err());
+    fs::set_permissions(f.data.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(DurableAuditLedger::open_read_only(f.config(), floor).is_ok());
+}
+
+#[test]
+fn changed_journal_directories_stop_writes_and_snapshot_exports() {
+    let f = Fixture::new();
+    let mut journal = DurableAuditLedger::create(f.config()).unwrap();
+    let floor = journal.head().unwrap();
+    let snapshot = DurableAuditLedger::open_read_only(f.config(), floor).unwrap();
+    let (_, _, enrolled) = f.world.enrol_node("pilot", T0);
+
+    fs::set_permissions(f.witness.path(), fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(snapshot.write_receipt_stream(&mut Vec::new()).is_err());
+    fs::set_permissions(f.witness.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    snapshot.write_receipt_stream(&mut Vec::new()).unwrap();
+
+    // A replacement with valid permissions is still a different directory.
+    let outer = TempDir::new().unwrap();
+    let moved = outer.path().join("moved");
+    fs::rename(f.data.path(), &moved).unwrap();
+    fs::create_dir(f.data.path()).unwrap();
+    fs::set_permissions(f.data.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(
+        snapshot.write_receipt_stream(&mut Vec::new()),
+        Err(Error::Mismatch)
+    ));
+    assert!(matches!(
+        journal.register_node_chain(enrolled.chain, T0),
+        Err(Error::Mismatch)
+    ));
+    assert!(matches!(journal.head(), Err(Error::Unavailable)));
+    assert_eq!(
+        fs::metadata(moved.join("audit.log")).unwrap().len(),
+        floor.bytes
+    );
+    assert!(!f.data.path().join("audit.log").exists());
+}

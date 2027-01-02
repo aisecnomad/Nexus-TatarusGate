@@ -63,17 +63,27 @@ def resources(worker, image, pin):
     policy = {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
               "metadata": {"name": "no-network", "namespace": NAMESPACE},
               "spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"], "ingress": [], "egress": []}}
+    lockdown = {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                "capabilities": {"drop": ["ALL"]}}
+    init = {
+        "name": "stage-scratch", "image": image, "imagePullPolicy": "Never",
+        "command": ["/usr/local/bin/tatarusctl"],
+        "args": ["stage-runtime", "--mkdir", "0700:/work/private"],
+        "securityContext": lockdown,
+        "resources": {"requests": {"memory": "128Mi", "cpu": "100m"},
+                      "limits": {"memory": "256Mi", "cpu": "1"}},
+        "volumeMounts": [{"name": "scratch", "mountPath": "/work"}],
+    }
     container = {
         "name": "pilot", "image": image, "imagePullPolicy": "Never", "command": ["/probe/harness"],
         "args": ["--exact", "--ignored", "--test-threads=2", "--color", "never", CASE],
         "env": [{"name": "TATARUS_CONNECTOR_BIN", "value": "/usr/local/bin/tatarus-connector"},
                 {"name": "TATARUS_CONNECTOR_SHA256", "value": pin},
                 {"name": "TATARUS_ENVOY_BIN", "value": "/probe/envoy"}],
-        "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
-                            "capabilities": {"drop": ["ALL"]}},
+        "securityContext": lockdown,
         "resources": {"requests": {"memory": "384Mi", "cpu": "250m"},
                       "limits": {"memory": "1536Mi", "cpu": "2"}},
-        "volumeMounts": [{"name": "scratch", "mountPath": "/tmp"}],
+        "volumeMounts": [{"name": "scratch", "mountPath": "/tmp", "subPath": "private"}],
     }
     spec = {
         "nodeSelector": {"kubernetes.io/hostname": worker},
@@ -81,6 +91,7 @@ def resources(worker, image, pin):
         "restartPolicy": "Never", "activeDeadlineSeconds": 120, "terminationGracePeriodSeconds": 2,
         "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532,
                             "fsGroup": 65532, "seccompProfile": {"type": "RuntimeDefault"}},
+        "initContainers": [init],
         "containers": [container], "volumes": [{"name": "scratch", "emptyDir": {"sizeLimit": "512Mi"}}],
     }
     return namespace, policy, {"apiVersion": "v1", "kind": "Pod",
@@ -89,20 +100,37 @@ def resources(worker, image, pin):
 
 def check_success(live, uid, worker, requested, log):
     metadata, spec, status = live["metadata"], live["spec"], live["status"]
+    expected_init = requested["spec"]["initContainers"][0]
     expected = requested["spec"]["containers"][0]
+    init_containers = spec.get("initContainers") or []
+    init_statuses = status.get("initContainerStatuses") or []
+    require(len(init_containers) == 1 and len(init_statuses) == 1, "pilot initContainer differed")
+    (init_container,) = init_containers
+    (observed_init,) = init_statuses
     (container,) = spec["containers"]
     (observed,) = status["containerStatuses"]
+    forbidden = ("ports", "lifecycle", "livenessProbe", "readinessProbe", "startupProbe", "volumeDevices")
     require(spec["securityContext"] == requested["spec"]["securityContext"]
+            and init_container["securityContext"] == expected_init["securityContext"]
+            and not init_container.get("workingDir") and not init_container.get("restartPolicy")
+            and init_container["volumeMounts"] == expected_init["volumeMounts"]
+            and not init_container.get("env") and not init_container.get("envFrom")
+            and not any(init_container.get(key) for key in forbidden)
+            and all(init_container[k] == expected_init[k]
+                    for k in ("args", "command", "name", "image", "imagePullPolicy"))
+            and observed_init["name"] == "stage-scratch"
+            and observed_init["imageID"].split("@")[-1] == expected_init["image"].split("@")[-1]
+            and type(observed_init["restartCount"]) is int and observed_init["restartCount"] == 0
+            and type(observed_init["state"]["terminated"]["exitCode"]) is int
+            and observed_init["state"]["terminated"]["exitCode"] == 0
             and container["securityContext"] == expected["securityContext"]
             and not container.get("workingDir")
             and container["volumeMounts"] == expected["volumeMounts"] and not container.get("envFrom")
-            and not any(container.get(key) for key in ("ports", "lifecycle", "livenessProbe",
-                                                       "readinessProbe", "startupProbe", "volumeDevices"))
+            and not any(container.get(key) for key in forbidden)
             and metadata["uid"] == uid and metadata["namespace"] == NAMESPACE and metadata["name"] == POD
             and not metadata.get("deletionTimestamp") and status["phase"] == "Succeeded"
             and spec["nodeName"] == worker and spec["restartPolicy"] == "Never"
             and spec["automountServiceAccountToken"] is False and spec["enableServiceLinks"] is False
-            and not spec.get("initContainers")
             and not spec.get("ephemeralContainers") and spec["volumes"] == requested["spec"]["volumes"]
             and all(not spec.get(key) for key in ("hostPID", "hostIPC", "hostNetwork"))
             and all(container[k] == expected[k] for k in ("args", "command", "env", "name", "image", "imagePullPolicy"))

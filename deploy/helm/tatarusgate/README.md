@@ -40,15 +40,16 @@ with the same authority. Fence the old writer before recovering the Pod on
 another node. The three WAL members replicate receipts, not session keys,
 budgets or behaviour counts.
 
-Only the staging init container mounts the processor's whole state claim. It
-creates or repairs the owned `private` directory as mode `0700`; the serving
-processor mounts that `subPath` directly at `/var/lib/tatarus/private`. The
-filesystem ancestors of this bind mount come from the read-only image, rather
-than the group-writable PVC root that Kubernetes prepares for `fsGroup`.
-Existing state stays at the same location on the claim. Staging refuses a
-symlink or a private directory owned by another UID; it does not change
-ownership, erase state or reset accounting. Correct ownership offline before
-starting a restored claim.
+Only the staging init container mounts the processor, tokend, WAL, revocation, and
+receipt-ledger whole state claims. It creates or repairs the owned `private` directory as mode
+`0700`; the serving runtime containers mount only that `subPath` directly at
+`/var/lib/tatarus/private` (or `/var/lib/tatarus/receipt-ledger/private` for the
+standard receipt ledger). The filesystem ancestors of this bind mount come from
+the read-only image, rather than the group-writable PVC root that Kubernetes prepares
+for `fsGroup`. Existing state stays at the same location on the claim. Staging refuses
+a symlink or a private directory owned by another UID; it does not change ownership,
+erase state or reset accounting. Correct ownership offline before starting a restored
+claim.
 
 `securityAdaptersConfig` adds the local OPA and `tatarusctl receipt-ledger`
 containers. To run the encrypted receiver in the same ledger role, also set
@@ -128,7 +129,7 @@ The default Secret and ConfigMap names use the `NAME` prefix. Override role-spec
 | Source | Required files and use |
 | --- | --- |
 | Secret `NAME-gateway-identity` | `tls.crt`, `tls.key` and `ca.crt` for the Envoy listener and its connection to the processor. Envoy does not use this key toward the connector. |
-| Secret `NAME-envoy-client-identity` | `tls.crt` and `tls.key` for the certificate Envoy presents to the connector. The processor mounts the same pair only for token exchange. This SPIFFE ID is `identities.envoyClient`, and the signed entry catalog lists it as the forwarding gateway. Override with `envoyClientSecret`. |
+| Secret `NAME-envoy-client-identity` | `tls.crt` and `tls.key` for the certificate Envoy presents to the connector. By default the processor mounts the pair for token exchange. With `processor.keylessEgressBinding: true` it mounts only `tls.crt`. Register `identities.envoyClient` as a forwarding gateway and also register `identities.processor` for keyless mode. Override with `envoyClientSecret`. |
 | Secret `NAME-processor-identity` | Processor server `tls.crt` and `tls.key`, `ca.crt`, and either the raw 32-byte evaluation audit seed `node.key` or the hardware token PIN file. The server certificate's SPIFFE ID is `identities.processor`. Only the processor mounts this private key. |
 | ConfigMap `NAME-processor-config` | `trust-roots.json`, `registry.json`, `working-certificates.json`, `policy-bundle.json`, `node-chain.json`, plus the two raw Ed25519 public keys `entry.pub` and `freshness.pub`. Use ConfigMap `binaryData` for non-UTF-8 keys. The processor does not start without `working-certificates.json`, even when it then [fetches the current ones](#refresh-working-certificates). |
 | Secret `NAME-connector-identity` | Connector `tls.crt`, `tls.key` and `ca.crt`. |

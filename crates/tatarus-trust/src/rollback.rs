@@ -508,6 +508,12 @@ pub struct VersionGuard {
     path: PathBuf,
     temporary: PathBuf,
     directory: PathBuf,
+    #[cfg(unix)]
+    dir_fd: Option<File>,
+    #[cfg(unix)]
+    file_name: OsString,
+    #[cfg(unix)]
+    temporary_name: OsString,
     inner: Mutex<Inner>,
     // Held for the life of the guard. The lock goes when the file closes.
     _lock: File,
@@ -619,6 +625,41 @@ fn load(path: &Path) -> Result<Entries, RollbackError> {
         }
         Err(error) => return Err(io_error("state file")(error)),
     };
+    parse_state_file(file)
+}
+
+#[cfg(unix)]
+fn single_entry_name(name: &str) -> Result<OsString, RollbackError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(RollbackError::InvalidPath);
+    }
+    Ok(OsString::from(name))
+}
+
+#[cfg(unix)]
+fn sibling_name(name: &OsString, suffix: &str) -> OsString {
+    let mut out = name.clone();
+    out.push(suffix);
+    out
+}
+
+#[cfg(unix)]
+fn load_at(dir_fd: &File, name: &OsString) -> Result<Entries, RollbackError> {
+    let flags = rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::NONBLOCK
+        | rustix::fs::OFlags::CLOEXEC;
+    let file = match rustix::fs::openat(dir_fd, name.as_os_str(), flags, rustix::fs::Mode::empty())
+    {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(Entries::new()),
+        Err(rustix::io::Errno::LOOP) => return Err(corrupt("the path is a symbolic link")),
+        Err(error) => return Err(io_error("state file")(error.into())),
+    };
+    parse_state_file(file)
+}
+
+fn parse_state_file(file: File) -> Result<Entries, RollbackError> {
     let metadata = file.metadata().map_err(io_error("state file"))?;
     // A directory, FIFO, socket, or device at this path is not a valid state file.
     if !metadata.is_file() {
@@ -716,10 +757,85 @@ impl VersionGuard {
         }
 
         let entries = load(path)?;
+        #[cfg(unix)]
+        let file_name = path
+            .file_name()
+            .ok_or(RollbackError::InvalidPath)?
+            .to_owned();
+        #[cfg(unix)]
+        let temporary_name = sibling_name(&file_name, ".tmp");
         Ok(Self {
             path: path.to_owned(),
             temporary,
             directory,
+            #[cfg(unix)]
+            dir_fd: None,
+            #[cfg(unix)]
+            file_name,
+            #[cfg(unix)]
+            temporary_name,
+            inner: Mutex::new(Inner {
+                entries,
+                failed: false,
+            }),
+            _lock: lock,
+        })
+    }
+
+    /// Opens a guard anchored to an already-verified directory descriptor so
+    /// lock, read, temporary-file creation, rename, and directory sync never
+    /// re-resolve a pathname.
+    ///
+    /// # Errors
+    /// Returns [`RollbackError`] if `file_name` is not a single path segment,
+    /// the directory or files fail private ownership/permission checks, another
+    /// guard holds the lock, or the state file is malformed.
+    #[cfg(unix)]
+    pub fn open_in_dir(dir_fd: File, file_name: &str) -> Result<Self, RollbackError> {
+        let name = single_entry_name(file_name)?;
+        let lock_name = sibling_name(&name, ".lock");
+        let temporary_name = sibling_name(&name, ".tmp");
+        let dir_meta = dir_fd.metadata().map_err(io_error("state directory"))?;
+        if !dir_meta.is_dir() {
+            return Err(corrupt("the state directory descriptor is not a directory"));
+        }
+        check_private(&dir_meta, "state directory")?;
+
+        let lock = match rustix::fs::openat(
+            &dir_fd,
+            lock_name.as_os_str(),
+            rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::LOOP) => {
+                return Err(corrupt("the lock path is a symbolic link"));
+            }
+            Err(error) => return Err(io_error("lock file")(error.into())),
+        };
+        let lock_meta = lock.metadata().map_err(io_error("lock file"))?;
+        if !lock_meta.is_file() {
+            return Err(corrupt("the lock path is not a regular file"));
+        }
+        check_private(&lock_meta, "lock file")?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(RollbackError::Locked),
+            Err(TryLockError::Error(error)) => return Err(io_error("lock file")(error)),
+        }
+
+        let entries = load_at(&dir_fd, &name)?;
+        Ok(Self {
+            path: PathBuf::from(&name),
+            temporary: PathBuf::from(&temporary_name),
+            directory: PathBuf::new(),
+            dir_fd: Some(dir_fd),
+            file_name: name,
+            temporary_name,
             inner: Mutex::new(Inner {
                 entries,
                 failed: false,
@@ -875,6 +991,35 @@ impl VersionGuard {
             .map(|entry| (entry.version, entry.digest)))
     }
 
+    /// Reads the highest committed version and digest for `kind` and `scope`
+    /// directly relative to an already-verified directory descriptor without
+    /// re-resolving any pathname.
+    ///
+    /// # Errors
+    /// Returns [`RollbackError`] if `file_name`, `kind`, or `scope` is invalid,
+    /// the directory or state file fails private ownership/permission checks,
+    /// or the state file is malformed.
+    #[cfg(unix)]
+    pub fn read_highest_in_dir(
+        dir_fd: &File,
+        file_name: &str,
+        kind: &str,
+        scope: &str,
+    ) -> Result<Option<(u64, Sha256Digest)>, RollbackError> {
+        check_name(kind)?;
+        check_name(scope)?;
+        let name = single_entry_name(file_name)?;
+        let dir_meta = dir_fd.metadata().map_err(io_error("state directory"))?;
+        if !dir_meta.is_dir() {
+            return Err(corrupt("the state directory descriptor is not a directory"));
+        }
+        check_private(&dir_meta, "state directory")?;
+        let entries = load_at(dir_fd, &name)?;
+        Ok(entries
+            .get(&(kind.to_owned(), scope.to_owned()))
+            .map(|entry| (entry.version, entry.digest)))
+    }
+
     /// Writes `entries` as the new state: a temporary file, flushed to disk,
     /// renamed over the state file, and the directory flushed.
     ///
@@ -896,6 +1041,43 @@ impl VersionGuard {
         };
         let bytes = canonical_bytes_of(&state)
             .map_err(|_| corrupt("the new state cannot be written as canonical JSON"))?;
+
+        #[cfg(unix)]
+        if let Some(dir_fd) = &self.dir_fd {
+            match rustix::fs::unlinkat(
+                dir_fd,
+                self.temporary_name.as_os_str(),
+                rustix::fs::AtFlags::empty(),
+            ) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                Err(error) => return Err(io_error("temporary file")(error.into())),
+            }
+            let mut file = File::from(
+                rustix::fs::openat(
+                    dir_fd,
+                    self.temporary_name.as_os_str(),
+                    rustix::fs::OFlags::WRONLY
+                        | rustix::fs::OFlags::CREATE
+                        | rustix::fs::OFlags::EXCL
+                        | rustix::fs::OFlags::NOFOLLOW
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::from_raw_mode(0o600),
+                )
+                .map_err(|error| io_error("temporary file")(error.into()))?,
+            );
+            file.write_all(&bytes).map_err(io_error("temporary file"))?;
+            file.sync_all().map_err(io_error("temporary file"))?;
+            drop(file);
+
+            rustix::fs::renameat(
+                dir_fd,
+                self.temporary_name.as_os_str(),
+                dir_fd,
+                self.file_name.as_os_str(),
+            )
+            .map_err(|error| io_error("rename")(error.into()))?;
+            return dir_fd.sync_all().map_err(io_error("directory"));
+        }
 
         // A leftover from an earlier crash is removed, and the new file is
         // created exclusively, so a link planted at this name is not
@@ -1515,6 +1697,55 @@ mod tests {
         assert!(VersionGuard::open(&dir.path().join("other.json")).is_ok());
         drop(first);
         assert!(VersionGuard::open(&state_path(&dir)).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descriptor_guard_keeps_the_same_state_and_lock_after_directory_rename() {
+        let parent = TempDir::new().unwrap();
+        let original = parent.path().join("state");
+        let moved = parent.path().join("moved");
+        fs::create_dir(&original).unwrap();
+        set_mode(&original, 0o700);
+        let directory = File::open(&original).unwrap();
+        let name = "versions.json";
+        let guard = VersionGuard::open_in_dir(directory.try_clone().unwrap(), name).unwrap();
+        guard.accept("registry", "a", 1, &digest("a")).unwrap();
+        fs::rename(&original, &moved).unwrap();
+        fs::create_dir(&original).unwrap();
+
+        guard.accept("registry", "a", 2, &digest("b")).unwrap();
+        assert!(matches!(
+            VersionGuard::open(&moved.join(name)),
+            Err(RollbackError::Locked)
+        ));
+        let expected = Some((2, digest("b")));
+        assert_eq!(
+            VersionGuard::read_highest_in_dir(&directory, name, "registry", "a").unwrap(),
+            expected
+        );
+        assert_eq!(fs::read_dir(&original).unwrap().count(), 0);
+        drop(guard);
+        let reopened = VersionGuard::open_in_dir(directory, name).unwrap();
+        assert_eq!(reopened.highest("registry", "a").unwrap(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descriptor_guards_require_a_single_entry_name_before_access() {
+        let dir = TempDir::new().unwrap();
+        let directory = File::open(dir.path()).unwrap();
+        for name in ["", ".", "..", "sub/state", "state/", "/state", "a\0b"] {
+            assert!(matches!(
+                VersionGuard::open_in_dir(directory.try_clone().unwrap(), name),
+                Err(RollbackError::InvalidPath)
+            ));
+            assert!(matches!(
+                VersionGuard::read_highest_in_dir(&directory, name, "registry", "a"),
+                Err(RollbackError::InvalidPath)
+            ));
+        }
+        assert!(directory_listing(&dir).is_empty());
     }
 
     #[test]
