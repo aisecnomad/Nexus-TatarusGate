@@ -288,6 +288,14 @@ impl Fixture {
     ) -> RegistryFile {
         let finance = Namespace::parse("finance").unwrap();
         let review_due_at = now().plus(Duration::from_secs(24 * 3600));
+        // The connector never reads the revocation list, so it claims no ordering.
+        // The policy review is the exception, and what it states is not true: without
+        // it the Registry refuses the annotation before the floor is asked (QL-18).
+        let revocation_check = if matches!(mode, FixtureMode::PolicyReview { .. }) {
+            RevocationCheck::OrderedWithCommit
+        } else {
+            RevocationCheck::NotOrdered
+        };
         let mut backend = BackendEntry::new(
             BackendName::parse(CONNECTOR_NAME).unwrap(),
             finance.clone(),
@@ -297,7 +305,7 @@ impl Fixture {
         )
         .with_agentic(false)
         .with_trust_tier(TrustTier::new(1).unwrap())
-        .with_revocation_check(RevocationCheck::OrderedWithCommit)
+        .with_revocation_check(revocation_check)
         .with_image(repository, image_digest)
         .with_review(ReviewPolicy::new(
             PersonId::parse("person:owner-1").unwrap(),
@@ -1140,6 +1148,71 @@ fn audit_reader_has_only_the_read_rehearsal_grant() -> Result<()> {
         assert!(!grants.may_read(&engine()));
         assert!(grants.may_read(&token_service_id()));
     }
+    Ok(())
+}
+
+#[test]
+fn only_the_policy_review_states_a_revocation_check_that_the_connector_lacks() -> Result<()> {
+    use tatarus_core::{RouteId, ToolName};
+    use tatarus_registry::AssuranceDeny;
+    let directory = tempfile::tempdir()?;
+    fs::create_dir_all(directory.path().join("inputs/secrets"))?;
+    let fixture = Fixture::new(directory.path());
+    let review = FixtureMode::PolicyReview {
+        conformance_report: sha256(b"test report"),
+        authority: false,
+    };
+    let registry_file = |mode| -> Result<RegistryFile> {
+        Ok(Fixture::registry_file(
+            "records.invalid:8443".to_owned(),
+            ImageRepository::parse("registry.invalid/connector")?,
+            sha256(b"test service"),
+            mode,
+        ))
+    };
+    let load = |file: &RegistryFile| -> Result<Registry> {
+        let versions = tempfile::tempdir_in(directory.path())?;
+        let guard = VersionGuard::open(&versions.path().join("guard"))?;
+        let signed = fixture.signed_registry(file);
+        Ok(Registry::load(&signed, &fixture.roots, &guard, now())?)
+    };
+    let backend = BackendName::parse(CONNECTOR_NAME)?;
+    for mode in [
+        FixtureMode::Read,
+        FixtureMode::AuthorityRefusals,
+        FixtureMode::FloorDenial,
+        FixtureMode::OfflineWrite,
+        review,
+    ] {
+        let registry = load(&registry_file(mode)?)?;
+        let stated = registry
+            .backend_by_name(&backend)
+            .context("connector")?
+            .revocation_check();
+        assert_eq!(
+            stated.is_ordered(),
+            matches!(mode, FixtureMode::PolicyReview { .. })
+        );
+    }
+
+    // Why the review still states it. Without it the Registry refuses the
+    // annotation before Cedar reads it, so the review's floor control is gone.
+    let route = RouteId::parse(ROUTE)?;
+    let annotate = ToolName::parse("annotate_record")?;
+    let mut file = registry_file(review)?;
+    assert_eq!(
+        load(&file)?.assure_tool_call(&route, &annotate, now()),
+        Ok(())
+    );
+    file.backends = file
+        .backends
+        .into_iter()
+        .map(|entry| entry.with_revocation_check(RevocationCheck::NotOrdered))
+        .collect();
+    assert_eq!(
+        load(&file)?.assure_tool_call(&route, &annotate, now()),
+        Err(AssuranceDeny::RevocationNotOrdered)
+    );
     Ok(())
 }
 

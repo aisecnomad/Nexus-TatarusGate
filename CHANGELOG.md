@@ -127,6 +127,10 @@ until the first stable release.
 - `tatarus-connector`: a read whose answer is lost or unreadable after it was
   sent to the backend keeps its credential spent. Before, the same credential
   could read again.
+- The commissioning fixtures no longer state that the connector checks
+  revocation with its commit, which it does not. The policy review fixture still
+  states it: without it the Registry refuses the annotation before the floor is
+  asked (known limit QL-18).
 - `qualify_1a.py` checks RC-9 only together with RC-5 and RC-7, and the rule
   between RC-5 and RC-7 whenever both are checked. `--claim` can be repeated.
   Before, RC-9 checked alone passed for operations that no one dispatched.

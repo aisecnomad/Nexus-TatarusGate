@@ -206,9 +206,11 @@ runs on protected main for the repository owner. It uses the same scanned
 distribution as the commissioned rehearsal and starts a new disposable cluster.
 No production credentials or external deployment are needed.
 
-The client first confirms that the read-only policy refuses an unapproved
-annotation. During each of 60 UTC minutes, it then reads the seeded record
-and asks the local revocation authority to revoke that read's transaction.
+The client first confirms that an unapproved annotation is refused. The read
+fixture does not offer `annotate_record`, so without `--review-policy` this
+exercises no policy or approval decision. During each of 60 UTC minutes, it
+then reads the seeded record and asks the local revocation authority to revoke
+that read's transaction.
 The CLI checks each signed acknowledgement. For these drills only, the
 isolated chart sets `revocationDrillTiming`. Each minute must have one
 matching local timing record with the acknowledged sequence and hash.
@@ -267,6 +269,10 @@ It first tests connector conformance from that checkout. Only the first
 installation enables `testEnvironmentDelegationCheck` and admits a classified
 annotation definition to the Registry for the denial control. The Token
 Service catalog remains read-only and no connector write task is issued.
+That Registry also states that the connector checks revocation with its
+commit, which it does not. Without the statement the Registry refuses the
+annotation before the floor is asked
+([QL-18](../../../docs/kernel/known-limits.md#release-artifacts-and-qualification)).
 
 On one installation and session the gateway must deny the annotation at
 gate 5, refuse a policy evaluation error and permit the seeded read. The
