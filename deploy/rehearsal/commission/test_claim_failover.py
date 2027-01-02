@@ -182,6 +182,8 @@ class Failover(unittest.TestCase):
                              (state, {"persistentVolumeClaim": {}}), (mount, {"readOnly": True}),
                              (mount, {"subPath": "other"}), (mount, {"subPathExpr": "private"}),
                              (mount, {"mountPath": "/var/lib/tatarus"}),
+                             (spec, {"volumeMounts": [mount, {"name": "state", "mountPath": "/var/lib/tatarus"}]}),
+                             (spec, {"volumeMounts": [mount, dict(mount, name="other")]}),
                              (claim, {"readOnly": True}), (labels, {"io.kubernetes.pod.uid": "other"}),
                              (cri["status"], {"id": "b" * 64})):
             with self.subTest(changed=changed), patch.dict(obj, changed), self.assertRaises((ValueError, KeyError)):
