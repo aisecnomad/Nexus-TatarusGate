@@ -1667,6 +1667,61 @@ async fn a_reader_that_takes_no_page_is_refused_and_holds_up_nobody_else() {
     }
 }
 
+/// Nothing can stop a log read that has started. A reader that gives up each request at once
+/// must not be able to start another read for each of them.
+#[test]
+fn a_read_that_its_reader_gave_up_counts_until_the_log_read_ends() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let cluster = Cluster::new(1).await;
+        let spec = cluster.replicas[0].spec();
+        let writer = cluster.transport(&engine(), None);
+        writer
+            .append(&spec, &cluster.intent(1), soon())
+            .await
+            .unwrap();
+        let reader = cluster.transport(&auditor(), None);
+        reader.read_page(&spec, 0, 1, soon()).await.unwrap();
+
+        // The one thread that reads files is taken, so no log read ends before the gate opens.
+        let (gate, closed) = std::sync::mpsc::channel::<()>();
+        let taken = tokio::task::spawn_blocking(move || closed.recv());
+        let mut given_up = None;
+        for attempt in 0..40_usize {
+            let deadline = Instant::now().checked_add(Duration::from_millis(100));
+            match reader.read_page(&spec, 0, 1, deadline.unwrap()).await {
+                Err(TransportError::Refused(Reason::Overloaded)) => {
+                    given_up = Some(attempt);
+                    break;
+                }
+                Err(TransportError::Refused(reason)) => panic!("{reason:?}"),
+                Err(_) => {}
+                Ok(_) => panic!("a page was served without reading the log"),
+            }
+        }
+        let given_up = given_up.expect("the replica starts a read for every request");
+        assert!(given_up >= MAX_UNREAD_PAGES);
+
+        // The reads end, and the reader is served again.
+        drop(gate);
+        assert!(taken.await.unwrap().is_err(), "the gate was dropped");
+        let started = Instant::now();
+        let page = loop {
+            match reader.read_page(&spec, 0, 1, soon()).await {
+                Err(TransportError::Refused(Reason::Overloaded)) => {}
+                answer => break answer.unwrap(),
+            }
+            assert!(started.elapsed() < PATIENCE, "the places are still held");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(page.records.len(), 1);
+    });
+}
+
 #[tokio::test]
 async fn a_workload_that_is_not_a_reader_cannot_read_records_or_health() {
     let cluster = Cluster::new(3).await;

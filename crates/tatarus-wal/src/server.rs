@@ -51,7 +51,8 @@
 //! A replica keeps a page in memory until the reader has taken it, and no timeout covers an
 //! answer under way. Each reader may leave [`MAX_UNREAD_PAGES`] pages untaken. A further read
 //! is refused as overloaded, so a reader that takes none of its pages cannot fill the memory
-//! that writes and the other readers need.
+//! that writes and the other readers need. A request that the reader gives up counts until the
+//! log read it started has ended, because nothing can stop that read.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -512,7 +513,15 @@ async fn read(
         tracing::debug!("refused a read from a reader that holds its share of unread pages");
         return refuse(Reason::Overloaded, Stage::Admit);
     };
-    let page = match state.store.read_after(after, limit).await {
+    // The log read goes on when the caller gives up and this handler is dropped. The task
+    // holds the place until the read has ended. Otherwise a reader that resets each of its
+    // requests could start any number of reads.
+    let store = state.store.clone();
+    let reading = tokio::spawn(async move { (store.read_after(after, limit).await, unread) });
+    let Ok((page, unread)) = reading.await else {
+        return refuse(Reason::RecordUnavailable, Stage::Dispatch);
+    };
+    let page = match page {
         Ok(page) => page,
         Err(error) => {
             tracing::error!(%error, "could not read the log");

@@ -133,7 +133,8 @@ until the first stable release.
 - A Receipt WAL replica keeps at most four pages that one enrolled reader has
   asked for and not taken, and refuses its next read as overloaded. Before, a
   reader that took none of its pages could fill the memory of every replica,
-  and the gateway's writes then found no quorum.
+  and the gateway's writes then found no quorum. A request that the reader
+  resets counts until the replica has finished reading its log for it.
 - A pipe in place of a workload's certificate, key or trust bundle file is
   refused at once. Before, the process waited for a writer without a deadline.
 - The publication check of the platform floor judges each call of a recorded
