@@ -59,7 +59,8 @@ original commit, the single note and the subsequent retraction. The
 The [isolated Kubernetes pilot](../deploy/rehearsal/commission/README.md#run-the-isolated-write-pilot)
 restarts the packaged backend process after an approved annotation and checks
 that only one note survived. It uses a simulated authenticator and fixture WAL
-transport within a separate Pod. The chart's human approval path remains open.
+transport within a separate Pod. The chart's human approval path remains open:
+the chart cannot complete the annotation ([known limit QL-19](kernel/known-limits.md#release-artifacts-and-qualification)).
 The separate [namespace experiment](traceability/envoy-isolated/README.md) at `f910b7d`
 used three network namespaces on one host. Envoy and the connector shared a namespace
 and the record handler ran in memory. Deployment isolation, full-route recovery and

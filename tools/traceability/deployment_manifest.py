@@ -17,7 +17,7 @@ contacts no service and reads no signature. Verify the build first.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path
@@ -47,6 +47,10 @@ RENEWED = frozenset({
 })
 RENEWED_PATHS = frozenset(tuple(key.split(".")) for key in RENEWED)
 RENEWED_PREFIXES = frozenset(path[:i] for path in RENEWED_PATHS for i in range(1, len(path)))
+# A CSI driver serves the files of this directory. Outside /run, or over a
+# runtime mount there, they could replace a program, a library or a signed input.
+SOCKET_DIRECTORY = re.compile(r"/run(?!/(?:tatarus|opa|receipt-ledger|backend)(?:/|$))"
+                              r"(?:/\.{0,2}[A-Za-z0-9_-][A-Za-z0-9._-]*)+")
 # Optional parts of the chart whose containers the image inventory does not list.
 KEPT_OFF = ("approvalVerifier", "reconciler")
 
@@ -73,6 +77,10 @@ class Deployment:
     delegation_check: bool = False
     publication_check: bool = False
     encrypted_ledger: bool = False
+    # The manifest's Helm values. The cluster record derives each Pod from them.
+    values: dict = field(default_factory=dict)
+    # The digest of the Envoy image index, which holds the gateway's manifest.
+    envoy_index: str = ""
 
 
 def encode(record: dict) -> bytes:
@@ -257,6 +265,12 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError("the values are incomplete; save them with helm get values --all") from error
     require(not switched_on, f"a qualified deployment keeps {' and '.join(switched_on)} off")
+    spiffe = values.get("spiffeCsi", {})
+    require(isinstance(spiffe, dict), "invalid spiffeCsi settings")
+    if spiffe.get("enabled"):
+        mount = spiffe.get("mountPath")
+        require(isinstance(mount, str) and SOCKET_DIRECTORY.fullmatch(mount),
+                "spiffeCsi.mountPath must be a directory of its own under /run/")
     opa_index = cluster_record.image_digest(cluster_record.parse(inventory)["opa_index"])
     allowed_opa = {adapter_containers["opa"]} if adapters else {adapter_containers["opa"], opa_index}
     require(images.keys() == {"services", "envoy", "opa"}
@@ -391,6 +405,7 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
         namespace=record["namespace"], kubernetes_version=record["kubernetes_version"],
         containers=containers, options=options, adapters=bool(adapters), programs=programs,
         encrypted_ledger=encrypted, drill_timing=timing, delegation_check=delegation, publication_check=publication,
+        values=values, envoy_index=cluster_record.image_digest(cluster_record.parse(inventory)["envoy_index"]),
     )
 
 

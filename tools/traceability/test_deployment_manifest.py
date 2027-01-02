@@ -12,7 +12,8 @@ import unittest
 
 import cluster_record as cluster
 import deployment_manifest as manifest
-from test_qualify_1a import ACCESS, ENVOY, ENVOY_INDEX, ROOTS, SERVICES, distribution, inventory, values, write
+from test_qualify_1a import (ACCESS, ENVOY, ENVOY_INDEX, ROOTS, SERVICES, distribution, inventory, pilot,
+                             set_sources, values, write)
 
 
 def encoded(record):
@@ -84,7 +85,7 @@ class Identity(unittest.TestCase):
         images = encoded(distribution())
         off = manifest.check(describe(), images)
         on = manifest.check(describe(tokend={"approvalDesk": {"enabled": True, "port": 9000}}), images)
-        args = ["serve", "--expected-token-port", "8443"]
+        args = ["serve", "--config", "/run/tatarus/config/tokend.json", "--expected-token-port", "8443"]
         desk = ["--expected-desk-port", "9000"]
 
         def refused(deployment, command):
@@ -227,6 +228,21 @@ class Check(unittest.TestCase):
                      lambda d: d.update(binary_source_commit=[])):
             self.assertEqual(changed(edit), "the image inventory is not the distribution.json of a build")
 
+    def test_the_workload_api_socket_covers_no_program_or_library(self):
+        def socket(path, enabled=True):
+            return describe(spiffeCsi={"enabled": enabled, "driver": "csi.spiffe.io", "mountPath": path})
+
+        images = encoded(distribution())
+        for path in ("/run/spire/sockets", "/run/workload", "/run/.spire", "/run/tatarusx"):
+            manifest.check(socket(path), images)
+        manifest.check(socket("/lib", enabled=False), images)
+        for path in ("/lib", "/lib64", "/lib/x86_64-linux-gnu", "/bin", "/sbin", "/etc/ssl", "/usr/local/bin",
+                     "/spiffe-workload-api", "/run", "/runner/spire", "/run/tatarus", "/run/opa/private",
+                     "/run/receipt-ledger", "/run/backend", "/run/../lib", "/run/spire/..", "/run/spire/",
+                     "run/spire", 7, None):
+            with self.subTest(path=path):
+                self.assertIn("spiffeCsi.mountPath", self.refused(socket(path)))
+
     def test_processor_signer_source_is_pinned_and_exclusive(self):
         images = encoded(distribution())
         for name, expected, other in (
@@ -295,8 +311,9 @@ class Check(unittest.TestCase):
         args = next(c["args"] for p in pods["items"] for c in p["spec"]["containers"]
                     if c["name"] == "processor")
         flag = "--test-environment-publication-check"
+        at = args.index("--evaluation-adapters") + 1
         for supplied in ([], [flag + "=true"], [flag, flag], [flag]):
-            trial = copy.deepcopy(args) + supplied
+            trial = args[:at] + supplied + args[at:]
             call = {"args": trial, "command": ["/usr/local/bin/tatarus-extproc-server"]}
             errors = cluster.check_command("processor", "processor", call, deployment, "test-environment")
             self.assertEqual(bool(errors), supplied != [flag], errors)
@@ -349,30 +366,28 @@ class WriteAuthority(unittest.TestCase):
             "--write-ceremony-caller", self.agents[0], "--write-ceremony-caller", self.agents[1],
         ]
 
-    def deployment(self, *, armed=False):
+    def configured(self, *, armed=False):
         extra = {"grantCounter": {"mode": "dir"}} if armed else {}
-        return manifest.check(describe(**(values(armed=armed) | self.settings | extra)), encoded(distribution()))
+        return values(armed=armed) | self.settings | extra
+
+    def deployment(self, *, armed=False):
+        return manifest.check(describe(**self.configured(armed=armed)), encoded(distribution()))
 
     def test_processor_and_desk_must_bind_the_exact_ports_and_enrolled_callers(self):
         for armed in (True, False):
             installed = self.deployment(armed=armed)
             nodes, pods = inventory(armed=armed)
+            set_sources(pods, self.configured(armed=armed))
             processor = pods["items"][3]["spec"]["containers"][0]
             desk = pods["items"][6]["spec"]["containers"][0]
-            if armed:
-                processor["args"] += ["--grant-counter-dir", "/var/lib/tatarus/private/grant-counters"]
-            for flag, value in (("--trust-domain", "drill.example"),
-                                ("--envoy", self.roles["gateway"]),
-                                ("--token-service", self.roles["tokenService"])):
-                processor["args"][processor["args"].index(flag) + 1] = value
-            processor["args"] += self.extra
-            desk["args"] += ["--expected-desk-port", "8445"]
             cluster.check(nodes, pods, "test-environment", installed)
             desk["args"][-1] = "8444"
             with self.assertRaisesRegex(ValueError, "expected-desk-port"):
                 cluster.check(nodes, pods, "test-environment", installed)
             args = processor["args"]
-            for i in range(len(args) - len(self.extra), len(args), 2):
+            start = args.index("--write-authority-listen")
+            self.assertEqual(args[start:start + len(self.extra)], self.extra)
+            for i in range(start, start + len(self.extra), 2):
                 flag, value = args[i:i + 2]
                 for changed in (args[:i] + args[i+2:], args[:i+1] + ["wrong"] + args[i+2:],
                                 args + [flag, value], args + [flag + "=other"],
@@ -389,8 +404,11 @@ class WriteAuthority(unittest.TestCase):
 
     def test_disabled_and_older_manifests_allow_no_hidden_control_plane(self):
         self.control["enabled"] = False
-        processor = inventory()[1]["items"][3]["spec"]["containers"][0]
-        for deployed in (self.deployment(), manifest.check(describe(), encoded(distribution()))):
+        for configured in (self.configured(), values()):
+            deployed = manifest.check(describe(**configured), encoded(distribution()))
+            pods = inventory()[1]
+            set_sources(pods, configured)
+            processor = pods["items"][3]["spec"]["containers"][0]
             self.assertFalse(cluster.check_command("processor", "processor", processor, deployed, "production"))
             for flag in cluster.WRITE_AUTHORITY_FLAGS | cluster.RELYING_PARTY_FLAGS:
                 for extra in ([flag, "value"], [flag + "=value"]):
@@ -400,11 +418,7 @@ class WriteAuthority(unittest.TestCase):
     def test_an_armed_legacy_pilot_can_use_the_relying_party_without_the_new_listener(self):
         deployed = manifest.check(describe(**values(armed=True)), encoded(distribution()))
         processor = inventory(armed=True)[1]["items"][3]["spec"]["containers"][0]
-        processor["args"] += [
-            "--engineering-approval-pilot", "/private/pilot", "--annotation-authority", "/private/authority",
-            "--annotation-task", "/private/task", "--approval-origin", "https://approve.drill.example",
-            "--approval-rp-id", "approve.drill.example",
-        ]
+        pilot(processor)
         self.assertFalse(cluster.check_command("processor", "processor", processor, deployed, "test-environment"))
         processor["args"].append("--write-authority-listen=0.0.0.0:9444")
         self.assertTrue(cluster.check_command("processor", "processor", processor, deployed, "test-environment"))
@@ -496,7 +510,7 @@ class CommandLine(unittest.TestCase):
     def test_the_writer_requires_a_test_profile_to_describe_the_pilot(self):
         self.inputs.update(values=values(armed=True), pods=inventory(armed=True)[1])
         processor = self.inputs["pods"]["items"][3]["spec"]["containers"][0]
-        processor["args"] += ["--engineering-approval-pilot", "/private/pilot", "--test-environment-evaluation-custody"]
+        pilot(processor, "--test-environment-evaluation-custody")
         self.assertEqual(self.run_cli()[0], 1)
         self.assertEqual(self.run_cli("--profile", "production")[0], 1)
         self.assertEqual(self.run_cli("--profile", "test-environment")[0], 0)

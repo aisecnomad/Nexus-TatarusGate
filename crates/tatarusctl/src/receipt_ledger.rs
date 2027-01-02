@@ -1436,7 +1436,7 @@ fn run_verify(args: VerifyArgs) -> Result<()> {
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects
 )]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
     use tatarus_audit_ledger::chain::RUNTIME_RECEIPT_SCHEMA;
@@ -1498,17 +1498,17 @@ mod tests {
         }
     }
 
-    struct Fixture {
-        roots: TrustRoots,
+    pub(crate) struct Fixture {
+        pub(crate) roots: TrustRoots,
         roots_bytes: Vec<u8>,
-        node_chain: NodeChain,
-        node_key: SigningKey,
+        pub(crate) node_chain: NodeChain,
+        pub(crate) node_key: SigningKey,
         stream: NodeInstanceId,
-        ledger_id: SpiffeId,
-        now: UnixMillis,
+        pub(crate) ledger_id: SpiffeId,
+        pub(crate) now: UnixMillis,
     }
 
-    fn fixture() -> Fixture {
+    pub(crate) fn fixture() -> Fixture {
         let now = SystemClock.now();
         let hour = Duration::from_secs(3600);
         let domain = TrustDomain::parse("tatarus.example").unwrap();
@@ -1612,7 +1612,7 @@ mod tests {
         }
     }
 
-    fn signed_receipt(
+    pub(crate) fn signed_receipt(
         fix: &Fixture,
         seq: u64,
         prev_hash: Option<Sha256Digest>,

@@ -78,6 +78,20 @@ current clock. Obtain this stream from the actual receipt producer and
 retain its collection record; a receipt fixture cannot close a deployment
 finding.
 
+The command reads the whole file before it verifies the first event. It
+refuses the file as a whole if it is not one array in strict JSON within the
+size, event, value and nesting limits. A duplicate member name, or nesting
+more than 32 deep, inside one receipt is such a case. The error then says
+that the stream was refused as a whole, and names no event.
+
+Otherwise the command stops at an event that it refuses. The error names that
+event by its position in the stream, counting from 1. For a receipt it adds
+the node and the sequence number, and for a node chain the node, each where
+the event states it in a valid form. These are read before any signature is
+checked, so the error says that the event claims them. An event that is not
+of the form above is named by its position alone. Besides the reason for the
+refusal, the error shows nothing else of the record.
+
 For the first scan only, establish the baseline under independent
 supervision. Set `CONFIG` to that protected configuration and `OUT` to a
 new absolute directory outside the witness directory. Its parent must

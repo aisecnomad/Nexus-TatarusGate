@@ -1,14 +1,17 @@
 //! Tamper-evident, append-only backend arrival attribution journal (`QL-15`).
 //!
-//! Records every accepted read and annotation handled by the backend store
-//! independently of the connector and gateway:
+//! Records every accepted read and annotation handled by the backend store,
+//! and each write it refused as full, stale or expired, independently of the
+//! connector and gateway. The store also looks up here whether an operation
+//! is used up:
 //!
 //! - The arrival timestamp (`arrived_at_unix_secs`, `arrived_at_subsec_ns`,
 //!   `arrived_at_ms`) is stamped by the backend store's own clock, never copied
 //!   from a caller header.
 //! - Each record binds the verified operation, delegation transaction, canonical
 //!   request digest, audience, forwarding gateway identity/pod/thumbprint,
-//!   arrival kind (`read` or `annotation`), and target record identifier.
+//!   arrival kind (`read`, `annotation` or `refused`), and target record
+//!   identifier.
 //! - Entries are persisted in `<state_dir>/arrivals.v1.jsonl` (mode `0600`,
 //!   `O_NOFOLLOW`, single hard link, owned by the backend UID) as canonical
 //!   RFC 8785 JSON lines linked by a domain-separated SHA-256 hash chain.
@@ -16,6 +19,7 @@
 //!   record snapshot or expand its 16 MiB recovery bound.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -45,7 +49,7 @@ const ARRIVAL_HASH_DOMAIN: &[u8] = b"tatarusgate/backend-arrival/v1\0";
 const MAX_LINE_BYTES: usize = 4096;
 const LINE_LIMITS: Limits = Limits::new(MAX_LINE_BYTES, 8, 64);
 
-/// Whether an admitted backend arrival was a read or a committed annotation.
+/// What the store did with an arrival.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArrivalKind {
@@ -53,6 +57,9 @@ pub enum ArrivalKind {
     Read,
     /// A newly committed `annotate_record` write.
     Annotation,
+    /// A write the store refused as full, stale or expired. Nothing was
+    /// committed, and its operation is used up all the same.
+    Refused,
 }
 
 /// Verified attribution carried from the authenticated connector to the backend.
@@ -405,6 +412,9 @@ pub(super) struct ArrivalBook {
     head_sha256: Sha256Digest,
     max_bytes: u64,
     durable: Option<DurableLog>,
+    /// The operations that are used up: those of every entry, and of the
+    /// refused writes it could not write.
+    operations: BTreeSet<OperationId>,
 }
 
 impl ArrivalBook {
@@ -416,7 +426,19 @@ impl ArrivalBook {
             head_sha256: Sha256Digest::from_bytes([0u8; 32]),
             max_bytes: max_bytes.min(MAX_ARRIVAL_BYTES_CEILING),
             durable: None,
+            operations: BTreeSet::new(),
         }
+    }
+
+    /// Whether `operation` is used up.
+    pub(super) fn spent(&self, operation: &OperationId) -> bool {
+        self.operations.contains(operation)
+    }
+
+    /// Uses `operation` up until this process ends, whether or not an entry
+    /// for it can be written.
+    pub(super) fn spend(&mut self, operation: OperationId) {
+        self.operations.insert(operation);
     }
 
     pub(super) fn open_durable(directory: Arc<StoreDir>, max_bytes: u64) -> io::Result<Self> {
@@ -425,7 +447,10 @@ impl ArrivalBook {
         }
         let (durable, entries) = DurableLog::open(directory, max_bytes)?;
         let (next_seq, head_sha256) = continuation(&entries);
-        drop(entries);
+        let operations = entries
+            .into_iter()
+            .map(|entry| entry.record.attribution.operation)
+            .collect();
         Ok(Self {
             entries: Vec::new(),
             memory_bytes: 0,
@@ -433,6 +458,7 @@ impl ArrivalBook {
             head_sha256,
             max_bytes,
             durable: Some(durable),
+            operations,
         })
     }
 
@@ -511,6 +537,7 @@ impl ArrivalBook {
         }
         self.head_sha256 = entry.entry_sha256;
         self.next_seq = next_seq;
+        self.spend(entry.record.attribution.operation.clone());
         Ok(entry)
     }
 

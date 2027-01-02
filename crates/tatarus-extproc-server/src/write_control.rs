@@ -776,6 +776,9 @@ impl<X: ExchangeSource> WriteAuthorityApi<X> {
             Ok((Err(CeremonyAssessError::PolicyDenied), _)) => {
                 return error_reply(StatusCode::FORBIDDEN, "policy_denied");
             }
+            Ok((Err(CeremonyAssessError::NoAnnotationTask), _)) => {
+                return error_reply(StatusCode::FORBIDDEN, "no_annotation_task");
+            }
             Ok((Err(CeremonyAssessError::InvalidRequest(code)), _)) => {
                 return error_reply(StatusCode::BAD_REQUEST, code);
             }

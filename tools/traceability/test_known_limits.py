@@ -208,6 +208,32 @@ class ImplicitCitations(unittest.TestCase):
         self.assertIn("no module", found[0])
 
 
+class RowNumbers(unittest.TestCase):
+    """A row number names one limit in its section."""
+
+    HEAD = "| # | Severity | Limit |\n| --- | --- | --- |\n"
+    PINNED = "| QL-1 | Low | Pinned by `plain_test`. |\n"
+
+    def test_a_number_used_twice_in_a_section_is_reported_with_both_lines(self):
+        doc = f"## Release\n\n{self.HEAD}{self.PINNED}| QL-2 | Low | one limit |\n| QL-2 | Low | another |\n"
+        found = problems(doc)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn(":7:", found[0])
+        self.assertIn("`QL-2`", found[0])
+        self.assertIn("line 6", found[0])
+
+    def test_a_second_table_in_the_same_section_cannot_reuse_a_number(self):
+        doc = f"## Release\n\n{self.HEAD}{self.PINNED}\nMore.\n\n{self.HEAD}{self.PINNED}"
+        found = problems(doc)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("`QL-1`", found[0])
+
+    def test_two_sections_may_use_the_same_number(self):
+        # Each section numbers its own rows, and some prefixes (`W2`, `S2`) serve two sections.
+        doc = f"## tatarus-wal\n\n{self.HEAD}{self.PINNED}\n## The workspace\n\n{self.HEAD}{self.PINNED}"
+        self.assertEqual(problems(doc), [])
+
+
 class EmptyPage(unittest.TestCase):
     def test_a_page_with_no_citations_is_refused(self):
         # A changed page or a broken pattern must not turn the check into a silent pass.

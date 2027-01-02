@@ -54,7 +54,8 @@ pub enum BackendError {
     /// fault, never the caller's.
     #[error("the backend refused the connector's credential")]
     Refused,
-    /// The backend answered with something that is not its protocol.
+    /// The call was sent, and the backend's answer did not arrive or is not
+    /// its protocol. For a write see [`OutcomeUnknown`](Self::OutcomeUnknown).
     #[error("the backend's answer could not be read")]
     Malformed,
     /// The backend could not be reached, and nothing was sent.
@@ -64,6 +65,10 @@ pub enum BackendError {
     /// resource journal before considering another attempt.
     #[error("the write was sent and its outcome is unknown")]
     OutcomeUnknown,
+    /// An earlier call used this operation up. The backend does not read
+    /// again, and it commits nothing.
+    #[error("the backend has already taken a call for this operation")]
+    Spent,
 }
 
 /// The binding stored with the effect in the resource's own commit journal.
@@ -119,12 +124,24 @@ pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, BackendErr
 /// The calls take values the connector has already parsed and bounded. An
 /// implementation never widens them: there is no list, no search and no
 /// delete behind this port.
+///
+/// The connector remembers the credentials it spent in memory only. The
+/// lasting memory is the backend's. Once it has read a record for an
+/// attributed operation, or refused its write as full, stale or expired, it
+/// reads nothing and commits nothing for that operation again, also for
+/// another connector. A repeated read is answered [`BackendError::Spent`],
+/// and the exact replay of a committed write returns its commit. A call that
+/// found no record need not be remembered where none is added after the store
+/// is made, as in [`MemoryBackend::open_durable`]. An implementation that
+/// forgets the rest lets a restarted or a second connector use a spent
+/// credential again.
 pub trait BackendPort: Send + Sync {
     /// The internal read.
     fn read(&self, id: &RecordId) -> BackendFuture<'_, Record>;
 
     /// The internal read carrying verified connector attribution so the
-    /// backend store can independently stamp and journal the arrival.
+    /// backend store can independently stamp and journal the arrival, and
+    /// take its operation once.
     fn read_attributed(
         &self,
         id: &RecordId,
@@ -522,6 +539,10 @@ impl MemoryBackend {
         if let Some(attr) = attribution {
             let (secs, subsec_ns, arrived_at_ms) = self.now_wall_time();
             let mut arrivals = self.lock_arrivals();
+            if arrivals.spent(&attr.operation) {
+                return Err(BackendError::Spent);
+            }
+            // Written before the record is handed out.
             arrivals.record(
                 secs,
                 subsec_ns,
@@ -585,6 +606,60 @@ impl MemoryBackend {
             }
             return Ok(replayed);
         }
+        let result = self.commit_note(&mut state, id, text, key, context, attribution);
+        // A retraction or a clock set back could let the same write pass
+        // later. The operation has had its one try. No record is added to a
+        // durable store, so NotFound needs no memory.
+        if let (
+            Err(BackendError::Full | BackendError::StalePreview | BackendError::Expired),
+            Some(attr),
+        ) = (&result, attribution)
+        {
+            self.refuse(&mut state, id, attr);
+        }
+        result
+    }
+
+    // Take the operation of a write that was not committed.
+    fn refuse(&self, state: &mut State, id: &RecordId, attribution: &ArrivalAttribution) {
+        // A committed note that still waits for the ledger comes first in it.
+        let drained = self.flush_pending_arrivals(state).is_ok();
+        let (secs, subsec_ns, arrived_at_ms) = self.now_wall_time();
+        let mut arrivals = self.lock_arrivals();
+        if arrivals.spent(&attribution.operation) {
+            return;
+        }
+        arrivals.spend(attribution.operation.clone());
+        if !drained
+            || arrivals
+                .record(
+                    secs,
+                    subsec_ns,
+                    arrived_at_ms,
+                    ArrivalKind::Refused,
+                    id.clone(),
+                    attribution.clone(),
+                )
+                .is_err()
+        {
+            tracing::error!(
+                operation = %attribution.operation,
+                "a refused write is not in the arrival ledger; a restart of the store forgets it"
+            );
+        }
+    }
+
+    // A write that no earlier one answers, under the caller's state lock.
+    fn commit_note(
+        &self,
+        state: &mut State,
+        id: &RecordId,
+        text: NoteText,
+        key: IdempotencyKey,
+        context: &WriteContext,
+        attribution: Option<&ArrivalAttribution>,
+    ) -> Result<Annotation, BackendError> {
+        let evidence = context.evidence();
         let record = state.records.get(id).ok_or(BackendError::NotFound)?;
         if record.notes.len() >= MAX_NOTES_PER_RECORD {
             return Err(BackendError::Full);
@@ -610,7 +685,7 @@ impl MemoryBackend {
         let mut pending_and_arrivals = if let Some(attr) = attribution {
             // Drain any previously committed arrivals before reserving capacity
             // and committing the next mutation so arrival ordering stays intact.
-            self.flush_pending_arrivals(&mut state)
+            self.flush_pending_arrivals(state)
                 .map_err(|_| BackendError::Unavailable)?;
             if state.pending_arrivals.len() >= MAX_PENDING_ARRIVALS {
                 return Err(BackendError::Full);
@@ -620,6 +695,11 @@ impl MemoryBackend {
             // concurrent reads cannot exhaust arrival headroom mid-commit.
             let arrivals = self.lock_arrivals();
             arrivals.check_capacity_for(state.pending_arrivals.len().saturating_add(1))?;
+            // One call for an operation. A refused write stays refused,
+            // also when the record is again as the approver saw it.
+            if arrivals.spent(&attr.operation) {
+                return Err(BackendError::Spent);
+            }
             let (secs, subsec_ns, arrived_at_ms) = self.now_wall_time();
             Some((
                 PendingArrival {
@@ -641,7 +721,7 @@ impl MemoryBackend {
         // the same lock as the version and independent replay checks.
         // Persist any attribution metadata atomically inside the snapshot so a
         // crash or arrival-log failure after commit remains recoverable.
-        let annotation = self.change(&mut state, Some(evidence.expires_at), |state| {
+        let annotation = self.change(state, Some(evidence.expires_at), |state| {
             state.next_note = next_note;
             state.journal.push(JournalEntry {
                 evidence: evidence.clone(),
@@ -675,7 +755,7 @@ impl MemoryBackend {
                 )
                 .map_err(|_| BackendError::OutcomeUnknown)?;
             drop(arrivals);
-            self.change(&mut state, None, |candidate| {
+            self.change(state, None, |candidate| {
                 candidate.pending_arrivals.clear();
                 Ok(())
             })
@@ -931,6 +1011,104 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_attributed_write_stays_refused_after_a_restart_and_a_clock_set_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let owner = dir.path().metadata().unwrap().uid();
+        let clock = Arc::new(tatarus_core::ManualClock::new(UnixMillis(11)));
+        let record = backend().read_now(&id("inv-1")).unwrap();
+        let mut context = proof(11, 12, record.preview_digest().unwrap());
+        context.0.expires_at = UnixMillis(11);
+        let attr = attribution(&context);
+        let write = |store: &MemoryBackend| {
+            store.annotate_attributed_now(&record.id, text("paid"), key("k"), &context, Some(&attr))
+        };
+        let open = |seed| MemoryBackend::open_durable(&path, owner, seed, clock.clone());
+
+        let store = open(Some(vec![record.clone()])).unwrap();
+        assert_eq!(write(&store), Err(BackendError::Expired));
+        drop(store);
+
+        clock.set(UnixMillis(10));
+        let store = open(None).unwrap();
+        assert_eq!(write(&store), Err(BackendError::Spent));
+        assert!(store.journal().is_empty());
+        let arrivals = store.arrivals().unwrap();
+        assert_eq!(arrivals.len(), 1);
+        assert_eq!(arrivals[0].record.kind, ArrivalKind::Refused);
+    }
+
+    // Room that a retraction makes must not let an earlier refused write in.
+    #[test]
+    fn a_write_refused_as_full_stays_refused_after_a_retraction_and_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let owner = dir.path().metadata().unwrap().uid();
+        let mut record = backend().read_now(&id("inv-1")).unwrap();
+        record.notes = (1..)
+            .take(MAX_NOTES_PER_RECORD - 1)
+            .map(|n| Note {
+                id: NoteId(n),
+                text: text("seen"),
+                key: key(&format!("seeded-{n}")),
+            })
+            .collect();
+        let approved = record.preview_digest().unwrap();
+        let context = proof(13, 14, approved);
+        let attr = attribution(&context);
+        let write = |store: &MemoryBackend| {
+            store.annotate_attributed_now(&record.id, text("paid"), key("k"), &context, Some(&attr))
+        };
+        let open = |seed| MemoryBackend::open_durable(&path, owner, seed, Arc::new(SystemClock));
+
+        let store = open(Some(vec![record.clone()])).unwrap();
+        // Another writer's note takes the last place.
+        let other = store
+            .annotate_now(&record.id, text("held"), key("o"), &proof(15, 16, approved))
+            .unwrap();
+        assert_eq!(write(&store), Err(BackendError::Full));
+        store.retract(&record.id, other.note).unwrap();
+        drop(store);
+
+        // The record is as the approver saw it once more.
+        let store = open(None).unwrap();
+        assert_eq!(write(&store), Err(BackendError::Spent));
+        assert_eq!(store.read_now(&record.id), Ok(record.clone()));
+        let arrivals = store.arrivals().unwrap();
+        assert_eq!(arrivals.len(), 1);
+        assert_eq!(arrivals[0].record.kind, ArrivalKind::Refused);
+    }
+
+    #[test]
+    fn a_refused_write_the_ledger_cannot_take_stays_refused_while_the_store_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let owner = dir.path().metadata().unwrap().uid();
+        let clock = Arc::new(tatarus_core::ManualClock::new(UnixMillis(11)));
+        let record = backend().read_now(&id("inv-1")).unwrap();
+        let mut context = proof(11, 12, record.preview_digest().unwrap());
+        context.0.expires_at = UnixMillis(11);
+        let attr = attribution(&context);
+        let store =
+            MemoryBackend::open_durable(&path, owner, Some(vec![record.clone()]), clock.clone())
+                .unwrap();
+        let write = || {
+            store.annotate_attributed_now(&record.id, text("paid"), key("k"), &context, Some(&attr))
+        };
+
+        // A file the store did not make sits at the ledger's name, so the
+        // append fails. Then it is taken away and appends work again.
+        std::fs::write(path.join(ARRIVAL_LOG_FILE), b"").unwrap();
+        assert_eq!(write(), Err(BackendError::Expired));
+        std::fs::remove_file(path.join(ARRIVAL_LOG_FILE)).unwrap();
+
+        clock.set(UnixMillis(10));
+        assert_eq!(write(), Err(BackendError::Spent));
+        assert!(store.journal().is_empty());
+        assert!(store.arrivals().unwrap().is_empty());
+    }
+
+    #[test]
     fn independent_operation_and_approval_uniqueness_and_exact_replay() {
         let backend = backend();
         let record = id("inv-1");
@@ -1078,6 +1256,26 @@ mod tests {
             Err(BackendError::NotFound)
         );
         assert!(backend.journal().is_empty());
+
+        // Neither is listed. No record is added to a durable store, and an
+        // older backend cannot open a ledger with a `refused` line in it.
+        let context = proof(3, 4, Sha256Digest::from_bytes([0; 32]));
+        let attr = attribution(&context);
+        assert_eq!(
+            backend.read_attributed_now(&id("nope"), Some(&attr)),
+            Err(BackendError::NotFound)
+        );
+        assert_eq!(
+            backend.annotate_attributed_now(
+                &id("nope"),
+                text("x"),
+                key("k"),
+                &context,
+                Some(&attr)
+            ),
+            Err(BackendError::NotFound)
+        );
+        assert!(backend.arrivals().unwrap().is_empty());
     }
 
     #[test]

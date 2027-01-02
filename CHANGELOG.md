@@ -9,6 +9,13 @@ until the first stable release.
 ## [Unreleased]
 
 ### Changed
+- **Breaking Rust API change.** `ExchangeSource` in `tatarus-extproc-server`
+  has a new required method, `carries_annotation_task`. A source says whether
+  it holds the signed annotation task. A source that wraps another answers for
+  the one it wraps.
+- **Breaking Rust API change.** In `tatarus-connector`, `BackendError` has a
+  new variant, `Spent`, and `ArrivalKind` a new variant, `Refused`. An
+  exhaustive match on either needs the new arm.
 - **Breaking:** a legacy-era `tools/call` through `tatarus-extproc-server`
   needs an `Mcp-Session-Id` that the gateway issued at `initialize`. A
   well-formed but unknown or expired identifier receives HTTP 404, and
@@ -42,6 +49,11 @@ until the first stable release.
 - The README describes what the binaries do today and lists the rest as
   planned. The problem statement, control plane design, platform comparison,
   design diagrams and proposed editions moved to `docs/background.md`.
+- If `tatarusctl reconcile-wal` refuses an event of the receipt stream, the
+  error names its position, and the node and the sequence number that it
+  claims, each where the event states it in a valid form. A stream refused as
+  a whole, for example for a duplicate member name, says so and names no
+  event. What is refused is unchanged.
 
 ### Added
 - The Helm chart supports automatic signing certificate refresh. Set
@@ -107,6 +119,75 @@ until the first stable release.
   ([register](docs/kernel/known-limits.md#release-artifacts-and-qualification)).
 
 ### Fixed
+- The floor check no longer accepts a new floor that drops, or moves, a
+  condition that denies by raising an error, such as a sum that overflows.
+  Before, two signers could publish it without an exception, and the new floor
+  permitted calls that the old one denied. A rule that can fail now needs the
+  same conditions in the new floor, or the exception. A rollback lists it in
+  its exceptions. No rule of the shipped floor can fail
+  ([policy guide](docs/policy-guide.md#publish-time-proofs-and-rollout-lifecycle)).
+- `tatarus-connector`: a spent credential stays spent across a restart. The
+  connector remembered it in memory only, so after a restart, or at a second
+  connector on the same record store, an unexpired read credential returned
+  the record again. The store now reads a record only once for the operation
+  of a call, also after its own restart, and a write it refused as full, stale
+  or expired is not made later
+  ([limit](docs/kernel/known-limits.md#tatarus-connector)). A library caller
+  of `BackendPort` sees the new `BackendError::Spent`. Such a refused write
+  shows in `export-arrivals` as `refused`. An older backend does not open a
+  ledger that holds that line; reads alone never write one.
+- `tatarus-connector`: a read whose answer is lost or unreadable after it was
+  sent to the backend keeps its credential spent. Before, the same credential
+  could read again.
+- The commissioning fixtures no longer state that the connector checks
+  revocation with its commit, which it does not. The policy review fixture still
+  states it: without it the Registry refuses the annotation before the floor is
+  asked (known limit QL-18).
+- `qualify_1a.py` checks RC-7 only together with RC-5, and RC-9 only together
+  with both. `--claim` can be repeated. Before, RC-7 checked alone passed for a
+  recovery of the RC-5 read, and RC-9 for operations that no one dispatched.
+- The cluster record accepts the Envoy image index as the `imageID` of the
+  gateway. containerd reports it once a node also holds the index, and an honest
+  gateway was refused.
+- The cluster record now compares each Pod with the chart's render of the
+  deployment manifest's values: every argument, volume, mount, variable, probe
+  and securityContext. Before, it accepted a Pod that ran the listed images
+  with a directory mounted over the programs, `LD_PRELOAD`, a hook, a host
+  namespace, added privileges, another gateway configuration, one log replica
+  with no quorum, a replica outside the release, a replaced readiness probe or
+  an `emptyDir` in place of a state claim. In the test environment the
+  processor may also set the options of the approval pilot, and the connector
+  of that deployment `--annotation-task`.
+- The chart and the cluster record take `spiffeCsi.mountPath` only as a
+  directory of its own under `/run/`. Before, a CSI driver could serve files
+  over `/lib` or `/bin` in the gateway and in every service.
+- The processor's write authority no longer opens an approval ceremony for
+  `annotate_record` when it was started without `--annotation-task`, as on the
+  chart. Before, a person was asked to approve a write that the token exchange
+  then refused. It now answers 403 `no_annotation_task` and makes no ticket or
+  notice. `annotate_record` does not complete on the chart under any key
+  custody ([known limit QL-19](docs/kernel/known-limits.md#release-artifacts-and-qualification)).
+- `known_limits.py` refuses a row number used twice in one section of the known
+  limits. Before, two changes could each take the next free number, and a merge
+  that kept both rows passed.
+- The verifiers of an engineering build refuse a Sigstore file that is not a
+  v0.3 bundle. Before, one crafted provenance file could show cosign a genuine
+  signed statement, by the member names of the older form, and show the Python
+  check an invented statement that it accepted.
+- Those verifiers and the evaluation installer print a refusal as lines of
+  printable ASCII, each starting as a refusal and none holding a command to
+  the Actions runner. Before, text from the download or from cosign could move
+  the cursor, print a line that read as success, or give the runner a command.
+- Both signing workflows take the two uploads of the build and the unverified
+  signature by the ID of the upload, not by name. The rehearsal takes the
+  per-service build the same way. The provenance is still taken by name and is
+  now downloaded first, so that it cannot replace a file taken by ID.
+- The release signing workflow publishes the checksum file, its signature and
+  the provenance, named one by one. Before, it published everything in the
+  folder, so another file in the provenance download went out with them.
+- The getting started, deployment, known limits and engineering distribution
+  pages no longer say that no build is signed. Limit REL-3 records what the
+  engineering signature does not show.
 - The gateway now accepts complete, single-page `tools/list` responses with
   `resultType`, `ttlMs`, `cacheScope` and `_meta` as defined by the 2026-07-28
   revision. Previously it rejected this response shape from the MCP Python SDK.

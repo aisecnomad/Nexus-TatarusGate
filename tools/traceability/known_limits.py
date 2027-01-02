@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Check that every test `docs/kernel/known-limits.md` cites still exists.
+"""Check that every test `docs/kernel/known-limits.md` cites still exists, and that no section
+of the page uses a row number twice.
 
 The page lists review findings the team did not fix, and says "an item leaves this page when a test
 pins its fix". That rule only holds if a citation cannot rot: a row that cites a test which was
@@ -21,6 +22,10 @@ least four underscores. Accepted forms:
 A Rust function counts as a test when a `#[test]`-style attribute precedes it or it sits inside a
 `proptest! { ... }` block. A Python function counts when it is named `test*`, and a Go function when it is named
 `Test*`. A helper that happens to share a name does not satisfy a citation.
+
+Documents cite a limit by its row number (`QL-3`). Two changes can each take the next free number
+and a merge can keep both rows, so a number used twice under one heading is refused. Two sections
+may use the same number.
 
 Usage:
     python3 tools/traceability/known_limits.py --check
@@ -49,6 +54,9 @@ TESTISH = re.compile(
     r"|^[a-z][a-z0-9]*(?:_[a-z0-9]+){4,}$"
 )
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+HEADING = re.compile(r"^#{1,6} ")
+# The first cell of a limit's row: `QL-3`, `RS1`, `INS-L1`. A header's first cell is `#`.
+ROW_NUMBER = re.compile(r"^\|\s*([A-Z][A-Z0-9-]*)\s*\|")
 # What an implicit citation (TESTISH above) may name besides a test: any snake_case identifier
 # with this many underscores that appears in a source file, so that a row describing a long
 # field or helper is not a finding.
@@ -270,6 +278,20 @@ def resolve_implicit(token: str, index: Index) -> str | None:
     return problem.replace("is not defined anywhere in the repository", "reads as a test name and is defined nowhere in the repository")
 
 
+def repeated_rows(text: str):
+    """Yield (line number, row number, first line) for a row number used again under one heading."""
+    seen: dict[str, int] = {}
+    for number, line in enumerate(text.splitlines(), start=1):
+        if HEADING.match(line):
+            seen = {}
+            continue
+        row = ROW_NUMBER.match(line)
+        if row:
+            first = seen.setdefault(row.group(1), number)
+            if first != number:
+                yield number, row.group(1), first
+
+
 def check(root: Path = REPO_ROOT, doc: Path = DOC) -> list[str]:
     text = (root / doc).read_text(encoding="utf-8")
     cited = list(explicit_citations(text))
@@ -285,6 +307,8 @@ def check(root: Path = REPO_ROOT, doc: Path = DOC) -> list[str]:
         problem = resolve_implicit(token, index)
         if problem:
             errors.append(f"{doc.as_posix()}:{number}: {problem}")
+    for number, row, first in repeated_rows(text):
+        errors.append(f"{doc.as_posix()}:{number}: `{row}` already numbers the row at line {first}")
     return errors
 
 
@@ -296,9 +320,9 @@ def main(argv: list[str]) -> int:
     for error in errors:
         print(error, file=sys.stderr)
     if errors:
-        print(f"{len(errors)} stale citation(s): fix the row or restore the test.", file=sys.stderr)
+        print(f"{len(errors)} problem(s): fix the row or restore the test.", file=sys.stderr)
         return 1
-    print("ok: every test cited by docs/kernel/known-limits.md exists")
+    print("ok: every test cited by docs/kernel/known-limits.md exists and no section repeats a row number")
     return 0
 
 

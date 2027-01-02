@@ -110,14 +110,16 @@ def assess(proofs, candidate, deployment):
 
     The checker first validates this candidate's private inventory, then its
     adapters and evidence. A missing cluster file or malformed capture is an
-    error. Even a complete individual capture still needs cross-claim review.
+    error. A claim that joins others is read with them and is missing without
+    them. Even a complete capture still needs cross-claim review.
     """
     outcomes = {}
     for claim in review.acceptance.RELEASE_1A:
+        selected = review.joined(claim)
         try:
-            review.collect(proofs, candidate, deployment, selected=(claim,), qualification=PROFILE)
+            review.collect(proofs, candidate, deployment, selected=selected, qualification=PROFILE)
         except FileNotFoundError as error:
-            if error.filename != str(proofs / claim):
+            if error.filename not in [str(proofs / name) for name in selected]:
                 raise
             outcomes[claim] = "missing-index"
         except ValueError as error:

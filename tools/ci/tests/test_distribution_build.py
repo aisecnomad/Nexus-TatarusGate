@@ -410,9 +410,12 @@ class Workflow(unittest.TestCase):
         retained = next(step for step in job_parts(code, "distribution")[1] if name in step)
         for part in ("inventory.json", "binaries"):
             self.assertIn("            ${{ runner.temp }}/candidate-build/candidate/" + part, retained)
+        self.assertIn("        id: build", retained)
+        self.assertIn("      build: ${{ steps.build.outputs.artifact-id }}", job_parts(code, "distribution")[0])
         header, steps = job_parts(code, "commissioned-rehearsal")
         self.assertIn("    needs: distribution", header)
-        download = next(index for index, step in enumerate(steps) if name in step)
+        taken = "          artifact-ids: ${{ needs.distribution.outputs.build }}"
+        download = next(index for index, step in enumerate(steps) if taken in step)
         self.assertIn("actions/download-artifact@", steps[download][0])
         self.assertIn("          path: ${{ runner.temp }}/per-service", steps[download])
         self.assertIn('          bash deploy/distribution/build.sh "$RUNNER_TEMP/engineering-distribution" \\\n'

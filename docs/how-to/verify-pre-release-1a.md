@@ -66,14 +66,17 @@ python3 -I -B tools/ci/signed_distribution.py verify --commit "$COMMIT" \
   --downloads "$work/downloads" --signatures "$work/signatures" --cosign "$work/bin/cosign"
 ```
 
-It prints `verified <count> files built from <commit> on main`, or
-`signed distribution refused:` with the reason. Do not use a refused build.
+It prints `verified <count> files built from <commit> on main`, or it exits
+with a non-zero status and gives the reason in lines that start with
+`signed distribution refused:`. Do not use a refused build. Text from the
+download or from cosign is shown there as printable ASCII only.
 
 | It checks | So it refuses |
 | --- | --- |
 | The signature on `SHA256SUMS`, with this workflow's exact identity on `main` and your commit | A list signed by another workflow, branch, repository or commit, or changed after signing |
 | The [SLSA provenance](https://slsa.dev/spec/v0.2/provenance): builder, repository and its permanent ID, commit, workflow, and every file name with its digest | A build from a re-created repository, or two files under each other's names |
 | Every downloaded file against the signed list | A changed, missing or added file |
+| The form of both Sigstore files, a v0.3 bundle | A file that cosign and the provenance check could read differently |
 
 The following commands check the signature and the files listed in `SHA256SUMS`.
 Use the Python verifier above to check the provenance and detect unlisted files.

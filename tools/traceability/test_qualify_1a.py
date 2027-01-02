@@ -14,7 +14,9 @@ import unittest
 from unittest.mock import patch
 
 import acceptance
+import chart_pods
 import chart_runtime_args
+import cluster_record
 import deployment_manifest
 import qualify_1a as review
 import release_drills
@@ -222,61 +224,37 @@ def values(*, armed=False):
             "bootstrap": {"backend": False, "revocation": False, "notAfter": None}}
 
 
-def set_sources(pods, installed):
-    """Populate the Pod volume references emitted by the chart's active roles."""
-    sources = renewal_evidence.pod_sources(renewal_evidence.effective_references(installed, "gateway"))
+def chart_spec(workload, installed, images, release="gateway"):
+    """The containers and volumes of one Pod as the chart renders them for these values."""
+    wanted = chart_pods.expected(workload, installed, release)
+    encrypted = installed.get("securitySidecars", {}).get("enabled", False)
+
+    def container(name, rendered):
+        if name.startswith("stage-"):
+            binary = "/usr/local/bin/tatarusctl"
+        elif name == "receipt-ledger" and encrypted:
+            binary = "/usr/local/bin/tatarus-extproc-server"
+        else:
+            binary = cluster_record.COMMANDS[name][0]
+        return {"name": name, "image": images[name], "command": [binary],
+                "args": chart_runtime_args.expected(workload, name, installed, release), **deepcopy(rendered)}
+
+    return {"serviceAccountName": wanted["serviceAccountName"], "automountServiceAccountToken": False,
+            "enableServiceLinks": False, "securityContext": wanted["securityContext"],
+            "volumes": [{"name": name, **source} for name, source in wanted["volumes"].items()],
+            **{group: [container(name, rendered) for name, rendered in wanted[group].items()]
+               for group in ("initContainers", "containers")}}
+
+
+def set_sources(pods, installed, release="gateway"):
+    """Render every Pod of the release again, for the values that are installed now."""
+    images = {name: image for role in (*IMAGES.values(), ADAPTER_IMAGES) for name, image in role.items()}
     for item in pods["items"]:
-        role = deployment_manifest.cluster_record.workload(item, "gateway")
-        item["spec"]["volumes"] = [
-            {"name": volume, kind: {"secretName" if kind == "secret" else "name": name}}
-            for mounts in sources.values() for consumer, volume, kind, name in mounts if consumer == role]
-        containers = {container["name"]: container for field in ("initContainers", "containers")
-                      for container in item["spec"][field]}
-        for container in containers.values():
-            container.pop("volumeMounts", None)
-            if container["name"].startswith("stage-"):
-                container["args"] = ["stage-runtime"]
-        copies = {}
-        armed = bool(installed.get("securityAdaptersConfig"))
-        encrypted = installed.get("securitySidecars", {}).get("enabled", False)
-        for mounts in sources.values():
-            for consumer, volume, _, _ in mounts:
-                if consumer != role:
-                    continue
-                for stage, path, operation in renewal_evidence.source_usage(role, volume, armed=armed, encrypted=encrypted):
-                    containers[stage].setdefault("volumeMounts", []).append(
-                        {"name": volume, "mountPath": path, "readOnly": True})
-                    if operation is not None:
-                        copies.setdefault(stage, []).extend(operation)
-        for stage, args in copies.items():
-            containers[stage]["args"] = chart_runtime_args.expected(role, stage, installed, "gateway")
-            target, service = renewal_evidence.STAGED_TARGET[stage]
-            service = ("wal" if role.startswith("wal-") else role) if service is None else service
-            item["spec"]["volumes"].append({"name": target, "emptyDir": {}})
-            containers[stage].setdefault("volumeMounts", []).append(
-                {"name": target, "mountPath": "/work"})
-            containers[service].setdefault("volumeMounts", []).append(
-                {"name": target, "mountPath": "/run/tatarus", "readOnly": True})
-        if role == "processor" and armed:
-            claim = installed.get("existingClaims", {}).get("processor") or "state-gateway-processor-0"
-            item["spec"]["volumes"].append({"name": "state", "persistentVolumeClaim": {"claimName": claim}})
-            containers["stage-inputs"]["volumeMounts"].append({"name": "state", "mountPath": "/var/lib/tatarus"})
-            containers["processor"]["volumeMounts"].append(
-                {"name": "state", "mountPath": "/var/lib/tatarus/private", "subPath": "private"})
-            for vol_name, path, init_c, writer, reader in (
-                ("opa-socket", "/run/opa", "stage-opa", "opa", "processor"),
-                ("receipt-ledger-socket", "/run/receipt-ledger", "stage-receipt-ledger", "receipt-ledger", "processor"),
-            ):
-                item["spec"]["volumes"].append({"name": vol_name, "emptyDir": {}})
-                containers[init_c].setdefault("volumeMounts", []).append({"name": vol_name, "mountPath": path})
-                mount = {"name": vol_name, "mountPath": path + "/private", "subPath": "private"}
-                containers[writer].setdefault("volumeMounts", []).append(mount)
-                containers[reader].setdefault("volumeMounts", []).append(mount | {"readOnly": True})
-        for stage, container in containers.items():
-            if stage.startswith("stage-"):
-                container["args"] = chart_runtime_args.expected(role, stage, installed, "gateway")
-        for container in containers.values():
-            container["args"] = chart_runtime_args.expected(role, container["name"], installed, "gateway")
+        role = cluster_record.workload(item, release)
+        listed = [*item["spec"]["initContainers"], *item["spec"]["containers"]]
+        kept = {container["name"]: container["image"] for container in listed}
+        gateway = {"gateway": ENVOY, "stage-gateway": SERVICES} if role == "gateway" else {}
+        item["spec"].update(chart_spec(role, installed, images | gateway | kept, release))
 
 
 def pod(workload, on, *, armed=False):
@@ -289,51 +267,10 @@ def pod(workload, on, *, armed=False):
     role_images = dict(IMAGES.get(workload, {}))
     if workload == "processor" and armed:
         role_images.update(ADAPTER_IMAGES)
-    listed = [{"name": name, "image": image} for name, image in role_images.items()]
-    binaries = {
-        "gateway": "/usr/local/bin/envoy",
-        "processor": "/usr/local/bin/tatarus-extproc-server",
-        "opa": "/opa",
-        "receipt-ledger": "/usr/local/bin/tatarusctl",
-        "connector": "/usr/local/bin/tatarus-connector",
-        "backend": "/usr/local/bin/tatarus-connector",
-        "tokend": "/usr/local/bin/tatarus-tokend",
-        "wal": "/usr/local/bin/tatarus-wald",
-    }
-    for container in listed:
-        name = container["name"]
-        container["command"] = [binaries.get(name, "/usr/local/bin/tatarusctl")]
-        container["args"] = (["stage-runtime"] if name.startswith("stage-") else
-                             {"gateway": ["-c", "/etc/tatarus/envoy.yaml"],
-                              "opa": ["run", "--server", "--addr=unix:///run/opa/private/opa.sock",
-                                      "--unix-socket-perm=660", "--skip-version-check", "/run/opa/policy"],
-                              "receipt-ledger": [
-                                  "receipt-ledger", "serve",
-                                  "--socket", "/run/receipt-ledger/private/ledger.sock",
-                                  "--processor-uid", "10011",
-                                  "--socket-group", "12001",
-                                  "--state-dir", "/var/lib/tatarus/receipt-ledger/private",
-                                  "--trust-roots", "/run/tatarus/config/trust-roots.json",
-                                  "--trust-roots-sha256", ROOTS,
-                                  "--node-chain", "/run/tatarus/config/node-chain.json",
-                                  "--ledger-identity", "spiffe://drill.example/ns/audit/sa/receipt-ledger",
-                              ],
-                              "backend": ["backend", "--require-attribution"]}.get(name, ["serve"]))
-        if workload == "processor" and name == "stage-inputs":
-            container["env"] = [{"name": "TATARUS_STAGE_POD_NAME",
-                                 "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.name"}}}]
-            container["args"] += ["--require-pod-name", "gateway-processor-0"]
-        if name == "tokend":
-            container["args"] += ["--expected-token-port", "8443"]
-        if container["name"] in ("processor", "connector"):
-            container["args"] += ["--trust-roots-sha256", ROOTS]
-        if container["name"] == "processor":
-            container["args"] += ["--wal-access-version", "3", "--wal-access-sha256", ACCESS, *(
-                ["--security-adapters", "/run/tatarus/config/" + ADAPTERS,
-                 "--accounting-dir", "/var/lib/tatarus/private/accounting"]
-                if armed else ["--evaluation-adapters"])]
-    staged = [container for container in listed if container["name"].startswith("stage-")]
-    served = [container for container in listed if container not in staged]
+    # A Pod that is no workload of the release has no containers here.
+    spec = (chart_spec(workload, values(armed=armed), role_images) if role_images
+            else {"initContainers": [], "containers": []})
+    staged, served = spec["initContainers"], spec["containers"]
     # A node reports the image it runs beside the image that was asked for.
     running = [[{"name": container["name"], "imageID": container["image"], "state": state, "ready": True}
                 for container in group]
@@ -341,8 +278,27 @@ def pod(workload, on, *, armed=False):
     return {"apiVersion": "v1", "kind": "Pod",
             "metadata": {"name": f"gateway-{workload}-0", "uid": f"uid-{workload}",
                          "namespace": "gateway", "labels": labels},
-            "spec": {"nodeName": on, "initContainers": staged, "containers": served},
+            "spec": {"nodeName": on, **spec},
             "status": {"phase": "Running", "initContainerStatuses": running[0], "containerStatuses": running[1]}}
+
+
+def pilot(container, *extra, listen="127.0.0.1:9443"):
+    """Start the processor as docs/release-1a-approval-pilot.md describes, with `extra` switches."""
+    args = container["args"]
+    for flag, value in (
+        ("--listen", listen), ("--token-service-address", "127.0.0.1:8443"),
+        ("--working-certificates", "/var/lib/tatarus/private/pilot/working-certificates.json"),
+        ("--envoy-client-certificate-chain", "/var/lib/tatarus/private/pilot/sender.crt"),
+        ("--envoy-client-private-key", "/var/lib/tatarus/private/pilot/sender.key"),
+    ):
+        args[args.index(flag) + 1] = value
+    if "--refresh-working-certificates" not in args:
+        args.append("--refresh-working-certificates")
+    args += ["--engineering-approval-pilot", "/var/lib/tatarus/private/pilot",
+             "--annotation-task", "/var/lib/tatarus/private/task",
+             "--annotation-authority", "/var/lib/tatarus/private/authority",
+             "--approval-origin", "https://approve.drill.example",
+             "--approval-rp-id", "approve.drill.example", *extra]
 
 
 def inventory(names=("north", "south", "west"), *, armed=False):
@@ -352,7 +308,6 @@ def inventory(names=("north", "south", "west"), *, armed=False):
         *(pod(f"wal-{index}", name) for index, name in enumerate(names)),
         *(pod(name, names[0], armed=armed) for name in ("processor", "connector", "gateway", "tokend", "revocation")),
     ]}
-    set_sources(pods, values(armed=armed))
     return nodes, pods
 
 
@@ -511,7 +466,7 @@ class Review(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(review.main([str(arg) for arg in args]), 1)
             self.assertEqual(out.getvalue(), "")
-            self.assertEqual(review.main([str(arg) for arg in args] + ["--claim", "RC-7"]), 0)
+            self.assertEqual(review.main([str(arg) for arg in args] + ["--claim", "RC-3"]), 0)
 
     def test_replaced_inputs_and_pods_keep_the_drill_candidate(self):
         """The qualification flow keeps one candidate across replacement Pods."""
@@ -1167,6 +1122,22 @@ class Review(unittest.TestCase):
         self.change("RC-9", lambda x: x["records"]["approval"].append("read"))
         with self.assertRaisesRegex(ValueError, "RC-7 recovery must exercise an annotation"):
             self.check()
+
+    def test_a_claim_is_reviewed_only_with_the_claims_it_joins(self):
+        for claim, joined in (("RC-7", "RC-5"), ("RC-9", "RC-5 and RC-7")):
+            with self.subTest(claim), self.assertRaisesRegex(
+                    ValueError, f"{claim} is checked together with {joined}"):
+                review.collect(self.root, self.identity, self.deployment, selected=(claim,))
+        args = ["--deployment", str(self.root / "deployment"), "--image-inventory", str(self.root / "images"),
+                "--environment", "lab", "--commit", self.identity["commit"], "--proofs", str(self.root),
+                "--profile", "production", "--claim", "RC-5", "--claim", "RC-7", "--claim", "RC-9"]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(review.main(args), 0)
+        self.assertEqual(sorted(json.loads(out.getvalue())["results"]), ["RC-5", "RC-7", "RC-9"])
+        # Without RC-9 the recovery must still not be the RC-5 read.
+        self.change("RC-7", lambda x: x.update(operation="read"))
+        with self.assertRaisesRegex(ValueError, "RC-7 recovery must exercise an annotation"):
+            review.collect(self.root, self.identity, self.deployment, selected=("RC-5", "RC-7"))
 
     def test_unrelated_records_are_outside_the_reviewed_cohort(self):
         def add_unrelated(data):

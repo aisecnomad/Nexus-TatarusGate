@@ -71,6 +71,54 @@ class PartialReview(unittest.TestCase):
         with self.assertRaises(ValueError):
             review.recheck()
 
+    def armed(self):
+        """An armed test deployment with its cluster record, in a directory of its own."""
+        root = Path(self.enterContext(TemporaryDirectory()))
+        deployment = fixtures.deploy(root, armed=True)
+        candidate = self.candidate | {"commit": deployment.commit, "deployment_sha256": deployment.sha256}
+        fixtures.stage_cluster(root, candidate, *fixtures.inventory(armed=True))
+        fixtures.write(root / "cluster", fixtures.read(root / "cluster") | {"profile": pack.PROFILE})
+        return root, deployment, candidate
+
+    def test_assessment_reads_reconciliation_with_the_claims_it_joins(self):
+        import claim_installation
+
+        root, deployment, candidate = self.armed()
+        joined = ("RC-5", "RC-7", "RC-9")
+        gates = [{"id": claim, "result": {"candidate": candidate, "outcome": "pass", "level": "deployed",
+                                          "conditions": "observed", "evidence": "https://example.org/" + claim}}
+                 for claim in joined]
+        fixtures.stage(root, {"candidate": candidate, "gates": gates}, armed=True)
+        fixtures.write(root / "cluster", fixtures.read(root / "cluster") | {"profile": pack.PROFILE})
+
+        def rewrite(claim, edit):
+            index, capture = fixtures.read(root / claim), fixtures.read(root / f"{claim}.capture")
+            edit(capture)
+            index["capture_sha256"] = fixtures.write(root / f"{claim}.capture", capture)
+            fixtures.write(root / claim, index)
+
+        for claim in joined:
+            rewrite(claim, lambda capture: capture.update(profile=pack.PROFILE))
+        outcomes = claim_installation.assess(root, candidate, deployment)
+        self.assertEqual({claim: outcomes[claim] for claim in joined},
+                         dict.fromkeys(joined, "requires-joint-review"))
+        # The recovery is of an operation that RC-9 never reconciled.
+        rewrite("RC-7", lambda capture: capture["observations"].update(operation="other"))
+        with self.assertRaisesRegex(ValueError, "RC-9 differs from the reviewed operations"):
+            claim_installation.assess(root, candidate, deployment)
+        (root / "RC-5").unlink()
+        outcomes = claim_installation.assess(root, candidate, deployment)
+        self.assertEqual((outcomes["RC-7"], outcomes["RC-9"]), ("missing-index", "missing-index"))
+
+    def test_a_claim_that_joins_others_is_not_reviewed_alone(self):
+        root, deployment, candidate = self.armed()
+        records = {kind: ["annotation"] for kind in ("intent", "mint", "approval", "outcome", "receipt")}
+        observations = {"records": records, "checks": fixtures.counts(["detected_" + kind for kind in records])}
+        with patch.object(pack, "CLAIMS", (*pack.CLAIMS, "RC-9")), \
+                self.assertRaisesRegex(ValueError, pack.REFUSED):
+            self.review("RC-9", observations, proofs=root, deployment=deployment, candidate=candidate)
+        self.assertFalse((root / "RC-9.capture").exists())
+
     def test_three_separate_indexes_can_be_rechecked_without_exposing_inventory(self):
         for name, cases in (("RC-2", self.rc2), ("RC-3", self.rc3), ("RC-8", self.rc8)):
             report = self.review(name, cases)

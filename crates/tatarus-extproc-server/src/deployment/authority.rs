@@ -567,6 +567,11 @@ impl<X: ExchangeSource> Deployment<X> {
         {
             return Err(CeremonyAssessError::PolicyDenied);
         }
+        // The exchange releases this write only against its signed task. Refuse
+        // before a person is asked to approve a call it would then refuse.
+        if tool.name.as_str() == "annotate_record" && !self.exchange.carries_annotation_task() {
+            return Err(CeremonyAssessError::NoAnnotationTask);
+        }
         let idempotency_arg = tool
             .idempotency_key_argument
             .as_deref()
@@ -1140,6 +1145,8 @@ pub(crate) enum CeremonyAssessError {
     Unauthenticated,
     Revoked,
     PolicyDenied,
+    /// The call is `annotate_record` and no annotation task is configured.
+    NoAnnotationTask,
     InvalidRequest(&'static str),
     Unavailable,
 }

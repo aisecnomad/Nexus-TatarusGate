@@ -312,7 +312,9 @@ reconciliation state. Preserve the volumes, anti-rollback guards, replay
 history and writer identity. Review and sign higher-version inputs when
 the Registry or policy changes. Restore a compatible executable with
 current signed inputs when rolling back; restoring old state can re-enable
-a spent approval or accept a withdrawn configuration.
+a spent approval or accept a withdrawn configuration. A backend from before
+the `refused` arrival kind does not open a ledger that holds such a line
+([limit CN1](../kernel/known-limits.md#tatarus-connector)).
 
 The chart passes `--bootstrap-seed` only with `bootstrap.backend=true`.
 On recovery, reopen the same state directory with bootstrap disabled.

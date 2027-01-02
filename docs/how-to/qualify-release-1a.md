@@ -54,13 +54,15 @@ check_observations() {
     --deployment "$DEPLOYMENT" --image-inventory "$IMAGES" \
     --commit "$COMMIT" --environment "$ENVIRONMENT" --proofs "$PROOFS" "$@"
 }
-check_observations --claim RC-7
+check_observations --claim RC-3
 check_observations --include-series > "$OUT/observations.json"
 ```
 
-The first command checks one claim in isolation. The second requires all ten,
-joins the reviewed operations across claims and includes the slowest connected
-gateway per drill. Both first require an accepted
+The first command checks one claim in isolation. Repeat `--claim` to check
+several. RC-7 has to recover another operation than the RC-5 read, so name RC-5
+with it. RC-9 reconciles the operations of both, so name all three. The second
+command requires all ten, joins the reviewed operations across claims and includes the
+slowest connected gateway per drill. Both first require an accepted
 [cluster record](#the-cluster-record). Any missing or inconsistent input stops
 the check with nonzero status. Discard incomplete output. On success the output contains
 candidate, proposed results, index hashes and computed measurements.
@@ -151,6 +153,24 @@ checks the others.
   a container that is not ready and running on a listed node
 * the container role or command differs from the chart, or a production
   processor uses a test-only approval or custody option
+* a container's arguments are not those that the chart renders from the values
+  of the manifest, in the same order. The one exception is the
+  test-environment profile: the processor of an armed deployment may set the
+  options of the [approval pilot](../release-1a-approval-pilot.md#start-one-attempt)
+  and its two test-only switches, and nothing else. The connector of that
+  deployment may then also set `--annotation-task` once, to an absolute path,
+  for its own copy of the task. This only lets such a deployment be recorded.
+  The chart mounts no pilot or task files, so it does not complete
+  `annotate_record` there ([known limit QL-19](../kernel/known-limits.md#release-artifacts-and-qualification))
+* a Pod differs from the chart's Pod in a volume, mount, variable, hook, probe,
+  port, securityContext, host namespace, service account, host alias or another
+  member that decides what runs, or keeps state in an `emptyDir` where the chart
+  uses a claim. Members that only choose a machine or repeat a Kubernetes
+  default are let through, as are CPU, memory and ephemeral storage amounts.
+  The Secret and ConfigMap names that a renewal replaces are not compared
+* `spiffeCsi` is enabled and its `mountPath` is not a directory of its own under
+  `/run/`. The driver serves what that directory holds, so elsewhere it could
+  replace a program, a library or a staged input
 * a node runs another Kubernetes version than the manifest names, or the Pods are
   in another namespace
 * the processor or the connector is not started with the trust roots, the WAL
@@ -172,9 +192,8 @@ the [candidate preflight](review-release-candidate.md) signs the record digest a
 RC-9 requires armed security adapters. The checker refuses receipt claims for
 evaluation deployments. A manifest that selects an adapter configuration
 does not establish that the required peers are present. The processor
-reaches OPA and the receipt ledger over Unix sockets in its own Pod. The chart has
-no container for either, and one that an overlay adds is in no image inventory.
-RC-9 needs the receipts of such a deployment, so it cannot pass yet
+reaches OPA and the receipt ledger over Unix sockets in its own Pod. The record
+checks both containers of an armed processor
 ([QL-4](../kernel/known-limits.md#release-artifacts-and-qualification)).
 
 When installing the distribution, pass its `image-values.yaml` to Helm to pin
@@ -182,7 +201,11 @@ the exact Envoy Linux amd64 manifest selected from the stock image index.
 The running image is the one that the kubelet reports as `imageID`. The node has
 to report the digest that the Pod names. A runtime that reports another digest for
 the same image, such as the platform manifest of a multi-platform index, or none
-for an image imported without its repository digest, is refused.
+for an image imported without its repository digest, is refused. There is one
+exception. containerd reports the Envoy image index for the gateway once the node
+also holds that index, so the gateway's `imageID` can be the `envoy_index` of the
+image inventory. Its Pod still has to name the platform manifest, which the build
+read out of that index.
 
 The record is what the collector saved. The checker cannot establish who
 saved it, that it was not edited, or that the observations came from the
@@ -264,6 +287,10 @@ an unreviewed change to staged policy, trust roots, audit keys or adapters.
 Each named case below has `attempts` and `accepted`. Record a positive number
 of attempts. For a positive case every attempt must produce the expected event.
 For a negative case the event count must be zero.
+
+The chart cannot complete `annotate_record` today, so the cases below that need
+an approved annotation cannot be observed on it
+([known limit QL-19](../kernel/known-limits.md#release-artifacts-and-qualification)).
 
 * **RC-1** records backend handler arrivals. Positive cases are `connector_read`
   and `connector_annotation`. Negative cases are `workload`, `proxy`,

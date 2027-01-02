@@ -14,7 +14,7 @@ import acceptance
 import cluster_record as cluster
 import qualify_1a as review
 import release_drills
-from test_qualify_1a import deploy, inventory, pod, read, stage, stage_cluster, write
+from test_qualify_1a import ENVOY_INDEX, deploy, inventory, pilot, pod, read, stage, stage_cluster, write
 
 
 def kind_cluster(name="tatarus-review", *, armed=False):
@@ -263,6 +263,18 @@ class Containers(unittest.TestCase):
             pods["gateway"]["status"]["containerStatuses"][0]["imageID"] = services
         self.assertEqual(self.refused(swap), "gateway/gateway" + reason)
 
+    def test_a_node_that_holds_the_envoy_index_reports_it_for_the_gateway(self):
+        def reports(workload, statuses="containerStatuses"):
+            return lambda pods: pods[workload]["status"][statuses][0].update(imageID=ENVOY_INDEX)
+
+        self.check(reports("gateway"))
+        reason = " runs another image than the inventory lists"
+        # Only for the gateway's Envoy, and only in what its node reports.
+        self.assertEqual(self.refused(reports("processor")), "processor/processor" + reason)
+        self.assertEqual(self.refused(reports("gateway", "initContainerStatuses")), "gateway/stage-gateway" + reason)
+        self.assertEqual(self.refused(lambda pods: pods["gateway"]["spec"]["containers"][0].update(
+            image=ENVOY_INDEX)), "gateway/gateway" + reason)
+
     def test_an_image_without_a_digest_is_refused(self):
         digest = "sha256:" + "5" * 64
         reason = "tokend/tokend is not identified by an image digest"
@@ -381,19 +393,65 @@ class Containers(unittest.TestCase):
     def test_approval_pilot_and_evaluation_custody_are_only_for_an_armed_test_environment(self):
         with tempfile.TemporaryDirectory() as directory:
             armed = deploy(Path(directory), armed=True)
-        pilot = ["--engineering-approval-pilot", "/private/pilot"]
-        custody = ["--test-environment-evaluation-custody", "--test-environment-approval-listen"]
-        for options in (pilot, ["--engineering-approval-pilot=/private/pilot"], pilot + custody):
-            with self.subTest(options=options):
-                nodes, pods = inventory(armed=True)
-                pods["items"][3]["spec"]["containers"][0]["args"] += options
+        custody = "--test-environment-evaluation-custody"
+
+        def piloted(*extra, **listen):
+            nodes, pods = inventory(armed=True)
+            processor = pods["items"][3]["spec"]["containers"][0]
+            pilot(processor, *extra, **listen)
+            return nodes, pods, processor["args"]
+
+        listener = ("--test-environment-approval-listen",)
+        for extra, listen in (((), {}), ((custody,), {}), ((custody, *listener), {"listen": "10.1.2.3:9443"})):
+            with self.subTest(extra=extra, listen=listen):
+                nodes, pods, _ = piloted(*extra, **listen)
                 with self.assertRaisesRegex(ValueError, "outside an armed test environment") as caught:
                     cluster.check(nodes, pods, "production", armed)
-                self.assertNotIn("/private", str(caught.exception))
+                self.assertNotIn("/var/lib", str(caught.exception))
                 cluster.check(nodes, pods, "test-environment", armed)
-        for options in (pilot, custody):
+        # `--flag=value` is the same documented start.
+        nodes, pods, args = piloted()
+        at = args.index("--engineering-approval-pilot")
+        args[at:at + 2] = ["=".join(args[at:at + 2])]
+        cluster.check(nodes, pods, "test-environment", armed)
+
+        def changed(flag, value):
+            return lambda args: args[:args.index(flag) + 1] + [value] + args[args.index(flag) + 2:]
+
+        def without(flag):
+            return lambda args: args[:args.index(flag)] + args[args.index(flag) + 2:]
+
+        # Each one is something that the documented pilot does not say.
+        for label, edit in {
+            "another listener": changed("--listen", "0.0.0.0:9443"),
+            "a Pod address without the switch": changed("--listen", "10.1.2.3:9443"),
+            "a name as listener": changed("--listen", "localhost:9443"),
+            "a Token Service in another Pod": changed("--token-service-address", "gateway-tokend:8443"),
+            "one socket for both": changed("--token-service-address", "127.0.0.1:9443"),
+            "no sender key": without("--envoy-client-private-key"),
+            "no annotation task": without("--annotation-task"),
+            "no approval origin": without("--approval-origin"),
+            "another relying party": changed("--approval-rp-id", "attacker.example"),
+            "an origin without TLS": changed("--approval-origin", "http://approve.drill.example"),
+            "a relative directory": changed("--annotation-authority", "authority"),
+            "no certificate refresh": lambda args: [a for a in args if a != "--refresh-working-certificates"],
+            "the switch twice": lambda args: args + ["--refresh-working-certificates"],
+            "one option twice": lambda args: args + ["--approval-rp-id", "approve.drill.example"],
+            "a second Envoy": lambda args: args + ["--envoy", "spiffe://drill.example/ns/drill/sa/other"],
+            "another issuer": changed("--issuer", "https://tokens.other.example"),
+            "one log replica": lambda args: args[:-4],
+            "no log quorum": without("--wal-quorum"),
+        }.items():
+            with self.subTest(label):
+                nodes, pods, args = piloted()
+                pods["items"][3]["spec"]["containers"][0]["args"] = edit(list(args))
+                with self.assertRaises(ValueError) as caught:
+                    cluster.check(nodes, pods, "test-environment", armed)
+                self.assertNotIn("/var/lib", str(caught.exception))
+        # The pilot is no reason for another container or an unarmed deployment to differ.
+        for option in (["--engineering-approval-pilot", "/private/pilot"], [custody, listener[0]]):
             nodes, pods = inventory()
-            pods["items"][3]["spec"]["containers"][0]["args"] += options
+            pods["items"][3]["spec"]["containers"][0]["args"] += option
             with self.assertRaisesRegex(ValueError, "outside an armed test environment"):
                 cluster.check(nodes, pods, "test-environment", self.deployment)
 
@@ -416,6 +474,32 @@ class Containers(unittest.TestCase):
         ledger["args"] += ["--max-bytes", "1024"]
         with self.assertRaisesRegex(ValueError, "receipt-ledger passes unexpected arguments"):
             cluster.check(nodes, pods, "production", armed)
+
+    def test_the_pilot_connector_may_also_read_its_copy_of_the_task(self):
+        with tempfile.TemporaryDirectory() as directory:
+            armed = deploy(Path(directory), armed=True)
+        task = ["--annotation-task", "/run/tatarus/config/annotation"]
+
+        def started(extra, *, piloted=True, container=0):
+            nodes, pods = inventory(armed=True)
+            if piloted:
+                pilot(pods["items"][3]["spec"]["containers"][0])
+            pods["items"][4]["spec"]["containers"][container]["args"] += extra
+            return nodes, pods
+
+        for extra in (task, ["=".join(task)]):
+            cluster.check(*started(extra), "test-environment", armed)
+        refused = "connector/connector arguments differ from the chart"
+        with self.assertRaisesRegex(ValueError, refused):
+            cluster.check(*started(task), "production", armed)
+        with self.assertRaisesRegex(ValueError, refused):
+            cluster.check(*started(task, piloted=False), "test-environment", armed)
+        for extra in (task + task, task + ["=".join(task)], ["--annotation-task", "annotation"],
+                      ["--annotation-task"], task + ["--replay-capacity", "1"], ["--backend-timeout-ms", "1"]):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, refused):
+                cluster.check(*started(extra), "test-environment", armed)
+        with self.assertRaisesRegex(ValueError, "connector/backend arguments differ from the chart"):
+            cluster.check(*started(task, container=1), "test-environment", armed)
 
     def test_the_pods_run_with_the_values_of_the_manifest(self):
         reason = " is not started with the manifest's "
@@ -542,7 +626,7 @@ class Qualifier(unittest.TestCase):
     def test_passing_observations_from_a_kind_cluster_do_not_qualify_any_claim(self):
         self.assertEqual(self.run_cli()[0], 0)
         stage_cluster(self.root, self.identity, *kind_cluster(armed=True))
-        for extra in ((), ("--claim", "RC-7"), ("--claim", "RC-2"), ("--include-series",)):
+        for extra in ((), ("--claim", "RC-3"), ("--claim", "RC-2"), ("--include-series",)):
             status, out, err = self.run_cli(*extra)
             self.assertEqual((status, out), (1, ""))
             self.assertIn("Observation review refused: cluster inventory refused: "
@@ -555,7 +639,7 @@ class Qualifier(unittest.TestCase):
         nodes, pods = inventory(armed=True)
         pods["items"][3]["status"]["containerStatuses"][0]["imageID"] = Containers.OTHER
         stage_cluster(self.root, self.identity, nodes, pods)
-        for extra in ((), ("--claim", "RC-7")):
+        for extra in ((), ("--claim", "RC-3")):
             status, out, err = self.run_cli(*extra)
             self.assertEqual((status, out), (1, ""))
             self.assertEqual(err, "Observation review refused: cluster inventory refused: "
@@ -578,18 +662,18 @@ class Qualifier(unittest.TestCase):
             (self.root / "images").unlink()
             if change is not None:
                 (self.root / "images").write_bytes(change)
-            status, out, err = self.run_cli("--claim", "RC-7")
+            status, out, err = self.run_cli("--claim", "RC-3")
             self.assertEqual((status, out), (1, ""))
             self.assertIn(reason, err)
             (self.root / "images").write_bytes(saved)
-        self.assertEqual(self.run_cli("--claim", "RC-7")[0], 0)
+        self.assertEqual(self.run_cli("--claim", "RC-3")[0], 0)
 
     def test_the_inventory_is_required_and_pinned(self):
         for name in ("cluster", "cluster.nodes", "cluster.pods"):
             with self.subTest(missing=name):
                 saved = (self.root / name).read_bytes()
                 (self.root / name).unlink()
-                status, out, err = self.run_cli("--claim", "RC-7")
+                status, out, err = self.run_cli("--claim", "RC-3")
                 self.assertEqual((status, out), (1, ""))
                 self.assertEqual(err, "Observation review refused: cluster missing or unreadable input\n")
                 (self.root / name).write_bytes(b"")
@@ -611,7 +695,7 @@ class Qualifier(unittest.TestCase):
         index = read(self.root / "cluster")
         index["pods_sha256"] = write(self.root / "cluster.pods", None)
         write(self.root / "cluster", index)
-        status, out, err = self.run_cli("--claim", "RC-7")
+        status, out, err = self.run_cli("--claim", "RC-3")
         self.assertEqual((status, out), (1, ""))
         self.assertIn("expected the list printed by kubectl get pods", err)
 

@@ -2389,6 +2389,11 @@ pub(crate) fn prove_floor_monotonicity(
             )?;
             let old_dec = evaluate(&prev_store, &witness);
             let new_dec = evaluate(&cand_store, &witness);
+            let why = if rule_can_fail(&old_json) {
+                "; it can fail, which denies, so a rule that covers it needs the same conditions"
+            } else {
+                ""
+            };
             return Err(ProofError::FloorMonotonicityViolation(Box::new(
                 FloorCounterexample {
                     found_by: FloorCheck::Subsumption,
@@ -2396,7 +2401,7 @@ pub(crate) fn prove_floor_monotonicity(
                     previous_outcome: OutcomeSummary::from_decision(&old_dec),
                     candidate_outcome: OutcomeSummary::from_decision(&new_dec),
                     probe_description: format!(
-                        "non-excepted floor rule `{old_id}` removed or narrowed ({backend_name}/{tool_name})"
+                        "non-excepted floor rule `{old_id}` removed or narrowed ({backend_name}/{tool_name}){why}"
                     ),
                 },
             )));
@@ -2641,7 +2646,77 @@ fn floor_rule_at_least_as_strong(
         }
         (false | true, false) => {} // Plain forbid is at least as strong as either plain forbid or hold.
     }
+    // The Engine denies a call when a rule errors, so a rule that can fail also stops calls
+    // that it does not match. Only the same conditions are known to fail for the same calls:
+    // the same terms in the same order, because an earlier false term hides a later failure.
+    if rule_can_fail(old_json) && cand_json.get("conditions") != old_json.get("conditions") {
+        return false;
+    }
     policy_subsumes(cand, cand_json, old, old_json, schema)
+}
+
+/// Whether evaluating any condition of a rule, in Cedar's JSON form, can raise an error. A
+/// scope cannot.
+fn rule_can_fail(rule: &Value) -> bool {
+    rule.get("conditions")
+        .and_then(Value::as_array)
+        .is_none_or(|all| all.iter().any(|one| one.get("body").is_none_or(can_fail)))
+}
+
+/// Whether evaluating an expression that passed strict validation can raise an error.
+///
+/// With `cedar-policy` 4.16.0, whose core is built with its default extensions, these can:
+/// - `+`, `-`, `*` and negation, which overflow a `Long`;
+/// - `offset`, `durationSince` and `toDate`, which overflow a datetime or a duration;
+/// - an attribute or a tag of an entity that the request does not hold, such as
+///   `Tatarus::Agent::"a".trust_tier`.
+///
+/// An attribute path from a variable cannot: strict validation admits it only where the
+/// attribute is there. The match names what cannot fail, so anything it does not name counts
+/// as able to fail, an operator of a later Cedar included. Cedar's recursion limit is not
+/// counted: it follows the stack of the evaluating thread, not the request (known limit PAP-1).
+fn can_fail(expression: &Value) -> bool {
+    let mut pending = vec![expression];
+    while let Some(next) = pending.pop() {
+        let Some((operator, operands)) = next
+            .as_object()
+            .filter(|node| node.len() == 1)
+            .and_then(|node| node.iter().next())
+        else {
+            return true;
+        };
+        match operator.as_str() {
+            "Value" | "Var" => {}
+            "." if attr_path(next).is_some() => {}
+            // Validation refuses a `decimal` of anything but a literal that parses.
+            "Set" | "decimal" | "lessThan" | "lessThanOrEqual" | "greaterThan"
+            | "greaterThanOrEqual" => {
+                let Some(items) = operands.as_array() else {
+                    return true;
+                };
+                pending.extend(items);
+            }
+            "!" | "&&" | "||" | "if-then-else" | "==" | "!=" | "<" | "<=" | ">" | ">="
+            | "contains" | "containsAll" | "containsAny" | "isEmpty" | "in" | "is" | "has"
+            | "like" => {
+                let Some(parts) = operands.as_object() else {
+                    return true;
+                };
+                for (name, part) in parts {
+                    match name.as_str() {
+                        "left" | "right" | "arg" | "if" | "then" | "else" | "in" => {
+                            pending.push(part);
+                        }
+                        // Names and patterns, not expressions.
+                        "attr" | "pattern" | "entity_type" => {}
+                        _ => return true,
+                    }
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
 }
 
 /// Conservative structural subsumption: returns `true` when every request matched by
@@ -3526,6 +3601,101 @@ mod floor_rollback_tests {
         let exceptions =
             compute_weakened_or_removed_floor_rules(&current, &schema, target, &schema)?;
         assert_eq!(exceptions, [RuleId::parse("platform::second")?]);
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_names_a_rule_that_can_fail_unless_its_conditions_are_kept()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let schema = tatarus_policy::base_schema()?;
+        let target = r#"@id("stop") forbid (principal, action, resource)
+            when { resource.agentic };"#;
+        let current = target.replace(
+            "resource.agentic",
+            "context.hops_left + 1 > 0 && resource.agentic",
+        );
+        let exceptions =
+            compute_weakened_or_removed_floor_rules(&current, &schema, target, &schema)?;
+        assert_eq!(exceptions, [RuleId::parse("platform::stop")?]);
+        let kept = compute_weakened_or_removed_floor_rules(&current, &schema, &current, &schema)?;
+        assert!(kept.is_empty());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod can_fail_tests {
+    use std::str::FromStr;
+
+    use super::*;
+
+    /// Whether any rule of `cedar` can fail.
+    fn any_can_fail(cedar: &str) -> Result<bool, Box<dyn std::error::Error>> {
+        let mut any = false;
+        for policy in PolicySet::from_str(cedar)?.policies() {
+            any |= rule_can_fail(&policy.to_json()?);
+        }
+        Ok(any)
+    }
+
+    fn when(condition: &str) -> Result<bool, Box<dyn std::error::Error>> {
+        any_can_fail(&format!(
+            "forbid (principal, action, resource) when {{ {condition} }};"
+        ))
+    }
+
+    #[test]
+    fn no_rule_of_the_shipped_floor_can_fail() -> Result<(), Box<dyn std::error::Error>> {
+        assert!(!any_can_fail(tatarus_policy::RELEASE_1A_FLOOR)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_condition_can_fail_unless_everything_in_it_is_known_not_to()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for condition in [
+            "context.hops_left > -5",
+            r#"context.input has a && context.input.a <= 1"#,
+            r#"if context has input.a then context.input.a >= 1 else true"#,
+            r#"context.input.d.greaterThanOrEqual(decimal("1.0"))"#,
+            r#"context.input.d.lessThan(decimal("1.0")) || context.input.d.greaterThan(decimal("2.0"))"#,
+            r#"["a", "b"].containsAny(context.scope) && !context.scope.isEmpty()"#,
+            r#"context.scope.containsAll(["a"]) || context.scope.contains("b")"#,
+            r#"resource.name like "delete*" || principal in Tatarus::Agent::"a""#,
+            r#"resource is Tatarus::Tool && context.sub != "x""#,
+            r#"resource is Tatarus::Tool in Tatarus::Tool::"a" || context.tree.assumed"#,
+        ] {
+            assert!(!when(condition)?, "{condition}");
+        }
+        for condition in [
+            // Overflow of a Long, a datetime or a duration.
+            "context.hops_left + 1 > 0",
+            "context.hops_left - 1 > 0",
+            "context.hops_left * 2 > 0",
+            "-context.hops_left > 0",
+            r#"datetime("2027-01-01").offset(duration("1d")) == datetime("2027-01-02")"#,
+            r#"datetime("2027-01-02").durationSince(datetime("2027-01-01")) == duration("1d")"#,
+            r#"datetime("2027-01-01").toDate() == datetime("2027-01-01")"#,
+            // An entity that the request does not hold.
+            r#"Tatarus::Agent::"nobody".trust_tier > 0"#,
+            r#"principal.getTag("a") == "x""#,
+            // Wherever it stands.
+            r#"context.boundary && (context.sub == "x" || context.hops_left + 1 > 0)"#,
+            r#"!(if context.boundary then context.input has a else [context.hops_left + 1].contains(1))"#,
+            r#"context.scope.contains(Tatarus::Agent::"nobody".namespace)"#,
+            // These do not fail, and the list does not say so.
+            r#"(if context.boundary then principal else principal).trust_tier > 0"#,
+            r#"ip("10.0.0.1").isInRange(ip("10.0.0.0/8"))"#,
+            r#"{ a: 1 } == { a: 2 }"#,
+        ] {
+            assert!(when(condition)?, "{condition}");
+        }
+        // A rule without a condition has nothing to fail.
+        assert!(!any_can_fail("forbid (principal, action, resource);")?);
+        // An `unless` counts as a `when` does.
+        assert!(any_can_fail(
+            "forbid (principal, action, resource) unless { context.hops_left + 1 > 0 };"
+        )?);
         Ok(())
     }
 }

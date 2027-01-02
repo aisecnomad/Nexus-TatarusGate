@@ -80,6 +80,12 @@ pub trait ExchangeSource: Send + Sync + 'static {
     /// The exchange port for one call.
     fn port(&self, call: CallExchange<'_>) -> Self::Port;
 
+    /// Whether this source holds the signed task that a write credential for
+    /// `annotate_record` needs. Without one the exchange refuses that write, so
+    /// the write authority opens no ceremony for it. There is no default: a
+    /// source that wraps another answers for the one it wraps.
+    fn carries_annotation_task(&self) -> bool;
+
     /// The vault release authority this source verifies, when it brokers credentials.
     fn release_authority(&self) -> Option<Arc<GatewayReleaseAuthority>> {
         None
@@ -190,6 +196,10 @@ impl ExchangeSource for TokenServiceExchange {
         } else {
             *self.identity.current().certificate_thumbprint()
         }
+    }
+
+    fn carries_annotation_task(&self) -> bool {
+        self.annotation.is_some()
     }
 
     fn port(&self, call: CallExchange<'_>) -> ServicePort {

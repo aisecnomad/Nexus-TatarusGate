@@ -110,7 +110,10 @@ def verify(candidate: signed.Expected, run: str, downloads: Path, signatures: Pa
             trusted_root = root
         with signed.Cosign(program, trusted_root) as cosign:
             for name, limit in LIMITS.items():
-                (home / name).write_bytes(signed.bounded(signatures / name, limit))
+                data = signed.bounded(signatures / name, limit)
+                if name in (signed.BUNDLE, STATEMENT_BUNDLE):
+                    signed.check_bundle(name, data, "messageSignature")
+                (home / name).write_bytes(data)
             cosign.signature(candidate, home / signed.SUMS, home / signed.BUNDLE)
             cosign.signature(candidate, home / STATEMENT, home / STATEMENT_BUNDLE)
             sums = (home / signed.SUMS).read_bytes()
@@ -150,7 +153,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Verified test-environment build origin for {args.commit} on {args.ref}, run {args.run}. "
                   "This does not approve qualification or production release.")
     except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
-        print(f"test-environment signing refused: {error}", file=sys.stderr)
+        print(signed.refusal(error, "test-environment signing refused: "), file=sys.stderr)
         return 1
     return 0
 

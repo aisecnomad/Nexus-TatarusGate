@@ -104,7 +104,7 @@ def main(argv=None):
                 digest = install(cosign, expected, args.run, downloads, signatures,
                                  args.program, args.directory)
     except (ValueError, OSError, RecursionError, subprocess.SubprocessError) as error:
-        print(f"Evaluation install refused: {error}", file=sys.stderr)
+        print(signed.refusal(error, "Evaluation install refused: "), file=sys.stderr)
         return 1
     print(f"Evaluation only. Verified {args.program} at {expected.commit}, SHA-256 {digest}.")
     return 0

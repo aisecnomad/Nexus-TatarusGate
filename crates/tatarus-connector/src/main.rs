@@ -282,12 +282,17 @@ fn export_arrivals(args: ExportArrivalsArgs) -> Result<()> {
             .iter()
             .filter(|e| e.record.kind == tatarus_connector::ArrivalKind::Annotation)
             .count();
+        let refused = entries
+            .iter()
+            .filter(|e| e.record.kind == tatarus_connector::ArrivalKind::Refused)
+            .count();
         let head = entries.last().map(|e| e.entry_sha256.to_hex());
         let summary = serde_json::json!({
             "schema": "tatarusgate/backend-arrivals-summary/v1",
             "total": entries.len(),
             "reads": reads,
             "annotations": annotations,
+            "refused": refused,
             "head_sha256": head,
         });
         println!("{}", serde_json::to_string_pretty(&summary)?);

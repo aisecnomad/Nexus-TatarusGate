@@ -21,13 +21,16 @@ use common::{
     tools_call,
 };
 use http::StatusCode;
+use tatarus_connector::uds::{BackendCredential, UdsBackend};
 use tatarus_connector::{
-    Annotation, BackendError, BackendFuture, BackendPort, Connector, IdempotencyKey, JournalEntry,
-    MAX_NOTES_PER_RECORD, MemoryBackend, NoteText, Record, RecordId, TokenTrust, WriteContext,
+    Annotation, ArrivalKind, BackendError, BackendFuture, BackendPort, Connector, IdempotencyKey,
+    JournalEntry, MAX_NOTES_PER_RECORD, MemoryBackend, NoteText, Record, RecordId, TokenTrust,
+    WriteContext,
 };
 use tatarus_core::{Namespace, OperationId};
-use tatarus_net::PeerIdentity;
+use tatarus_net::{PeerCredPolicy, PeerIdentity};
 use tatarus_token_service::MintedToken;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 struct Path {
     world: World,
@@ -1027,4 +1030,110 @@ async fn a_lost_write_response_is_resolved_from_the_commit_without_redispatch() 
     assert_eq!(backend.sent.load(Ordering::SeqCst), 1);
     assert_eq!(backend.lookups.load(Ordering::SeqCst), 2);
     assert_eq!(path.backend.journal().len(), 1);
+}
+
+/// A restarted connector has forgotten which credentials it spent, and so has
+/// a second one that never knew. The record store has not.
+#[tokio::test]
+async fn a_later_or_second_connector_cannot_read_with_a_spent_credential() {
+    let mut path = Path::new().await;
+    let read = get_record(1, "inv-2026-001");
+    let token = path.bound(&read);
+    let request = || mcp(&read, Some(&token));
+    let first = path.connector.handle(request(), &path.gateway).await;
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let second = path.world.connector(&path.svc, path.backend.clone());
+    let again = second.handle(request(), &path.gateway).await;
+    assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body_json(again).await["error"]["data"]["reason"],
+        "invalid_token"
+    );
+    assert_eq!(path.backend.arrivals().unwrap().len(), 1);
+}
+
+/// A write that the store refused had its one try. Once the record is as the
+/// approver saw it again, a connector that never saw the first try must not
+/// make the write with the same credential.
+#[tokio::test]
+async fn a_write_the_store_refused_is_not_made_later_by_another_connector() {
+    let mut path = Path::new().await;
+    let write = annotate(1, "inv-2026-001", "paid", "k-1");
+    let token = path.approved(&write).await;
+    let request = || mcp(&write, Some(&token));
+    let record = path
+        .backend
+        .read(&RecordId::parse("inv-2026-001").unwrap())
+        .await
+        .unwrap();
+    path.backend
+        .seed(Record {
+            body: "changed after the approval".to_owned(),
+            ..record.clone()
+        })
+        .unwrap();
+    let stale = path.connector.handle(request(), &path.gateway).await;
+    assert_eq!(
+        body_json(stale).await["result"]["structuredContent"]["error"],
+        "stale_preview"
+    );
+
+    path.backend.seed(record).unwrap();
+    let second = path.world.connector(&path.svc, path.backend.clone());
+    let again = second.handle(request(), &path.gateway).await;
+    assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
+    assert!(path.backend.journal().is_empty());
+    let arrivals = path.backend.arrivals().unwrap();
+    assert_eq!(arrivals.len(), 1);
+    assert_eq!(arrivals[0].record.kind, ArrivalKind::Refused);
+}
+
+/// The record store may have read the record although its answer is lost. The
+/// same credential must not be sent to it once more.
+#[tokio::test]
+async fn a_read_that_was_sent_keeps_its_credential_spent() {
+    let mut path = Path::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("backend.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let credential = BackendCredential::parse(&"c".repeat(48)).unwrap();
+    let store = UdsBackend::new(
+        &socket,
+        PeerCredPolicy::current_process().unwrap(),
+        credential,
+    )
+    .with_timeout(Duration::from_secs(2));
+    let connector = Connector::new(
+        path.world.authorizer(&path.svc),
+        Arc::new(store),
+        path.world.clock.clone(),
+    )
+    .unwrap();
+    // No answer, half an answer, an unreadable one and a fault of the store.
+    for (id, answer) in [
+        (1, ""),
+        (2, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{"),
+        (3, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n[]"),
+        (
+            4,
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n",
+        ),
+    ] {
+        let read = get_record(id, "inv-2026-001");
+        let token = path.bound(&read);
+        let request = || mcp(&read, Some(&token));
+        let answered = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut sent = Vec::new();
+            while !sent.ends_with(b"\r\n\r\n") {
+                assert_ne!(stream.read_buf(&mut sent).await.unwrap(), 0);
+            }
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        };
+        let (lost, ()) = tokio::join!(connector.handle(request(), &path.gateway), answered);
+        assert_eq!(lost.status(), StatusCode::SERVICE_UNAVAILABLE, "{answer:?}");
+        let again = connector.handle(request(), &path.gateway).await;
+        assert_eq!(again.status(), StatusCode::UNAUTHORIZED, "{answer:?}");
+    }
 }

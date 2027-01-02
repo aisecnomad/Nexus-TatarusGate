@@ -434,6 +434,14 @@ Before signing, `tatarus-pap` runs deterministic publish-time proofs over `tatar
 | **No unscoped permits or malformed holds** | Rejects broad unscoped `permit`s, unguarded optional reads in `forbid`s, and `@effect("require_approval")` rules missing their self-scoped `unless` clause |
 | **Default-deny & restrict-only advisor** | Zero matching permits always deny; neither OPA nor simulated approvals can convert a hard deny into a permit |
 
+**A floor rule that can fail is kept as it is.** The Engine denies a call when a rule raises an error, so such a rule also stops calls that it does not match. A condition can fail when it:
+
+- uses `+`, `-`, `*` or negation, which can overflow;
+- calls a function or builds a value that the check does not know, such as `ip`, `datetime` (`offset`, `durationSince` and `toDate` can overflow) or a record literal;
+- reads an attribute or a tag of anything but `principal`, `resource` or `context`, such as `Tatarus::Agent::"a".trust_tier`.
+
+The new floor must hold such a rule with the same conditions, in the same order, in a scope at least as wide. Any other change to its conditions needs the two-signer exception, a stricter one included. A rollback lists such a change in its exceptions. No rule of the shipped floor can fail ([limit PAP-1](kernel/known-limits.md#tatarus-pap)).
+
 ```mermaid
 flowchart LR
     A["1. Author"] --> B["2. Review (2-person widen)"]

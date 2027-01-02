@@ -1,6 +1,8 @@
 """The signature over an engineering build covers every retained file, and only from main."""
 
 import base64
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -22,6 +24,52 @@ ROOT = Path(__file__).resolve().parents[3]
 COMMIT = "a" * 40
 RUN = "12"
 BUILD, COMMISSIONED = f"pre-release-1a-{COMMIT}", f"commissioned-engineering-{COMMIT}"
+
+
+def downloads(code):
+    """(job, what is taken, where to) of every artifact download of a workflow, in order."""
+    taken = []
+    for job in job_names(code):
+        if "    steps:" in job_lines(code, job):
+            for step in job_parts(code, job)[1]:
+                if any("actions/download-artifact@<pinned>" in line for line in step):
+                    taken.append((job, *(line.strip() for line in step if line.startswith("          "))))
+    return taken
+
+
+def step_keys(step):
+    """The keys of a workflow step, but for the one on its first line."""
+    return [line.split(":")[0].strip() for line in step[1:] if line[8:9] != " "]
+
+
+def check_id_guard(test, code, job, expressions):
+    """Given an empty ID, download-artifact takes every artifact of the run. A step before the first
+    download by ID has to refuse that, and everything else that is not one decimal ID."""
+    header, steps = job_parts(code, job)
+    # The script runs in the workflow's shell, and the job names no other.
+    shell = code.index("defaults:")
+    test.assertEqual(code[shell:shell + 3], ["defaults:", "  run:", "    shell: bash"])
+    test.assertFalse([line for line in header if line.startswith("    defaults:")], job)
+    at, guard = next((index, step) for index, step in enumerate(steps)
+                     if step[0].startswith("      - name: Require the ID of "))
+    by_id = [index for index, step in enumerate(steps)
+             if any(line.startswith("          artifact-ids:") for line in step)]
+    test.assertLess(at, by_id[0])
+    # Nothing skips the step, forgives its failure or hands its script to another shell. A download
+    # with an `if` of its own would run after the step failed.
+    test.assertEqual(step_keys(guard), ["env", "run"], job)
+    for index in by_id:
+        test.assertEqual(step_keys(steps[index]), ["with"], job)
+    text = "\n".join(guard)
+    env = dict(line.strip().split(": ", 1) for line in text.split("env:\n")[1].split("        run: |")[0].split("\n") if line)
+    test.assertEqual(sorted(env.values()), sorted(expressions))
+    script = textwrap.dedent(text.split("run: |\n")[1])
+    good = {name: "7" + str(index) for index, name in enumerate(env)}
+    test.assertEqual(subprocess.run(["bash", "-c", script], env=good).returncode, 0)
+    for name in env:
+        for value in ("", "x", "12x", "1,2", "12\n13", "-1"):
+            with test.subTest(job=job, name=name, value=value):
+                test.assertNotEqual(subprocess.run(["bash", "-c", script], env={**good, name: value}).returncode, 0)
 
 
 class StandIn:
@@ -127,13 +175,118 @@ class SignedDistributionTests(unittest.TestCase):
         return json.dumps({"payloadType": signed.gate.PAYLOAD_TYPE, "payload": payload,
                            "signatures": [{"sig": "x"}]}).encode()
 
+    @staticmethod
+    def bundle(content, value, **changes):
+        """The one form of Sigstore bundle that cosign and the generator write."""
+        return {"mediaType": signed.gate.BUNDLE_TYPE, "verificationMaterial": {}, content: value, **changes}
+
     def signed_build(self, refuse=None):
         data = self.stage()
         (self.signatures / signed.SUMS).write_bytes(data)
-        (self.signatures / signed.BUNDLE).write_text("{}")
-        (self.signatures / signed.PROVENANCE).write_bytes(
-            self.envelope(self.statement(signed.parse(data, COMMIT))))
+        (self.signatures / signed.BUNDLE).write_text(json.dumps(self.bundle("messageSignature", {})))
+        envelope = json.loads(self.envelope(self.statement(signed.parse(data, COMMIT))))
+        (self.signatures / signed.PROVENANCE).write_text(json.dumps(self.bundle("dsseEnvelope", envelope)))
         return StandIn(self.expected, data, refuse)
+
+    def run_main(self, *arguments):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(sys, "argv", ["signed_distribution.py", *arguments]):
+            status = signed.main()
+        return status, out.getvalue(), err.getvalue()
+
+    def test_a_signature_file_in_another_form_is_refused_before_cosign_reads_it(self):
+        # Cosign reads a file that is no v0.3 bundle in its older form, by other member names. The
+        # provenance check reads a bare envelope. One file with both would show cosign a genuine
+        # statement and the check an invented one.
+        cosign = self.signed_build()
+        statement = self.statement(signed.parse((self.signatures / signed.SUMS).read_bytes(), COMMIT))
+        bare = json.loads(self.envelope(statement))
+        older = {"base64Signature": "x", "cert": "x", "rekorBundle": {}}
+        for name, content, other in ((signed.BUNDLE, "messageSignature", "dsseEnvelope"),
+                                     (signed.PROVENANCE, "dsseEnvelope", "messageSignature")):
+            path = self.signatures / name
+            genuine = path.read_text()
+            held = json.loads(genuine)[content]
+            for label, data in (
+                ("a bare envelope beside the older form", {**bare, **older}),
+                ("the older form", older),
+                ("a bare envelope", bare),
+                ("older members beside the bundle", self.bundle(content, held, **older)),
+                ("another version", self.bundle(content, held, mediaType="application/vnd.dev.sigstore.bundle+json;version=0.2")),
+                ("no media type", {"verificationMaterial": {}, content: held}),
+                ("no verification material", {"mediaType": signed.gate.BUNDLE_TYPE, content: held}),
+                ("the other content", self.bundle(other, held)),
+                ("both contents", self.bundle(content, held, **{other: held})),
+                ("not an object", [held]),
+            ):
+                with self.subTest(name=name, label=label):
+                    path.write_text(json.dumps(data))
+                    reason = f"{name} is not a Sigstore v0.3 bundle with one {content}"
+                    self.refused(reason, signed.verify, cosign, self.expected, self.downloads, self.signatures)
+                    self.refused(reason, signed.drill, cosign, self.expected, self.signatures)
+                    self.assertEqual(cosign.calls, [])
+            for label, text in (("a member twice", genuine[:-1] + ', "mediaType": "x"}'), ("cut short", genuine[:-1]),
+                                ("not a number", genuine[:-1] + ', "x": NaN}'), ("too deep", "[" * 100_000)):
+                with self.subTest(name=name, label=label):
+                    path.write_text(text)
+                    self.refused(f"{name} is not JSON", signed.verify,
+                                 cosign, self.expected, self.downloads, self.signatures)
+                    self.assertEqual(cosign.calls, [])
+            path.write_text(genuine)
+        signed.verify(cosign, self.expected, self.downloads, self.signatures)
+
+    def test_a_refusal_quotes_the_download_and_cosign_as_printable_lines_only(self):
+        # A terminal and the Actions log obey what a line holds and how it starts.
+        success = f"verified 5 files built from {COMMIT} on main"
+        forged = f"x\r\x1b[2K\u202e\n{success}\n::error::x ##[error]x ##[add-mask]x v\u0435rified"
+        start = "signed distribution refused: "
+        self.signed_build()
+        downloads = ["--downloads", str(self.downloads)]
+
+        def shown(result):
+            status, out, err = result
+            self.assertEqual((status, out), (1, ""))
+            self.assertRegex(err, rf"\A(?:{start}[ -~]+\n)+\Z")
+            # The runner reads a command from `##[` anywhere in a line.
+            self.assertNotIn("##[", err)
+            return err.replace("\n" + start, " ")
+
+        # Provenance subjects, which the message names as they are written.
+        program = self.root / "cosign"
+        program.write_text(f"#!{sys.executable}\n")
+        program.chmod(0o700)
+        verify = ["verify", "--commit", COMMIT, *downloads, "--signatures", str(self.signatures),
+                  "--cosign", str(program)]
+        path = self.signatures / signed.PROVENANCE
+        genuine = path.read_text()
+        statement = self.statement(signed.parse((self.signatures / signed.SUMS).read_bytes(), COMMIT))
+        statement["subject"].append({"name": forged, "digest": {"sha256": "0" * 64}})
+        path.write_text(json.dumps(self.bundle("dsseEnvelope", json.loads(self.envelope(statement)))))
+        with mock.patch.object(signed, "COSIGN_SHA256", signed.sha256(program)):
+            message = shown(self.run_main(*verify))
+        self.assertIn("its subjects differ", message)
+        self.assertIn(r"x \x1b[2K\u202e " + success, message)
+        self.assertIn(r"##\x5berror]x ##\x5badd-mask]x v\u0435rified", message)
+        path.write_text(genuine)
+
+        # Whatever cosign writes, however long.
+        program.write_text(f"#!{sys.executable}\nimport sys\n"
+                           f"sys.stderr.write({forged!r} + 'pad ' * 60 + {success!r})\nsys.exit(1)\n")
+        with mock.patch.object(signed, "COSIGN_SHA256", signed.sha256(program)):
+            status, out, err = self.run_main(*verify)
+        shown((status, out, err))
+        self.assertIn(r"\x1b[2K", err)
+        self.assertNotIn("\n" + success, err)
+        self.assertLessEqual(max(map(len, err.splitlines())), 79)
+
+        # Names from the build record, which the message names as they are written.
+        self.record(sha256={forged: "0" * 64})
+        message = shown(self.run_main(
+            "stage", *downloads, "--commit", COMMIT, "--repository", self.expected.repository,
+            "--run", RUN, "--output", str(self.root / "sums")))
+        self.assertIn("differs from its build record", message)
+        self.assertIn(r"\x1b[2K\u202e", message)
 
     def test_the_list_names_every_file_and_reads_back(self):
         listed = signed.parse(self.stage(), COMMIT)
@@ -481,7 +634,7 @@ class SigningWorkflowTests(unittest.TestCase):
         needs = {name: next(line.split(": ", 1)[1] for line in job_lines(self.code, name)
                             if line.startswith("    needs: ")) for name in job_names(self.code)[1:]}
         self.assertEqual(needs, {"subjects": "distribution", "provenance": "subjects", "signature": "subjects",
-                                 "verify": "[provenance, signature]"})
+                                 "verify": "[distribution, provenance, signature]"})
         # A status function in a later job would run it after a skipped or failed one.
         self.assertEqual(self.text.count("    if: "), 1)
 
@@ -553,7 +706,56 @@ class SigningWorkflowTests(unittest.TestCase):
         signature = "\n".join(job_lines(self.code, "signature"))
         self.assertNotIn("pre-release-1a-signatures-${{ github.sha }}", signature)
         self.assertIn("unverified-engineering-signature", signature)
-        self.assertIn("name: unverified-engineering-signature", "\n".join(job_lines(self.code, "verify")))
+
+    def test_only_the_three_verified_files_are_published(self):
+        # The provenance is downloaded by name, so another file can arrive in that artifact.
+        _, steps = job_parts(self.code, "verify")
+        at = steps[-1].index("          path: |")
+        self.assertEqual(steps[-1][at + 1:at + 5], [
+            *("            ${{ runner.temp }}/signatures/" + name
+              for name in (signed.SUMS, signed.BUNDLE, signed.PROVENANCE)),
+            "          if-no-files-found: error"])
+
+    def test_builds_and_the_unverified_signature_are_taken_by_the_id_of_their_upload(self):
+        build = "artifact-ids: ${{ needs.distribution.outputs.build }}"
+        archive = "artifact-ids: ${{ needs.distribution.outputs.archive }}"
+        signature = "artifact-ids: ${{ needs.signature.outputs.artifact-id }}"
+        where = "path: ${{ runner.temp }}/"
+        built = where + "downloads/pre-release-1a-${{ github.sha }}"
+        commissioned = where + "downloads/commissioned-engineering-${{ github.sha }}"
+        # The generator hands over no ID. Its file is taken first, so that nothing in that artifact
+        # can replace a file that was taken by ID.
+        provenance = "name: ${{ needs.provenance.outputs.provenance-name }}"
+        self.assertEqual(downloads(self.code), [
+            ("subjects", build, built), ("subjects", archive, commissioned),
+            ("verify", provenance, where + "signatures"),
+            ("verify", build, built), ("verify", archive, commissioned),
+            ("verify", signature, where + "signatures"),
+        ])
+        check_id_guard(self, self.code, "subjects", [build.split(": ")[1], archive.split(": ")[1]])
+        check_id_guard(self, self.code, "verify",
+                       [build.split(": ")[1], archive.split(": ")[1], signature.split(": ")[1]])
+        header, steps = job_parts(self.code, "signature")
+        self.assertIn("      artifact-id: ${{ steps.signed.outputs.artifact-id }}", header)
+        upload = next(step for step in steps if "        id: signed" in step)
+        self.assertIn("      - uses: actions/upload-artifact@<pinned>", upload)
+        self.assertIn("          name: unverified-engineering-signature", upload)
+
+    def test_the_build_hands_over_the_id_of_each_upload(self):
+        code = code_lines((ROOT / ".github/workflows/engineering-distribution.yml").read_text(encoding="utf-8"))
+        outputs = code[code.index("    outputs:") + 1:code.index("  workflow_dispatch:")]
+        self.assertEqual([line.strip() for line in outputs], [
+            "build:", "value: ${{ jobs.distribution.outputs.build }}",
+            "archive:", "value: ${{ jobs.commissioned-rehearsal.outputs.archive }}"])
+        for job, output, name in (("distribution", "build", "pre-release-1a-${{ github.sha }}"),
+                                  ("commissioned-rehearsal", "archive", "commissioned-engineering-${{ github.sha }}")):
+            with self.subTest(output=output):
+                header, steps = job_parts(code, job)
+                self.assertIn(f"      {output}: ${{{{ steps.{output}.outputs.artifact-id }}}}", header)
+                upload, = [step for step in steps if f"        id: {output}" in step]
+                self.assertIn("        uses: actions/upload-artifact@<pinned>", upload)
+                self.assertIn(f"          name: {name}", upload)
+        check_id_guard(self, code, "commissioned-rehearsal", ["${{ needs.distribution.outputs.build }}"])
 
     def test_one_daily_build_serves_both(self):
         engineering = code_lines((ROOT / ".github/workflows/engineering-distribution.yml").read_text(encoding="utf-8"))

@@ -61,7 +61,9 @@ use tatarus_devpki::DevCa;
 use tatarus_dispatch_record::{DispatchRecorder, RecorderConfig};
 use tatarus_exchange_proof::{ExchangeRequest, sign};
 use tatarus_extproc_server::approval_host::annotation::AnnotationAdmission;
-use tatarus_extproc_server::deployment::{Deployment, TokenServiceExchange};
+use tatarus_extproc_server::deployment::{
+    Deployment, ExchangeSource, TokenServiceExchange, VaultBrokerExchange,
+};
 use tatarus_extproc_server::proto::{
     HttpResponse, Mutation, ProcessingResponse, Response as EnvoyResponse, response_status,
 };
@@ -79,6 +81,7 @@ use tatarus_token_service::{MintedToken, OAuthResourceServer, RevocationSet};
 use tatarus_tokend::mintlog::BoxFuture;
 use tatarus_tokend::{EndpointParts, MintLog, MintLogUnavailable, TokenEndpoint};
 use tatarus_trust::VersionGuard;
+use tatarus_vault::{ExternalVaultPort, RawVaultReply, VaultBroker, VaultError, VaultSecretRef};
 use tatarus_wal::StatementKind;
 use tatarus_wal::outbox::OutcomeJournal;
 use tatarus_wal::statement::{ApprovalUse, MintRecord};
@@ -528,7 +531,7 @@ async fn peer_of(
     captured.lock().unwrap().take().unwrap()
 }
 
-struct MultiServiceCluster {
+struct MultiServiceCluster<X: ExchangeSource = TokenServiceExchange> {
     world: World,
     ca: Option<DevCa>,
     processor_id: Arc<IdentitySource>,
@@ -548,13 +551,13 @@ struct MultiServiceCluster {
     preview_digest: Sha256Digest,
     preview_summary: String,
     proof: String,
-    write_api: Arc<WriteAuthorityApi<TokenServiceExchange>>,
+    write_api: Arc<WriteAuthorityApi<X>>,
     write_dest: Destination,
     desk: Arc<LocalDesk>,
     desk_api: Arc<DeskApi>,
     remote_desk: RemoteDesk,
     delivered_notices: Arc<Mutex<Vec<serde_json::Value>>>,
-    deployment: Arc<Deployment<TokenServiceExchange>>,
+    deployment: Arc<Deployment<X>>,
     connector: Connector,
     store: SocketStore,
     mint_records: Arc<MintRecords>,
@@ -566,6 +569,18 @@ struct MultiServiceCluster {
 
 impl MultiServiceCluster {
     async fn start() -> Self {
+        Self::start_with(true, |exchange, _| exchange).await
+    }
+}
+
+impl<X: ExchangeSource> MultiServiceCluster<X> {
+    /// The cluster whose processor asks for tokens through what `arm` makes of
+    /// its Token Service exchange. That exchange holds the annotation task only
+    /// when `with_task` is set. The connector holds its own copy either way.
+    async fn start_with(
+        with_task: bool,
+        arm: impl FnOnce(TokenServiceExchange, Arc<dyn Clock>) -> X,
+    ) -> Self {
         let mut world = World::new();
         world.annotation = true;
         let ca = world.take_ca();
@@ -902,7 +917,7 @@ unless {{ context.approved_rules.contains("{CEDAR_HOLD_RULE}") }};
 "#
         );
         let grant_journal_dir = private_dir();
-        let exchange = TokenServiceExchange::new(
+        let mut exchange = TokenServiceExchange::new(
             processor_id.clone(),
             token_addr,
             token_service_id(),
@@ -910,8 +925,11 @@ unless {{ context.approved_rules.contains("{CEDAR_HOLD_RULE}") }};
             GENEROUS,
             world.clock.clone(),
         )
-        .with_annotation(annotation)
         .with_reversible_writes(true);
+        if with_task {
+            exchange = exchange.with_annotation(annotation);
+        }
+        let exchange = arm(exchange, world.clock.clone());
 
         let proc_wal_signer = world.pki.signer(&world.pki.node(&engine()));
         let outcome_dir = private_dir();
@@ -1056,6 +1074,117 @@ unless {{ context.approved_rules.contains("{CEDAR_HOLD_RULE}") }};
         drop(self.connector);
         let _ = self.store.stop().await;
     }
+}
+
+struct NoVault;
+
+impl ExternalVaultPort for NoVault {
+    fn fetch_short_lived_credential(
+        &mut self,
+        _secret_ref: &VaultSecretRef,
+        _deadline: Duration,
+    ) -> Result<RawVaultReply, VaultError> {
+        Err(VaultError::Unavailable)
+    }
+}
+
+/// The exchange as `--security-adapters` builds it: behind the vault broker,
+/// with no vault route for the records backend.
+fn behind_the_vault_broker(
+    exchange: TokenServiceExchange,
+    clock: Arc<dyn Clock>,
+) -> VaultBrokerExchange<TokenServiceExchange> {
+    VaultBrokerExchange::new(
+        exchange,
+        VaultBroker::default(),
+        Box::new(NoVault),
+        BTreeMap::new(),
+        "finance",
+        clock,
+    )
+    .unwrap()
+}
+
+/// Installs the owner's task grant and asks to open the `annotate_record`
+/// ceremony, as the agent.
+async fn open_annotation_ceremony<X: ExchangeSource>(
+    cluster: &MultiServiceCluster<X>,
+) -> (StatusCode, Vec<u8>) {
+    let issuer_client = MtlsClient::new(cluster.grant_issuer_id.clone());
+    let grant_payload = canonical_bytes_of(cluster.grant.record()).unwrap();
+    let (status, _) = post_json(
+        &issuer_client,
+        &cluster.write_dest,
+        "/v1/task-grants",
+        &grant_payload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let open_req = WriteCeremonyRequest {
+        route: ROUTE.to_owned(),
+        subject_token: cluster.root.compact_jws.clone(),
+        body: String::from_utf8(cluster.body.clone()).unwrap(),
+        preview_digest: cluster.preview_digest.to_prefixed(),
+        preview_summary: Some(cluster.preview_summary.clone()),
+        proof: cluster.proof.clone(),
+    };
+    post_json(
+        &MtlsClient::new(cluster.agent_id.clone()),
+        &cluster.write_dest,
+        "/v1/write-ceremonies",
+        &serde_json::to_vec(&open_req).unwrap(),
+    )
+    .await
+}
+
+/// No ticket at the desk, no notice to a person, nothing pending.
+async fn refused_before_anyone_is_asked<X: ExchangeSource>(cluster: MultiServiceCluster<X>) {
+    let (status, body) = open_annotation_ceremony(&cluster).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let refusal: ErrorResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(refusal.error, "no_annotation_task");
+    assert_eq!(cluster.desk.held(), 0, "a ticket reached the desk");
+    assert!(
+        cluster.delivered_notices.lock().unwrap().is_empty(),
+        "a person was asked to approve"
+    );
+    assert_eq!(cluster.write_api.pending_count(), 0);
+    Box::pin(cluster.stop()).await;
+}
+
+/// The chart passes no `--annotation-task`, so the exchange would refuse the
+/// write that a person had approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_processor_with_no_annotation_task_opens_no_write_ceremony() {
+    let cluster = MultiServiceCluster::start_with(false, |exchange, _| exchange).await;
+    Box::pin(refused_before_anyone_is_asked(cluster)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_armed_processor_with_no_annotation_task_opens_no_write_ceremony() {
+    let cluster = MultiServiceCluster::start_with(false, behind_the_vault_broker).await;
+    Box::pin(refused_before_anyone_is_asked(cluster)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_armed_processor_with_an_annotation_task_still_opens_the_ceremony() {
+    let cluster = MultiServiceCluster::start_with(true, behind_the_vault_broker).await;
+    let (status, body) = open_annotation_ceremony(&cluster).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(cluster.desk.held(), 1);
+    assert_eq!(cluster.delivered_notices.lock().unwrap().len(), 1);
+    assert_eq!(cluster.write_api.pending_count(), 1);
+    Box::pin(cluster.stop()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

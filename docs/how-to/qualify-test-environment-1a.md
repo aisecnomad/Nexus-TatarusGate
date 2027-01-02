@@ -139,7 +139,8 @@ original arrival intact. Treat unavailable history as inconclusive. To detect
 offline truncation across restarts, retain a trusted head separately.
 Keep that receipt separate from deployed claim captures. The commissioned
 read service stays read-only. A formal annotation requires the chart route,
-the human ceremony and the independent observations below.
+the human ceremony and the independent observations below. The chart cannot
+complete that write today ([known limit QL-19](../kernel/known-limits.md#release-artifacts-and-qualification)).
 
 ## Ordered steps
 

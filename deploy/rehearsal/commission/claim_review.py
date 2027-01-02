@@ -79,7 +79,8 @@ def _prepare(proofs, pending, candidate, deployment, claim, observations, eviden
     index = {"schema": "tatarus.release-evidence.v1", "claim": claim, "result": result,
              "capture_sha256": capture_pin}
     index_pin = _write(pending / claim, index)
-    checked = checker.collect(pending, candidate, deployment, selected=(claim,), qualification=PROFILE)
+    # A claim that joins others is refused here, because only its own index is staged.
+    checked = checker.collect(pending, candidate, deployment, selected=checker.joined(claim), qualification=PROFILE)
     checker.require(checked["profile"] == PROFILE and checked["release_authorized"] is False
                     and checked["reports_sha256"] == {claim: index_pin}, REFUSED)
     # Publish the exact validated JSON even if the caller reuses its mutable
@@ -135,7 +136,8 @@ def recheck_capture(proofs, candidate, deployment, claim, observations, capture_
             index = {"schema": "tatarus.release-evidence.v1", "claim": claim, "result": result,
                      "capture_sha256": capture_pin}
             _write(pending / claim, index)
-            checked = checker.collect(pending, candidate, deployment, selected=(claim,), qualification=PROFILE)
+            checked = checker.collect(pending, candidate, deployment, selected=checker.joined(claim),
+                                      qualification=PROFILE)
             checker.require(checked["release_authorized"] is False and checked["profile"] == PROFILE, REFUSED)
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError,
             AttributeError, OverflowError, RecursionError):

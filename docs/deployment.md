@@ -1,6 +1,6 @@
 # Deployment, Operations & Availability
 
-> **Pre-Release 1a** targets stock Envoy on one cluster handling buffered MCP `tools/call` requests. The [release contract](release-contract.md) defines the deployment criteria. All three engineering builds are unsigned and unqualified. The `agentgateway` fork, sidecar, middleware, hooks and global revocation tier remain experimental. See [Kernel Status](kernel/status.md) and [Deviations](kernel/deviations.md).
+> **Pre-Release 1a** targets stock Envoy on one cluster handling buffered MCP `tools/call` requests. The [release contract](release-contract.md) defines the deployment criteria. All three engineering builds are unqualified. They are unsigned unless a signing workflow signed them ([check a signature](how-to/verify-pre-release-1a.md)). The `agentgateway` fork, sidecar, middleware, hooks and global revocation tier remain experimental. See [Kernel Status](kernel/status.md) and [Deviations](kernel/deviations.md).
 
 | Build | Installation and operating guide |
 | --- | --- |

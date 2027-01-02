@@ -455,12 +455,10 @@ impl Connector {
                 match self.backend.read_attributed(&record_id, &attribution).await {
                     Ok(record) => tool_result(&id, &record, false),
                     Err(error) => {
-                        if matches!(
-                            error,
-                            BackendError::Unavailable
-                                | BackendError::Refused
-                                | BackendError::Malformed
-                        ) {
+                        // Nothing was read, so the credential may be used
+                        // again. After any other failure the call had been
+                        // sent, and a second one could be a second read.
+                        if matches!(error, BackendError::Unavailable | BackendError::Refused) {
                             self.authorizer.unspend_if(&authorized, || {});
                         }
                         backend_failure(&id, error, authorized.operation)
@@ -663,6 +661,12 @@ fn backend_failure(id: &RequestId, error: BackendError, operation: OperationId) 
         BackendError::Full => tool_error(id, "record_full"),
         BackendError::StalePreview => tool_error(id, "stale_preview"),
         BackendError::Expired => refusal_reply(Some(id), &AuthFailure::InvalidToken.refusal()),
+        // The store remembers what this process does not: an earlier or a
+        // second connector used the credential.
+        BackendError::Spent => {
+            tracing::warn!(%operation, "the record store has already taken this operation");
+            refusal_reply(Some(id), &AuthFailure::InvalidToken.refusal())
+        }
         // Everything else is the deployment's. The caller is told to retry,
         // or that the fate of its write is unknown; nothing more.
         BackendError::Refused | BackendError::Malformed | BackendError::Unavailable => {

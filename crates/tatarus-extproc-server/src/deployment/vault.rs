@@ -148,6 +148,10 @@ impl<X: ExchangeSource> ExchangeSource for VaultBrokerExchange<X> {
         Some(Arc::clone(&self.releases))
     }
 
+    fn carries_annotation_task(&self) -> bool {
+        self.fallback.carries_annotation_task()
+    }
+
     fn check_registry(&self, registry: &Registry) -> Result<(), BackendName> {
         for backend in self.routes.keys() {
             let Some(entry) = registry.backend_by_name(backend) else {

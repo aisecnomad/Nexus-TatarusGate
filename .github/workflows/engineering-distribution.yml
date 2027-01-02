@@ -1,8 +1,9 @@
 name: Pre-Release 1a engineering distribution
 
-# These are unsigned engineering artifacts, never a protected release. The
-# qualified distribution and SLSA workflows retain their independent gates.
-# pre-release-1a-signatures.yml runs this build every day and signs its output.
+# These are engineering artifacts, never a protected release. The qualified
+# distribution and SLSA workflows retain their independent gates. This workflow
+# signs nothing: pre-release-1a-signatures.yml runs it every day and signs its
+# output, and test-environment-prerelease-signatures.yml does so on request.
 # Both jobs run inside this workflow so Verified CI gates the per-service build,
 # unified distroless build, dual-image Trivy scan gate, composite Helm chart,
 # and live three-node Calico isolation + commissioned-read rehearsal.
@@ -20,6 +21,12 @@ on:
       sample_minutes:
         type: string
         default: '0'
+    # A caller takes these two uploads by ID, so that no other upload of the same name takes their place.
+    outputs:
+      build:
+        value: ${{ jobs.distribution.outputs.build }}
+      archive:
+        value: ${{ jobs.commissioned-rehearsal.outputs.archive }}
   workflow_dispatch:
 
 permissions:
@@ -34,6 +41,8 @@ jobs:
     name: Build and verify Linux amd64 distribution
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    outputs:
+      build: ${{ steps.build.outputs.artifact-id }}
     env:
       CARGO_INCREMENTAL: '0'
       PYTHONDONTWRITEBYTECODE: '1'
@@ -201,6 +210,7 @@ jobs:
           ARTIFACT_ROOT: ${{ runner.temp }}
         run: '"$RUNNER_TEMP/distribution-python/bin/python" -B tools/ci/engineering_build_record.py'
       - name: Retain the complete engineering distribution
+        id: build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pre-release-1a-${{ github.sha }}
@@ -234,6 +244,8 @@ jobs:
     needs: distribution
     runs-on: ubuntu-24.04
     timeout-minutes: 240
+    outputs:
+      archive: ${{ steps.archive.outputs.artifact-id }}
     env:
       CARGO_INCREMENTAL: '0'
       PYTHONDONTWRITEBYTECODE: '1'
@@ -280,9 +292,16 @@ jobs:
           docker buildx inspect --bootstrap
           status=$(docker info --format '{{json .DriverStatus}}')
           [[ $status != *io.containerd.snapshotter.v1* ]]
+      # Given an empty ID, the download takes every artifact of the run.
+      - name: Require the ID of the per-service upload
+        env:
+          BUILD: ${{ needs.distribution.outputs.build }}
+        run: |
+          set -euo pipefail
+          [[ $BUILD =~ ^[0-9]+$ ]]
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: pre-release-1a-${{ github.sha }}
+          artifact-ids: ${{ needs.distribution.outputs.build }}
           path: ${{ runner.temp }}/per-service
       - name: Build and verify the unified distroless distribution
         env:
@@ -499,6 +518,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Retain commissioned engineering distribution, scan summary, and public receipts
+        id: archive
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
