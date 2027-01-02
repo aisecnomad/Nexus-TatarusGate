@@ -50,8 +50,10 @@ until the first stable release.
   planned. The problem statement, control plane design, platform comparison,
   design diagrams and proposed editions moved to `docs/background.md`.
 - If `tatarusctl reconcile-wal` refuses an event of the receipt stream, the
-  error names its position and, where the event states them, the node and the
-  sequence number that it claims. What is refused is unchanged.
+  error names its position, and the node and the sequence number that it
+  claims, each where the event states it in a valid form. A stream refused as
+  a whole, for example for a duplicate member name, says so and names no
+  event. What is refused is unchanged.
 
 ### Added
 - The Helm chart supports automatic signing certificate refresh. Set

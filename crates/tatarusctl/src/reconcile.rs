@@ -21,9 +21,9 @@ use tatarus_audit_ledger::{
     AuditAlert, AuditAlertKind, AuditLedger, NodeInstanceId, ReceiptEnvelopePayload, SignedReceipt,
     reconcile_replica_union,
 };
-use tatarus_canon::{Limits, Value, canonical_bytes_of, from_value, parse_as};
+use tatarus_canon::{Limits, Value, canonical_bytes_of, from_value, parse, parse_as};
 use tatarus_core::{
-    Clock, Jti, KeyCustody, OperationId, PodUid, Sha256Digest, SpiffeId, SystemClock, TicketId,
+    Clock, Jti, KeyCustody, OperationId, Sha256Digest, SpiffeId, SystemClock, TicketId,
 };
 use tatarus_crypto::dsse::Envelope;
 use tatarus_crypto::{
@@ -701,45 +701,59 @@ fn check_join_budget(
     Ok(())
 }
 
-/// The members of a node certificate and of a receipt payload that name an
-/// event in a refusal. They are read before any signature is checked, so the
-/// message says that the event claims them. Nothing else of the record is shown.
-#[derive(Deserialize)]
-struct ClaimedChain {
-    subject: SpiffeId,
-    pod_uid: Option<PodUid>,
+/// What the payload of a refused event states. It is read before any signature
+/// is checked, so the message says that the event claims it.
+fn claimed_payload(envelope: &Envelope) -> Option<Value> {
+    parse(&envelope.payload, &Limits::DEFAULT).ok()
 }
 
-#[derive(Deserialize)]
-struct ClaimedReceipt {
-    body: ClaimedBody,
-}
-
-#[derive(Deserialize)]
-struct ClaimedBody {
-    node_id: SpiffeId,
-    pod_uid: Option<PodUid>,
-    seq: u64,
-}
-
-fn claimed<T: serde::de::DeserializeOwned>(envelope: &Envelope) -> Option<T> {
-    parse_as(&envelope.payload, &Limits::DEFAULT).ok()
+/// The node that `object` states under `name`. Only IDs in their valid form are
+/// returned, so a message can show them.
+fn claimed_node(object: &Value, name: &str) -> Option<NodeInstanceId> {
+    let node_id = from_value::<SpiffeId>(object.get(name)?).ok()?;
+    let pod = object.get("pod_uid").and_then(|v| from_value(v).ok());
+    Some(NodeInstanceId::new(node_id, pod))
 }
 
 /// `position` counts the events of the stream from 1.
 fn refused_chain(position: usize, chain: &NodeChain) -> String {
-    let claim = claimed::<ClaimedChain>(&chain.node_certificate).map_or_else(String::new, |c| {
-        format!(" claiming {}", NodeInstanceId::new(c.subject, c.pod_uid))
-    });
+    let claim = claimed_payload(&chain.node_certificate)
+        .and_then(|payload| claimed_node(&payload, "subject"))
+        .map_or_else(String::new, |node| format!(" claiming {node}"));
     format!("receipt stream event {position} (node chain{claim}) was refused")
 }
 
+/// The node and the sequence number are read each on its own, so that one that
+/// cannot be read does not hide the other.
 fn refused_receipt(position: usize, receipt: &SignedReceipt) -> String {
-    let claim = claimed::<ClaimedReceipt>(&receipt.envelope).map_or_else(String::new, |c| {
-        let node = NodeInstanceId::new(c.body.node_id, c.body.pod_uid);
-        format!(" claiming {node}, sequence {}", c.body.seq)
-    });
+    let payload = claimed_payload(&receipt.envelope);
+    let body = payload.as_ref().and_then(|payload| payload.get("body"));
+    let node = body
+        .and_then(|body| claimed_node(body, "node_id"))
+        .map(|node| node.to_string());
+    let sequence = body
+        .and_then(|body| body.get("seq")?.as_u64())
+        .map(|seq| format!("sequence {seq}"));
+    let claims = node.into_iter().chain(sequence).collect::<Vec<_>>();
+    let claim = if claims.is_empty() {
+        String::new()
+    } else {
+        format!(" claiming {}", claims.join(", "))
+    };
     format!("receipt stream event {position} (receipt{claim}) was refused")
+}
+
+/// Reads the stream as one strict JSON array, with the memory reserved for it.
+fn receipt_events(path: &Path, budget: &ScanBudget) -> Result<(Vec<Value>, usize)> {
+    if let Some(plan) = budget.capacity {
+        return plan.receipts(path);
+    }
+    let events: Vec<Value> = parse_as(&read(path, budget.stream.max_bytes)?, &budget.stream)?;
+    ensure!(
+        events.len() <= budget.events,
+        "receipt stream exceeds event limit"
+    );
+    Ok((events, 0))
 }
 
 fn receipt_ledger(
@@ -749,18 +763,10 @@ fn receipt_ledger(
     now: tatarus_core::UnixMillis,
     budget: &ScanBudget,
 ) -> Result<(AuditLedger, ReceiptCounts, usize)> {
-    let (events, reserved): (Vec<Value>, _) = match budget.capacity {
-        Some(plan) => plan.receipts(path)?,
-        None => {
-            let events: Vec<Value> =
-                parse_as(&read(path, budget.stream.max_bytes)?, &budget.stream)?;
-            ensure!(
-                events.len() <= budget.events,
-                "receipt stream exceeds event limit"
-            );
-            (events, 0)
-        }
-    };
+    // The strict read takes the file as one text, so what it refuses is not
+    // traced to an event.
+    let (events, reserved) = receipt_events(path, budget)
+        .context("the receipt stream was refused as a whole, so no event is named")?;
     // Each event gets its type on its own, so that one that cannot be read is
     // named by its position.
     let events = (1_usize..)
@@ -1166,6 +1172,7 @@ mod tests {
     use clap::Parser;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
     use tatarus_audit_ledger::LedgerError;
+    use tatarus_canon::ParseAsError;
     use tatarus_core::UnixMillis;
     use tatarus_crypto::dsse;
     use tatarus_trust::payload_type;
@@ -1573,9 +1580,18 @@ mod tests {
         events: &[serde_json::Value],
         large: Option<u64>,
     ) -> Result<(AuditLedger, ReceiptCounts, usize)> {
+        load_text(fix, &serde_json::to_vec(events).unwrap(), large)
+    }
+
+    /// Like [`load`], for a file that `serde_json` would not write.
+    fn load_text(
+        fix: &Fixture,
+        text: &[u8],
+        large: Option<u64>,
+    ) -> Result<(AuditLedger, ReceiptCounts, usize)> {
         let dir = private_tempdir();
         let path = dir.path().join("receipts.json");
-        crate::write_new(&path, &serde_json::to_vec(events).unwrap()).unwrap();
+        crate::write_new(&path, text).unwrap();
         let budget = ScanBudget::new(10, 0, 1_000, large, None).unwrap();
         receipt_ledger(&path, fix.ledger_id.clone(), &fix.roots, fix.now, &budget)
     }
@@ -1652,6 +1668,108 @@ mod tests {
                 assert_eq!(error.to_string(), "receipt stream event 3 was refused");
                 let shown = format!("{error:#} {error:?}");
                 assert!(shown.contains("does not fit the type"), "no reason");
+                assert!(!shown.contains(HIDDEN), "record content is shown");
+            }
+        }
+    }
+
+    #[test]
+    fn each_claim_of_a_refused_receipt_event_is_read_on_its_own() {
+        const HIDDEN: &str = "hidden_record_content";
+        const NODE: &str = "spiffe://tatarus.example/ns/gateway/sa/processor";
+        let fix = fixture();
+        let register = serde_json::json!({"kind":"register","value":&fix.node_chain});
+        let (first, link) = signed_receipt(&fix, 1, None, 1);
+        let (second, _) = signed_receipt(&fix, 2, Some(link), 2);
+        let stream = |third: &SignedReceipt| {
+            [
+                register.clone(),
+                serde_json::json!({"kind":"receipt","value":&first}),
+                serde_json::json!({"kind":"receipt","value":third}),
+            ]
+        };
+        // The second receipt with one body member replaced, or removed, and
+        // signed again with the node's key.
+        let with = |name: &str, value: Option<serde_json::Value>| {
+            let mut payload: serde_json::Value =
+                serde_json::from_slice(&second.envelope.payload).unwrap();
+            let body = payload["body"].as_object_mut().unwrap();
+            match value {
+                Some(value) => body.insert(name.to_owned(), value),
+                None => body.remove(name),
+            };
+            SignedReceipt {
+                envelope: dsse::sign(
+                    payload_type::RECEIPT,
+                    &serde_json::to_vec(&payload).unwrap(),
+                    &[&fix.node_key],
+                )
+                .unwrap(),
+            }
+        };
+        let both = format!("{NODE}#pod-proc-0");
+        for (third, claim) in [
+            (
+                with("pod_uid", Some(HIDDEN.into())),
+                format!("{NODE}, sequence 2"),
+            ),
+            (with("seq", None), both.clone()),
+            (with("seq", Some("2".into())), both.clone()),
+            (with("seq", Some(HIDDEN.into())), both.clone()),
+            (
+                with("node_id", Some(HIDDEN.into())),
+                "sequence 2".to_owned(),
+            ),
+            (with("node_id", None), "sequence 2".to_owned()),
+        ] {
+            let error = load(&fix, &stream(&third), None).err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                format!("receipt stream event 3 (receipt claiming {claim}) was refused")
+            );
+            let shown = format!("{error:#} {error:?}");
+            assert!(!shown.contains(HIDDEN), "record content is shown");
+        }
+
+        // A node certificate with a pod that cannot be read still names the node.
+        let mut chain = fix.node_chain.clone();
+        let mut certificate: serde_json::Value =
+            serde_json::from_slice(&chain.node_certificate.payload).unwrap();
+        certificate["pod_uid"] = HIDDEN.into();
+        chain.node_certificate.payload = serde_json::to_vec(&certificate).unwrap();
+        let refused = serde_json::json!({"kind":"register","value":&chain});
+        let error = load(&fix, &[refused], None).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!("receipt stream event 1 (node chain claiming {NODE}) was refused")
+        );
+        let shown = format!("{error:#} {error:?}");
+        assert!(!shown.contains(HIDDEN), "record content is shown");
+    }
+
+    #[test]
+    fn a_receipt_stream_refused_as_a_whole_says_that_no_event_is_named() {
+        const HIDDEN: &str = "hidden_record_content";
+        const WHOLE: &str = "the receipt stream was refused as a whole, so no event is named";
+        let fix = fixture();
+        let register = serde_json::json!({"kind":"register","value":&fix.node_chain});
+        let stream = |second: &str| format!("[{register},{second}]").into_bytes();
+        let twice = format!(r#"{{"kind":"{HIDDEN}","kind":"{HIDDEN}","value":{{}}}}"#);
+        let deep = format!(
+            r#"{{"kind":"receipt","value":{}"{HIDDEN}"{}}}"#,
+            "[".repeat(40),
+            "]".repeat(40)
+        );
+        for large in [None, Some(1 << 20)] {
+            for (second, reason) in [
+                (&twice, "two members with the same name"),
+                (&deep, "nested more than 32 deep"),
+            ] {
+                let error = load_text(&fix, &stream(second), large).err().unwrap();
+                assert_eq!(error.to_string(), WHOLE);
+                assert!(error.downcast_ref::<ParseAsError>().is_some());
+                let shown = format!("{error:#} {error:?}");
+                assert!(shown.contains(reason), "the reason {reason} is missing");
                 assert!(!shown.contains(HIDDEN), "record content is shown");
             }
         }
