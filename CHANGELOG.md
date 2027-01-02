@@ -107,6 +107,13 @@ until the first stable release.
   ([register](docs/kernel/known-limits.md#release-artifacts-and-qualification)).
 
 ### Fixed
+- The floor check no longer accepts a new floor that drops, or moves, a
+  condition that denies by raising an error, such as a sum that overflows.
+  Before, two signers could publish it without an exception, and the new floor
+  permitted calls that the old one denied. A rule that can fail now needs the
+  same conditions in the new floor, or the exception. A rollback lists it in
+  its exceptions. No rule of the shipped floor can fail
+  ([policy guide](docs/policy-guide.md#publish-time-proofs-and-rollout-lifecycle)).
 - The gateway now accepts complete, single-page `tools/list` responses with
   `resultType`, `ttlMs`, `cacheScope` and `_meta` as defined by the 2026-07-28
   revision. Previously it rejected this response shape from the MCP Python SDK.
