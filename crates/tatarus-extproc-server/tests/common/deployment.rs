@@ -566,6 +566,7 @@ pub struct World {
     pub connector_address: String,
     pub inventory: Arc<dyn ToolInventory>,
     pub caller_limits: CallerLimits,
+    heartbeat_ms: std::sync::atomic::AtomicU64,
 }
 
 // The isolated policy and exchange tests have no listening connector.
@@ -720,6 +721,7 @@ impl World {
                 down: false,
                 asked: Arc::new(Mutex::new(Vec::new())),
             },
+            heartbeat_ms: std::sync::atomic::AtomicU64::new(now_ms),
         }
     }
 
@@ -1177,12 +1179,43 @@ impl World {
         ]
     }
 
+    fn advance_heartbeat_ms(&self, min_ms: u64) -> u64 {
+        let mut current = self.heartbeat_ms.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            let next = current.saturating_add(1).max(min_ms);
+            match self.heartbeat_ms.compare_exchange_weak(
+                current,
+                next,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Delivers a new signed heartbeat without moving `self.clock`, keeping
+    /// the test fixture fresh across slow CI/parallel setup.
+    pub fn refresh_heartbeat(&self) {
+        let stamp_ms = self.advance_heartbeat_ms(0);
+        let heartbeat = self.authority.lock().unwrap().heartbeat(stamp_ms).unwrap();
+        self.mint_view
+            .apply_heartbeat(&heartbeat, stamp_ms, Instant::now())
+            .unwrap();
+        self.replica
+            .lock()
+            .unwrap()
+            .apply_heartbeat(&heartbeat, stamp_ms, Instant::now())
+            .unwrap();
+    }
+
     /// Delivers a new signed heartbeat, as the revocation feed does. The
     /// replica ages in real time whatever this world's clock says, so a test
     /// that can run for seconds needs one before each call.
     pub fn renew_heartbeat(&self) {
         self.clock.advance(Duration::from_millis(1));
-        let now_ms = u64::try_from(self.clock.now().0).unwrap();
+        let now_ms = self.advance_heartbeat_ms(u64::try_from(self.clock.now().0).unwrap());
         let heartbeat = self.authority.lock().unwrap().heartbeat(now_ms).unwrap();
         self.mint_view
             .apply_heartbeat(&heartbeat, now_ms, Instant::now())
@@ -1203,7 +1236,8 @@ impl World {
         let mut replica = self.replica.lock().unwrap();
         replica.apply_entry(&record).unwrap();
         self.mint_view.apply_entry(&record).unwrap();
-        let now_ms = u64::try_from(self.now.0).unwrap().saturating_add(1_000);
+        let now_ms =
+            self.advance_heartbeat_ms(u64::try_from(self.now.0).unwrap().saturating_add(1_000));
         let heartbeat = authority.heartbeat(now_ms).unwrap();
         self.mint_view
             .apply_heartbeat(&heartbeat, now_ms, Instant::now())
