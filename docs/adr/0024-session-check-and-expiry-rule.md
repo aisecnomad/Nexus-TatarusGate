@@ -66,9 +66,10 @@ with the network and the signing key behind ports.
 
 5. **What the provider offers decides the rule.** Neither push nor
    introspection: every session is under the expiry rule. Push only: no
-   session is polled and these rules set no bound, as the specification
-   words it ("where the IdP offers neither"). A provider that is polled gets
-   rules 1 to 4.
+   session is polled, and the expiry rule still applies. A lost push cannot
+   renew a tree past the last access token the session presented at the edge.
+   Introspection, when the provider offers it, is what renews past that
+   token. A provider that is polled gets rules 1 to 4.
 
 6. **Client authentication is `private_key_jwt`.** The specification: "The
    Token Service authenticates to an IdP with its workload identity where the
@@ -93,9 +94,10 @@ with the network and the signing key behind ports.
   interval plus the timeout after the last such answer.
 - An outage of the provider's introspection endpoint bounds every session by
   its last edge token, never by nothing.
-- With push only, a lost event leaves a tree renewable until the tree's own
-  lifetime (eight hours at most). The specification chose this; known limit
-  S1 records it.
+- With push only, a lost event cannot renew a tree past the last access
+  token the session presented at the edge. The tree is not left renewable
+  for its own lifetime on that signal alone. Introspection is what extends
+  a tree past that token.
 - The edge token used is the last one presented, not the latest-expiring, as
   the specification words it.
 

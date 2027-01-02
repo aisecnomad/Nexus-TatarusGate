@@ -202,7 +202,8 @@ impl LiveVault {
              path \"transit/keys/finance\" { capabilities = [\"read\"] }\n\
              path \"database/creds/billing\" { capabilities = [\"read\"] }\n\
              path \"database/creds/globex\" { capabilities = [\"read\"] }\n\
-             path \"database/creds/nothing\" { capabilities = [\"read\"] }\n",
+             path \"database/creds/nothing\" { capabilities = [\"read\"] }\n\
+             path \"sys/leases/revoke\" { capabilities = [\"update\"] }\n",
         );
         if reports {
             policy.push_str("path \"database/creds/reports\" { capabilities = [\"read\"] }\n");
@@ -824,6 +825,51 @@ fn live_a_database_credential_ends_with_the_token_that_read_it() {
         started.elapsed()
     );
     assert!(!logs_in(&host, &port, &made[0], &reply.secret));
+}
+
+#[test]
+#[ignore = "needs TATARUS_VAULT_BIN, TATARUS_VAULT_POSTGRES_URL and psql"]
+fn live_gateway_policy_allows_revoking_an_undelivered_database_lease() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Advance the credential clock at handoff. AlreadyExpired is possible
+    // only after the adapter receives a valid, issued database credential.
+    // A short network timeout could pass without ever asking for a lease.
+    #[derive(Debug)]
+    struct ExpireAtHandoff(AtomicBool);
+    impl Clock for ExpireAtHandoff {
+        fn now(&self) -> UnixMillis {
+            if self.0.swap(true, Ordering::SeqCst) {
+                T0.plus(Duration::from_secs(600))
+            } else {
+                T0
+            }
+        }
+    }
+    let (url, _, _) = postgres();
+    let world = World::new();
+    let vault = LiveVault::start(&world);
+    vault.configure();
+    vault.configure_database(&url);
+    let before = vault_roles(&url);
+    let clock = Arc::new(ExpireAtHandoff(AtomicBool::new(false)));
+    let mut adapter = vault.adapter(&world, &gateway(), vec![billing()], clock);
+    adapter.probe(Duration::from_secs(5)).unwrap();
+    assert!(matches!(
+        adapter.fetch_short_lived_credential(&reference(), VAULT_DEADLINE),
+        Err(VaultError::NonCompliantCredential(
+            CredentialError::AlreadyExpired
+        ))
+    ));
+    // The worker must revoke that role with its own gateway token.
+    let settle_by = Instant::now() + Duration::from_secs(5);
+    while vault_roles(&url).iter().any(|role| !before.contains(role)) {
+        assert!(
+            Instant::now() < settle_by,
+            "undelivered lease survived past synchronous revoke budget"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// A real server for the broker conformance suite (`IDN-114`): the billing
