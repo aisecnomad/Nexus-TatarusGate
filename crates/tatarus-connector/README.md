@@ -77,7 +77,7 @@ refresh, deploy `--working-certificates` with the other trust files.
 
 ## Enable one approved annotation
 
-The deployed connector serves reads only unless `serve` receives `--annotation-task DIR`. Supply the same task to the gateway. The trusted directory contains `task.dsse` and three independently pinned public keys named `workflow.der`, `entitlement.der` and `sender.der`. See [task enrollment](../../docs/how-to/qualify-the-read-pilot.md#enroll-the-optional-annotation-task). The connector loads the task at startup. A trust reload does not replace or renew it.
+The deployed connector serves reads only unless `serve` receives `--annotation-task DIR`. Supply the same task to the gateway. The chart passes it to neither, so the write does not complete there ([known limit QL-19](../../docs/kernel/known-limits.md#release-artifacts-and-qualification)). The trusted directory contains `task.dsse` and three independently pinned public keys named `workflow.der`, `entitlement.der` and `sender.der`. See [task enrollment](../../docs/how-to/qualify-the-read-pilot.md#enroll-the-optional-annotation-task). The connector loads the task at startup. A trust reload does not replace or renew it.
 
 The task adds a restriction to the signed operation, approval and preview checks. The connector checks the record tenant, tool pin, subject, tree, actor, pod, gateway certificate, audience and request digest. It sends the earlier of the task and credential deadlines to the resource. A task alone cannot authorize a write. The [approval setup](../../docs/how-to/run-the-token-service.md#pilot-exchanges) requires a trusted host.
 

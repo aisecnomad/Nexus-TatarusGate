@@ -9,6 +9,10 @@ until the first stable release.
 ## [Unreleased]
 
 ### Changed
+- **Breaking Rust API change.** `ExchangeSource` in `tatarus-extproc-server`
+  has a new required method, `carries_annotation_task`. A source says whether
+  it holds the signed annotation task. A source that wraps another answers for
+  the one it wraps.
 - **Breaking:** a legacy-era `tools/call` through `tatarus-extproc-server`
   needs an `Mcp-Session-Id` that the gateway issued at `initialize`. A
   well-formed but unknown or expired identifier receives HTTP 404, and
@@ -149,6 +153,15 @@ until the first stable release.
 - The chart and the cluster record take `spiffeCsi.mountPath` only as a
   directory of its own under `/run/`. Before, a CSI driver could serve files
   over `/lib` or `/bin` in the gateway and in every service.
+- The processor's write authority no longer opens an approval ceremony for
+  `annotate_record` when it was started without `--annotation-task`, as on the
+  chart. Before, a person was asked to approve a write that the token exchange
+  then refused. It now answers 403 `no_annotation_task` and makes no ticket or
+  notice. `annotate_record` does not complete on the chart under any key
+  custody ([known limit QL-19](docs/kernel/known-limits.md#release-artifacts-and-qualification)).
+- `known_limits.py` refuses a row number used twice in one section of the known
+  limits. Before, two changes could each take the next free number, and a merge
+  that kept both rows passed.
 - The gateway now accepts complete, single-page `tools/list` responses with
   `resultType`, `ttlMs`, `cacheScope` and `_meta` as defined by the 2026-07-28
   revision. Previously it rejected this response shape from the MCP Python SDK.

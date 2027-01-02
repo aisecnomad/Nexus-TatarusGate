@@ -307,7 +307,10 @@ and point it at `tatarus-tokend`'s opt-in `approval_desk` listener (`APR-007`,
        Registry, live revocation replica, relationship gate, and Cedar
        `PolicyStore` without mutating budgets or counters, derives the holding
        rules and exact `policy_version`, and registers the ticket with
-       `tokend`'s hosted Approval Desk over pinned mTLS.
+       `tokend`'s hosted Approval Desk over pinned mTLS. A processor started
+       without `--annotation-task` refuses `annotate_record` here with 403
+       `no_annotation_task`, before any ticket or notice. The chart passes
+       no task ([known limit QL-19](../kernel/known-limits.md#release-artifacts-and-qualification)).
      - `POST /v1/write-ceremonies/{ticket_id}/commit` (same caller SPIFFE ID
        and pod UID): accepts an optional JSON body (`{"proof": "<fresh>"}`) so
        the caller can supply a fresh request-bound exchange proof after a human

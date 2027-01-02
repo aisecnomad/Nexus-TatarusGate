@@ -260,6 +260,10 @@ impl ExchangeSource for StubExchange {
     fn port(&self, _call: CallExchange<'_>) -> Self {
         self.clone()
     }
+
+    fn carries_annotation_task(&self) -> bool {
+        false
+    }
 }
 
 fn definition(name: &str) -> Value {

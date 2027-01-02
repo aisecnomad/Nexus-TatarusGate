@@ -100,7 +100,7 @@ The [control plane design](docs/background.md) covers models, tools, APIs, datab
 - **Deterministic policy.** A Cedar denial blocks the call. Optional advisors can restrict a permit.
 - **Planned content inspection.** Origin zones, spotlighting, classifiers and auditor models are outside the Release 1a request path. The gateway does not scan arguments or results for sensitive data or prompt injection.
 - **Audit evidence.** The gateway writes a signed intent before dispatch. Cross-protocol OpenTelemetry tracing is a design goal.
-- **Active intervention.** Signed revocations block subsequent calls. The standalone server accepts human approval in the [isolated pilot](docs/how-to/service-approval-ceremony.md) and exposes opt-in multi-pod `write-authority` / `approval-desk` ceremonies (`processor.writeAuthority`, unqualified for production until external IdP, notification, and HSM custody are qualified). Interrupting a running operation based on taint remains a design goal.
+- **Active intervention.** Signed revocations block subsequent calls. The standalone server accepts human approval in the [isolated pilot](docs/how-to/service-approval-ceremony.md) and exposes opt-in multi-pod `write-authority` / `approval-desk` ceremonies (`processor.writeAuthority`, unqualified for production until external IdP, notification, and HSM custody are qualified). `annotate_record` does not complete on the chart ([known limit QL-19](docs/kernel/known-limits.md#release-artifacts-and-qualification)). Interrupting a running operation based on taint remains a design goal.
 
 #### Why a vendor-neutral control plane
 
@@ -322,7 +322,7 @@ The [gateway regression index](docs/how-to/gateway-regressions.md) separates sto
 
 The [GitHub Actions workflow](https://github.com/aisecnomad/Nexus-TatarusGate/actions/workflows/test-environment-claims.yml) runs the [engineering suite](.github/workflows/engineering-claims.yml) and the cluster checks against the same commit. Its two reports separate local test results from observations on a three-node kind cluster. The cluster job verifies the installed images and commands, checks all ten evidence requirements and records any missing evidence.
 
-The cluster job checks policy enforcement (RC-2) and delegation (RC-3) on the same installation. It starts the processor’s write authority and the Token Service’s Approval Desk, then checks that the agent cannot issue a task grant or commit an unknown ticket. The test discards the approver’s private key at setup and the token catalog permits reads only. A successful write still needs human approval.
+The cluster job checks policy enforcement (RC-2) and delegation (RC-3) on the same installation. It starts the processor’s write authority and the Token Service’s Approval Desk, then checks that the agent cannot issue a task grant or commit an unknown ticket. The test discards the approver’s private key at setup and the token catalog permits reads only. A successful write still needs human approval, and the chart cannot complete `annotate_record` ([known limit QL-19](docs/kernel/known-limits.md#release-artifacts-and-qualification)).
 
 For one hour, the client repeats a read after each minute’s signed revocation acknowledgement. The report counts HTTP responses and successful reads while each WAL replica is paused and after it resumes. Measuring when dispatch stopped still requires independent gateway and backend timestamps. The [latency check](docs/how-to/measure-route-latency.md) requires a paired baseline and predeclared budgets.
 

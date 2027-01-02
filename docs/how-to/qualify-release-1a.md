@@ -286,6 +286,10 @@ Each named case below has `attempts` and `accepted`. Record a positive number
 of attempts. For a positive case every attempt must produce the expected event.
 For a negative case the event count must be zero.
 
+The chart cannot complete `annotate_record` today, so the cases below that need
+an approved annotation cannot be observed on it
+([known limit QL-19](../kernel/known-limits.md#release-artifacts-and-qualification)).
+
 * **RC-1** records backend handler arrivals. Positive cases are `connector_read`
   and `connector_annotation`. Negative cases are `workload`, `proxy`,
   `workload_with_credential` and `proxy_with_credential`. Use the independently
