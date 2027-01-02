@@ -4,7 +4,10 @@
 
 <img src="docs/images/hero-gate.jpg" alt="Nexus TatarusGate — MCP gateway for Envoy" width="100%"/>
 
-**A deterministic MCP gateway for tool calls routed through Envoy.**
+**Nexus TatarusGate is a security gateway for AI agents. It lets autonomous AI agents act autonomously like humans, while conducting high-impact actions, such as reading or writing to production databases and filesystems, or moving highly sensitive data or money.
+It sits between agents and everything they can reach: models, tools, other agents, and persistent memory. It decides each action with rules that run outside the model
+<img width="468" height="88" alt="image" src="https://github.com/user-attachments/assets/20b1c760-409b-4b40-8f6f-6605ba0e7b10" />
+.**
 
 [![Verified CI][verified-ci-badge]][verified-ci-url]
 [![SBOM][sbom-badge]][sbom-url]
@@ -14,8 +17,6 @@
 [![License: MIT][license-badge]][license-url]
 
 [The Why](#the-why) · [The What](#the-what) · [Current gateway](#what-it-does-today) · [Quick Start](#quick-start) · [Architecture](#architecture-at-a-glance) · [Security Model](docs/security-model.md) · [Policy Guide](docs/policy-guide.md) · [Contributing](CONTRIBUTING.md)
-
-**[Pre-Release 1a.2](https://github.com/aisecnomad/Nexus-TatarusGate/releases/tag/v0.1.0-pre.1a.2) is for evaluation.** Its [single-host run](https://github.com/aisecnomad/Nexus-TatarusGate/blob/80a0c89b7e4c24913c0906917cc8b6dcc4728345/docs/engineering-results/fa96832-local.md) passed **10 of 10** checks. The artifacts carry disposable test signatures. The git tags `v0.1.0-rc.1` and `v0.1.0` are [engineering source tags](SECURITY.md) only: they exercise the provenance workflow, carry no release assets and no stability promise, and are not Release 1a. [Release 1a](#release-1a) tracks [test-cluster qualification](docs/adr/0035-pre-release-1a-test-environment-qualification.md) (**0 of 10**) and [production qualification](docs/release-contract.md) (**0 of 10**) separately.
 
 </div>
 
