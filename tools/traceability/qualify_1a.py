@@ -248,6 +248,15 @@ def reconciliation(data):
     return ids
 
 
+# RC-9 reconciles the operations that RC-5 and RC-7 ran, so it is checked with both.
+JOINS = {"RC-9": ("RC-5", "RC-7")}
+
+
+def joined(claim):
+    """The claim, then the claims that it is checked with."""
+    return (claim, *JOINS.get(claim, ()))
+
+
 def require_receipt_adapters(claim, deployment):
     """Only the processor with armed security adapters can emit the receipts RC-9 joins."""
     if claim == "RC-9":
@@ -401,6 +410,11 @@ def collect(proofs, candidate, deployment, claims=None, *, series=False, selecte
     results, pins, computed = {}, {}, {}
     for claim in selected:
         require_receipt_adapters(claim, deployment)
+    for claim in selected:
+        # A claim that joins others says nothing without them.
+        require(set(joined(claim)) <= set(selected),
+                f"{claim} is checked together with {' and '.join(JOINS.get(claim, ()))}")
+    for claim in selected:
         try:
             results[claim], pins[claim], computed[claim] = inspect(
                 proofs, claim, candidate, expected.get(claim), series, qualification,
@@ -409,15 +423,16 @@ def collect(proofs, candidate, deployment, claims=None, *, series=False, selecte
             raise ValueError(f"{claim} observation check failed") from error
     if "RC-10" in computed:
         outages(computed["RC-10"], deployment.adapters)
-    if {"RC-5", "RC-7", "RC-9"} <= computed.keys():
+    if {"RC-5", "RC-7"} <= computed.keys():
         dispatch = computed["RC-5"]
         recovered = computed["RC-7"]["operation"]
-        joined = computed["RC-9"]
         require(recovered == dispatch["annotation"] or recovered not in dispatch["operations"],
                 "RC-7 recovery must exercise an annotation, not the RC-5 read")
-        require(set(dispatch["operations"]) | {recovered} == set(joined["operations"]),
+    if "RC-9" in computed:
+        reconciled = computed["RC-9"]
+        require(set(dispatch["operations"]) | {recovered} == set(reconciled["operations"]),
                 "RC-9 differs from the reviewed operations")
-        require({dispatch["annotation"], recovered} <= set(joined["approved"]),
+        require({dispatch["annotation"], recovered} <= set(reconciled["approved"]),
                 "RC-9 lacks approval for a reviewed annotation")
     return {"candidate": candidate, "cluster": cluster, "programs": deployment.programs, "results": results,
             "reports_sha256": pins, "measurements": computed, "profile": qualification,
@@ -431,7 +446,8 @@ def main(argv=None):
     parser.add_argument("--deployment", type=Path, required=True)
     parser.add_argument("--image-inventory", type=Path, required=True, help="distribution.json of the signed build")
     parser.add_argument("--proofs", type=Path, required=True)
-    parser.add_argument("--claim", choices=acceptance.RELEASE_1A)
+    parser.add_argument("--claim", action="append", choices=acceptance.RELEASE_1A,
+                        help="check only this claim; repeat it to check several together")
     parser.add_argument("--include-series", action="store_true")
     parser.add_argument("--profile", choices=profile.PROFILES, required=True)
     args = parser.parse_args(argv)
@@ -441,7 +457,7 @@ def main(argv=None):
         candidate = {"commit": args.commit, "environment": args.environment,
                      "deployment_sha256": deployment.sha256}
         report = collect(args.proofs, candidate, deployment, series=args.include_series,
-                         selected=(args.claim,) if args.claim else acceptance.RELEASE_1A,
+                         selected=tuple(dict.fromkeys(args.claim)) if args.claim else acceptance.RELEASE_1A,
                          qualification=args.profile, image_inventory=image_inventory)
     except (ValueError, OSError, RecursionError) as error:
         message = str(error) if isinstance(error, ValueError) else "missing or unreadable input"

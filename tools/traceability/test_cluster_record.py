@@ -14,7 +14,7 @@ import acceptance
 import cluster_record as cluster
 import qualify_1a as review
 import release_drills
-from test_qualify_1a import deploy, inventory, pilot, pod, read, stage, stage_cluster, write
+from test_qualify_1a import ENVOY_INDEX, deploy, inventory, pilot, pod, read, stage, stage_cluster, write
 
 
 def kind_cluster(name="tatarus-review", *, armed=False):
@@ -262,6 +262,18 @@ class Containers(unittest.TestCase):
             pods["gateway"]["spec"]["containers"][0]["image"] = services
             pods["gateway"]["status"]["containerStatuses"][0]["imageID"] = services
         self.assertEqual(self.refused(swap), "gateway/gateway" + reason)
+
+    def test_a_node_that_holds_the_envoy_index_reports_it_for_the_gateway(self):
+        def reports(workload, statuses="containerStatuses"):
+            return lambda pods: pods[workload]["status"][statuses][0].update(imageID=ENVOY_INDEX)
+
+        self.check(reports("gateway"))
+        reason = " runs another image than the inventory lists"
+        # Only for the gateway's Envoy, and only in what its node reports.
+        self.assertEqual(self.refused(reports("processor")), "processor/processor" + reason)
+        self.assertEqual(self.refused(reports("gateway", "initContainerStatuses")), "gateway/stage-gateway" + reason)
+        self.assertEqual(self.refused(lambda pods: pods["gateway"]["spec"]["containers"][0].update(
+            image=ENVOY_INDEX)), "gateway/gateway" + reason)
 
     def test_an_image_without_a_digest_is_refused(self):
         digest = "sha256:" + "5" * 64

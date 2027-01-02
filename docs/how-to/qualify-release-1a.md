@@ -58,9 +58,11 @@ check_observations --claim RC-7
 check_observations --include-series > "$OUT/observations.json"
 ```
 
-The first command checks one claim in isolation. The second requires all ten,
-joins the reviewed operations across claims and includes the slowest connected
-gateway per drill. Both first require an accepted
+The first command checks one claim in isolation. Repeat `--claim` to check
+several. RC-9 reconciles the operations of RC-5 and RC-7, so name all three, and
+the rule between RC-5 and RC-7 runs whenever both are named. The second command
+requires all ten, joins the reviewed operations across claims and includes the
+slowest connected gateway per drill. Both first require an accepted
 [cluster record](#the-cluster-record). Any missing or inconsistent input stops
 the check with nonzero status. Discard incomplete output. On success the output contains
 candidate, proposed results, index hashes and computed measurements.
@@ -192,7 +194,11 @@ the exact Envoy Linux amd64 manifest selected from the stock image index.
 The running image is the one that the kubelet reports as `imageID`. The node has
 to report the digest that the Pod names. A runtime that reports another digest for
 the same image, such as the platform manifest of a multi-platform index, or none
-for an image imported without its repository digest, is refused.
+for an image imported without its repository digest, is refused. There is one
+exception. containerd reports the Envoy image index for the gateway once the node
+also holds that index, so the gateway's `imageID` can be the `envoy_index` of the
+image inventory. Its Pod still has to name the platform manifest, which the build
+read out of that index.
 
 The record is what the collector saved. The checker cannot establish who
 saved it, that it was not edited, or that the observations came from the

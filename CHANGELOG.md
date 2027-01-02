@@ -127,6 +127,12 @@ until the first stable release.
 - `tatarus-connector`: a read whose answer is lost or unreadable after it was
   sent to the backend keeps its credential spent. Before, the same credential
   could read again.
+- `qualify_1a.py` checks RC-9 only together with RC-5 and RC-7, and the rule
+  between RC-5 and RC-7 whenever both are checked. `--claim` can be repeated.
+  Before, RC-9 checked alone passed for operations that no one dispatched.
+- The cluster record accepts the Envoy image index as the `imageID` of the
+  gateway. containerd reports it once a node also holds the index, and an honest
+  gateway was refused.
 - The cluster record now compares each Pod with the chart's render of the
   deployment manifest's values: every argument, volume, mount, variable, probe
   and securityContext. Before, it accepted a Pod that ran the listed images

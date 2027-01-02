@@ -2601,6 +2601,13 @@ class CompositeChartTests(unittest.TestCase):
             with self.subTest(label):
                 _, refusals, _ = self.deployed(overrides, qualification=profile)
                 self.assertEqual(refusals, [])
+        # A node that also holds the Envoy index reports the index for the gateway.
+        written, inventory, nodes, pods, _, _ = self.installation({})
+        index = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))["images"]["envoy"]
+        next(pod for pod in pods if pod["metadata"]["name"].startswith("r1a-gateway-")
+             )["status"]["containerStatuses"][0]["imageID"] = index
+        self.assertEqual(cluster_record.check_deployment(
+            nodes, {"kind": "List", "items": pods}, deployment_manifest.check(written, inventory))[0], [])
         long = "records-gateway-production-eu-central-1-blue-2027-ab"
         self.assertEqual(len(long), 52)
         for label in ("evaluation", "encrypted ledger", "write authority", "backend and revocation bootstrap"):

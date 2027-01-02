@@ -1123,6 +1123,20 @@ class Review(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "RC-7 recovery must exercise an annotation"):
             self.check()
 
+    def test_reconciliation_is_reviewed_only_with_the_claims_it_joins(self):
+        with self.assertRaisesRegex(ValueError, "RC-9 is checked together with RC-5 and RC-7"):
+            review.collect(self.root, self.identity, self.deployment, selected=("RC-9",))
+        args = ["--deployment", str(self.root / "deployment"), "--image-inventory", str(self.root / "images"),
+                "--environment", "lab", "--commit", self.identity["commit"], "--proofs", str(self.root),
+                "--profile", "production", "--claim", "RC-5", "--claim", "RC-7", "--claim", "RC-9"]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(review.main(args), 0)
+        self.assertEqual(sorted(json.loads(out.getvalue())["results"]), ["RC-5", "RC-7", "RC-9"])
+        # Two of the three are still joined: the recovery must not be the RC-5 read.
+        self.change("RC-7", lambda x: x.update(operation="read"))
+        with self.assertRaisesRegex(ValueError, "RC-7 recovery must exercise an annotation"):
+            review.collect(self.root, self.identity, self.deployment, selected=("RC-5", "RC-7"))
+
     def test_unrelated_records_are_outside_the_reviewed_cohort(self):
         def add_unrelated(data):
             for ids in data["records"].values():

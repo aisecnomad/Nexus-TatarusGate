@@ -447,11 +447,17 @@ def check_workload(name: str, running: dict[str, dict], deployment, qualificatio
         refusals.append(f"{name} has {extra} container(s) that the image inventory does not list")
     for container, digest in images.items():
         image = running.get(container)
+        runs = {digest}
+        if (name, container) == ("gateway", "gateway"):
+            # containerd reports the image index for a container made from a platform
+            # manifest in it, once the node also holds the index. The build read the
+            # gateway's manifest out of this index, and the Pod must still name it.
+            runs.add(deployment.envoy_index)
         if image is None:
             refusals.append(f"{name}/{container} is missing")
         elif None in (image["names"], image["runs"]):
             refusals.append(f"{name}/{container} is not identified by an image digest")
-        elif not image["names"] == image["runs"] == digest:
+        elif image["names"] != digest or image["runs"] not in runs:
             refusals.append(f"{name}/{container} runs another image than the inventory lists")
         elif not image["active"]:
             expected = "a completed init container" if container.startswith("stage-") else "a ready running container"

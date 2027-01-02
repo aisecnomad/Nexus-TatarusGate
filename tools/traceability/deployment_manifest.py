@@ -75,6 +75,8 @@ class Deployment:
     encrypted_ledger: bool = False
     # The manifest's Helm values. The cluster record derives each Pod from them.
     values: dict = field(default_factory=dict)
+    # The digest of the Envoy image index, which holds the gateway's manifest.
+    envoy_index: str = ""
 
 
 def encode(record: dict) -> bytes:
@@ -393,7 +395,7 @@ def check(manifest: bytes, inventory: bytes) -> Deployment:
         namespace=record["namespace"], kubernetes_version=record["kubernetes_version"],
         containers=containers, options=options, adapters=bool(adapters), programs=programs,
         encrypted_ledger=encrypted, drill_timing=timing, delegation_check=delegation, publication_check=publication,
-        values=values,
+        values=values, envoy_index=cluster_record.image_digest(cluster_record.parse(inventory)["envoy_index"]),
     )
 
 
