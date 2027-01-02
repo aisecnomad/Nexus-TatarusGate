@@ -38,8 +38,8 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio::time::error::Elapsed;
 
-use crate::dial::{DialPolicy, RefusedAddressError, resolve_and_validate};
 use crate::identity::IdentitySource;
+use crate::ip_policy::{IpPolicy, MAX_RESOLVED_ADDRESSES};
 use crate::peer::{PeerIdentity, PeerIdentityError};
 use crate::tls::{
     ExpectedServer, HandshakeError, Protocol, TlsConfigError, client_config, client_protocol,
@@ -100,16 +100,6 @@ pub struct Address {
     port: u16,
 }
 
-fn is_numeric_label(label: &str) -> bool {
-    if let Some(hex) = label
-        .strip_prefix("0x")
-        .or_else(|| label.strip_prefix("0X"))
-    {
-        return hex.bytes().all(|b| b.is_ascii_hexdigit());
-    }
-    !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit())
-}
-
 impl Address {
     /// Builds an address from an IP address or a DNS name, and a port.
     ///
@@ -137,13 +127,16 @@ impl Address {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             })
-            // Reject non-canonical `inet_aton`/`getaddrinfo` IPv4 disguises such as
-            // `0177.0.0.1`, `0x7f.0x1`, `127.1` and `2130706433`, while permitting
-            // legitimate digit-leading DNS labels (e.g. `3backend`).
+            // Reject a numeric final label (decimal/octal digits or 0x/0X hex),
+            // matching `tatarus-registry::rules::is_dns_name`. This blocks
+            // non-canonical `inet_aton`/`getaddrinfo` IPv4 disguises such as
+            // `0177.0.0.1`, `0x7f.0x1`, `127.1`, `2130706433` and `0x7f000001`
+            // while still accepting legitimate RFC 1123 digit-leading hostnames
+            // such as `3backend`.
             && host
                 .rsplit('.')
                 .next()
-                .is_some_and(|tld| !is_numeric_label(tld));
+                .is_some_and(|tld| !is_numeric_label(tld.as_bytes()));
         if !well_formed {
             return Err(AddressError::InvalidHost);
         }
@@ -163,6 +156,20 @@ impl Address {
     #[must_use]
     pub fn port(&self) -> u16 {
         self.port
+    }
+}
+
+/// Whether a DNS label is a number as `inet_aton`/`getaddrinfo` reads an IPv4
+/// literal part: decimal/octal digits only, or `0x`/`0X` followed by zero or
+/// more ASCII hex digits.
+fn is_numeric_label(label: &[u8]) -> bool {
+    if let Some(digits) = label
+        .strip_prefix(b"0x")
+        .or_else(|| label.strip_prefix(b"0X"))
+    {
+        digits.iter().all(u8::is_ascii_hexdigit)
+    } else {
+        label.iter().all(u8::is_ascii_digit)
     }
 }
 
@@ -235,6 +242,13 @@ pub enum ClientError {
     /// Nothing was sent: the request is not one this client sends.
     #[error("the request cannot be sent")]
     InvalidRequest(#[source] InvalidRequest),
+    /// The client's [`IpPolicy`] refused an empty or oversized answer or a
+    /// disallowed address before opening any connection (`R1`).
+    #[error("resolved destination address denied by connect-time IP policy ({policy:?})")]
+    AddressDenied {
+        /// The active policy that refused the resolved address.
+        policy: IpPolicy,
+    },
     /// Nothing was sent: no connection to the address could be made.
     #[error("could not connect to the destination")]
     Connect(#[source] io::Error),
@@ -270,6 +284,7 @@ impl ClientError {
     pub fn outcome(&self) -> Outcome {
         match self {
             Self::InvalidRequest(_)
+            | Self::AddressDenied { .. }
             | Self::Connect(_)
             | Self::Handshake(_)
             | Self::IdentityMismatch(_)
@@ -284,24 +299,6 @@ impl ClientError {
     #[must_use]
     pub fn nothing_was_sent(&self) -> bool {
         self.outcome() == Outcome::NotSent
-    }
-
-    /// Returns the structured [`RefusedAddressError`] when the dial was blocked
-    /// before opening a socket by [`DialPolicy`] or connect-time resolution bounds.
-    #[must_use]
-    pub fn refused_address(&self) -> Option<&RefusedAddressError> {
-        match self {
-            Self::Connect(error) => error
-                .get_ref()
-                .and_then(|source| source.downcast_ref::<RefusedAddressError>()),
-            Self::InvalidRequest(_)
-            | Self::Handshake(_)
-            | Self::IdentityMismatch(_)
-            | Self::PeerCredentials
-            | Self::DeadlineBeforeSend
-            | Self::ClosedBeforeSend(_)
-            | Self::AfterSend(_) => None,
-        }
     }
 
     fn from_handshake(error: HandshakeError) -> Self {
@@ -519,7 +516,7 @@ impl Slot {
 
 struct Inner {
     source: Arc<IdentitySource>,
-    dial_policy: DialPolicy,
+    ip_policy: IpPolicy,
     pool: Mutex<HashMap<Destination, Slot>>,
     /// The generation the pool was last swept for. Locked before `pool`.
     swept: Mutex<Generation>,
@@ -786,33 +783,33 @@ pub struct Client {
 impl Client {
     /// A client that presents the current identity of `source`, verifies
     /// servers against its current trust bundle, and enforces
-    /// [`DialPolicy::Default`] (blocking cloud metadata, link-local,
-    /// unspecified, multicast and tunnelled addresses at connect time).
+    /// [`IpPolicy::ClusterAndLoopback`] at connect time (blocking cloud
+    /// metadata, link-local, unspecified, multicast, broadcast, and IPv6
+    /// tunnel/translator SSRF targets before dialling).
     #[must_use]
     pub fn new(source: Arc<IdentitySource>) -> Self {
-        Self::with_dial_policy(source, DialPolicy::Default)
+        Self::with_ip_policy(source, IpPolicy::ClusterAndLoopback)
     }
 
-    /// Builds a client with an explicit connect-time [`DialPolicy`] (for
-    /// example [`DialPolicy::ClusterInternal`] to refuse loopback in deployed
-    /// cluster pods, or [`DialPolicy::PublicOnly`] for external egress).
+    /// Like [`Client::new`], enforcing an explicit connect-time [`IpPolicy`] on
+    /// every resolved destination IP before dialling (`R1`, `DEP-035`).
     #[must_use]
-    pub fn with_dial_policy(source: Arc<IdentitySource>, dial_policy: DialPolicy) -> Self {
+    pub fn with_ip_policy(source: Arc<IdentitySource>, ip_policy: IpPolicy) -> Self {
         let swept = Mutex::new(Generation::of(&source));
         Self {
             inner: Arc::new(Inner {
                 source,
-                dial_policy,
+                ip_policy,
                 pool: Mutex::new(HashMap::new()),
                 swept,
             }),
         }
     }
 
-    /// The connect-time [`DialPolicy`] enforced on every new TCP connection.
+    /// The connect-time [`IpPolicy`] enforced on every resolved destination address.
     #[must_use]
-    pub fn dial_policy(&self) -> DialPolicy {
-        self.inner.dial_policy
+    pub fn ip_policy(&self) -> IpPolicy {
+        self.inner.ip_policy
     }
 
     /// Sends `request` to `destination` and returns the response head with
@@ -927,12 +924,23 @@ impl Client {
             anchor_not_after,
         } = Generation::of(source);
         let address = &destination.address;
-        let dial_policy = self.inner.dial_policy;
+        let ip_policy = self.inner.ip_policy;
         let setup = async {
-            let validated_addrs = resolve_and_validate(address, dial_policy)
-                .await
-                .map_err(ClientError::Connect)?;
-            let tcp = TcpStream::connect(validated_addrs.as_slice())
+            // Resolve exactly once, keeping one extra record to distinguish
+            // an oversized answer from one that is exactly at the limit.
+            let resolved = if let Ok(ip) = address.host().parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, address.port())]
+            } else {
+                tokio::net::lookup_host((address.host(), address.port()))
+                    .await
+                    .map_err(ClientError::Connect)?
+                    .take(MAX_RESOLVED_ADDRESSES + 1)
+                    .collect()
+            };
+            ip_policy
+                .validate_addrs(&resolved)
+                .map_err(|_| ClientError::AddressDenied { policy: ip_policy })?;
+            let tcp = TcpStream::connect(resolved.as_slice())
                 .await
                 .map_err(ClientError::Connect)?;
             if let Err(error) = tcp.set_nodelay(true) {
@@ -1129,6 +1137,14 @@ mod tests {
             Address::new("Backend.Internal", 8443).unwrap().host(),
             "backend.internal"
         );
+        assert_eq!(Address::new("3backend", 8443).unwrap().host(), "3backend");
+        assert_eq!(
+            Address::new("3backend.svc.cluster.local", 8443)
+                .unwrap()
+                .host(),
+            "3backend.svc.cluster.local"
+        );
+        assert_eq!(Address::new("0xfoo", 443).unwrap().host(), "0xfoo");
         let socket: SocketAddr = "[::1]:9".parse().unwrap();
         assert_eq!(Address::from(socket).to_string(), "[::1]:9");
     }
@@ -1146,9 +1162,13 @@ mod tests {
             "bad-.internal",
             "0177.0.0.1",
             "0x7f.0x1",
+            "0X7F.0X1",
             "127.1",
             "2130706433",
             "169.254.0xa9fe",
+            "0x7f000001",
+            "0X7F000001",
+            "0x",
             "host name",
             "host/path",
             "user@host",
@@ -1220,13 +1240,9 @@ mod tests {
     fn only_a_failure_after_the_request_was_handed_over_is_unknown() {
         let nothing_sent = [
             ClientError::InvalidRequest(InvalidRequest::Scheme),
-            ClientError::Connect(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                RefusedAddressError::DisallowedIp {
-                    policy: DialPolicy::PublicOnly,
-                    ip: "10.0.0.1".parse().unwrap(),
-                },
-            )),
+            ClientError::AddressDenied {
+                policy: IpPolicy::PublicOnly,
+            },
             ClientError::Connect(io::Error::from(io::ErrorKind::ConnectionRefused)),
             ClientError::Handshake(HandshakeError::NoCertificate),
             ClientError::IdentityMismatch(PeerIdentityError::UnexpectedServer),
@@ -1337,7 +1353,7 @@ mod tests {
         let gen1 = Generation::of(&source);
         let inner = Inner {
             source: source.clone(),
-            dial_policy: DialPolicy::Default,
+            ip_policy: IpPolicy::ClusterAndLoopback,
             pool: Mutex::new(HashMap::new()),
             swept: Mutex::new(gen1),
         };
@@ -1431,7 +1447,7 @@ mod tests {
         let source = IdentitySource::fixed(identity, Arc::new(ManualClock::new(now)));
 
         let default_client = Client::new(source.clone());
-        assert_eq!(default_client.dial_policy(), DialPolicy::Default);
+        assert_eq!(default_client.ip_policy(), IpPolicy::ClusterAndLoopback);
         for blocked in [
             "169.254.169.254",
             "100.100.100.200",
@@ -1448,17 +1464,18 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(err.nothing_was_sent());
-            assert_eq!(
-                err.refused_address(),
-                Some(&RefusedAddressError::DisallowedIp {
-                    policy: DialPolicy::Default,
-                    ip: blocked.parse().unwrap(),
-                }),
-                "expected connect-time DialPolicy refusal for {blocked}, got {err:?}"
+            assert!(
+                matches!(
+                    err,
+                    ClientError::AddressDenied {
+                        policy: IpPolicy::ClusterAndLoopback
+                    }
+                ),
+                "expected connect-time IpPolicy refusal for {blocked}, got {err:?}"
             );
         }
 
-        let cluster_client = Client::with_dial_policy(source, DialPolicy::ClusterInternal);
+        let cluster_client = Client::with_ip_policy(source, IpPolicy::InternalBackend);
         let loopback_dest = Destination {
             address: Address::new("127.0.0.1", 8443).unwrap(),
             expected: ExpectedServer::Exact(server_id),
@@ -1468,13 +1485,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.nothing_was_sent());
-        assert_eq!(
-            err.refused_address(),
-            Some(&RefusedAddressError::DisallowedIp {
-                policy: DialPolicy::ClusterInternal,
-                ip: "127.0.0.1".parse().unwrap(),
-            })
-        );
+        assert!(matches!(
+            err,
+            ClientError::AddressDenied {
+                policy: IpPolicy::InternalBackend
+            }
+        ));
     }
 
     #[test]

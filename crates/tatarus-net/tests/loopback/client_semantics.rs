@@ -58,8 +58,8 @@ async fn a_refused_connection_means_nothing_was_sent() {
 }
 
 #[tokio::test]
-async fn connect_time_dial_policy_blocks_metadata_and_loopback_before_dialling() {
-    use tatarus_net::{Address, DialPolicy, RefusedAddressError};
+async fn connect_time_ip_policy_blocks_metadata_and_loopback_before_dialling() {
+    use tatarus_net::{Address, IpPolicy};
 
     let pki = Pki::new();
     let server = TestServer::start(
@@ -69,10 +69,10 @@ async fn connect_time_dial_policy_blocks_metadata_and_loopback_before_dialling()
     )
     .await;
 
-    // 1. Default Client::new (`DialPolicy::Default`) blocks cloud metadata / unspecified /
+    // 1. Default Client::new (`ClusterAndLoopback`) blocks cloud metadata / unspecified /
     //    link-local / IPv6-mapped metadata BEFORE any TCP SYN is sent.
     let default_client = Client::new(pki.workload("agent", None));
-    assert_eq!(default_client.dial_policy(), DialPolicy::Default);
+    assert_eq!(default_client.ip_policy(), IpPolicy::ClusterAndLoopback);
     for denied_host in [
         "169.254.169.254",
         "::ffff:169.254.169.254",
@@ -90,31 +90,28 @@ async fn connect_time_dial_policy_blocks_metadata_and_loopback_before_dialling()
             .send(&dest, get("/"), PATIENCE)
             .await
             .unwrap_err();
-        assert_eq!(
-            err.refused_address(),
-            Some(&RefusedAddressError::DisallowedIp {
-                policy: DialPolicy::Default,
-                ip: denied_host.parse().unwrap(),
-            }),
+        assert!(
+            matches!(
+                err,
+                ClientError::AddressDenied {
+                    policy: IpPolicy::ClusterAndLoopback
+                }
+            ),
             "host {denied_host} produced unexpected error: {err:?}"
         );
         assert!(err.nothing_was_sent());
         assert_eq!(err.outcome(), Outcome::NotSent);
     }
 
-    // 2. `ClusterInternal` and `PublicOnly` refuse a live loopback server BEFORE dialling.
-    for policy in [DialPolicy::ClusterInternal, DialPolicy::PublicOnly] {
-        let strict = Client::with_dial_policy(pki.workload("agent", None), policy);
-        assert_eq!(strict.dial_policy(), policy);
+    // 2. `InternalBackend` and `PublicOnly` refuse a live loopback server BEFORE dialling.
+    for policy in [IpPolicy::InternalBackend, IpPolicy::PublicOnly] {
+        let strict = Client::with_ip_policy(pki.workload("agent", None), policy);
+        assert_eq!(strict.ip_policy(), policy);
         let err = send_get(&strict, server.addr, &spiffe("backend"))
             .await
             .unwrap_err();
-        assert_eq!(
-            err.refused_address(),
-            Some(&RefusedAddressError::DisallowedIp {
-                policy,
-                ip: server.addr.ip(),
-            }),
+        assert!(
+            matches!(err, ClientError::AddressDenied { policy: got } if got == policy),
             "policy {policy:?} got {err:?}"
         );
         assert!(err.nothing_was_sent());
