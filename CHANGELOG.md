@@ -13,6 +13,9 @@ until the first stable release.
   has a new required method, `carries_annotation_task`. A source says whether
   it holds the signed annotation task. A source that wraps another answers for
   the one it wraps.
+- **Breaking Rust API change.** In `tatarus-connector`, `BackendError` has a
+  new variant, `Spent`, and `ArrivalKind` a new variant, `Refused`. An
+  exhaustive match on either needs the new arm.
 - **Breaking:** a legacy-era `tools/call` through `tatarus-extproc-server`
   needs an `Mcp-Session-Id` that the gateway issued at `initialize`. A
   well-formed but unknown or expired identifier receives HTTP 404, and

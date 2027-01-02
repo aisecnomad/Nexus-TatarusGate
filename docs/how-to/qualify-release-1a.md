@@ -159,7 +159,9 @@ checks the others.
   options of the [approval pilot](../release-1a-approval-pilot.md#start-one-attempt)
   and its two test-only switches, and nothing else. The connector of that
   deployment may then also set `--annotation-task` once, to an absolute path,
-  for its own copy of the task
+  for its own copy of the task. This only lets such a deployment be recorded.
+  The chart mounts no pilot or task files, so it does not complete
+  `annotate_record` there ([known limit QL-19](../kernel/known-limits.md#release-artifacts-and-qualification))
 * a Pod differs from the chart's Pod in a volume, mount, variable, hook, probe,
   port, securityContext, host namespace, service account, host alias or another
   member that decides what runs, or keeps state in an `emptyDir` where the chart
