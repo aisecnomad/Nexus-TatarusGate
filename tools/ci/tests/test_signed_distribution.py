@@ -37,14 +37,29 @@ def downloads(code):
     return taken
 
 
+def step_keys(step):
+    """The keys of a workflow step, but for the one on its first line."""
+    return [line.split(":")[0].strip() for line in step[1:] if line[8:9] != " "]
+
+
 def check_id_guard(test, code, job, expressions):
     """Given an empty ID, download-artifact takes every artifact of the run. A step before the first
     download by ID has to refuse that, and everything else that is not one decimal ID."""
-    _, steps = job_parts(code, job)
+    header, steps = job_parts(code, job)
+    # The script runs in the workflow's shell, and the job names no other.
+    shell = code.index("defaults:")
+    test.assertEqual(code[shell:shell + 3], ["defaults:", "  run:", "    shell: bash"])
+    test.assertFalse([line for line in header if line.startswith("    defaults:")], job)
     at, guard = next((index, step) for index, step in enumerate(steps)
                      if step[0].startswith("      - name: Require the ID of "))
-    test.assertLess(at, next(index for index, step in enumerate(steps)
-                             if any(line.startswith("          artifact-ids:") for line in step)))
+    by_id = [index for index, step in enumerate(steps)
+             if any(line.startswith("          artifact-ids:") for line in step)]
+    test.assertLess(at, by_id[0])
+    # Nothing skips the step, forgives its failure or hands its script to another shell. A download
+    # with an `if` of its own would run after the step failed.
+    test.assertEqual(step_keys(guard), ["env", "run"], job)
+    for index in by_id:
+        test.assertEqual(step_keys(steps[index]), ["with"], job)
     text = "\n".join(guard)
     env = dict(line.strip().split(": ", 1) for line in text.split("env:\n")[1].split("        run: |")[0].split("\n") if line)
     test.assertEqual(sorted(env.values()), sorted(expressions))
@@ -224,7 +239,7 @@ class SignedDistributionTests(unittest.TestCase):
     def test_a_refusal_quotes_the_download_and_cosign_as_printable_lines_only(self):
         # A terminal and the Actions log obey what a line holds and how it starts.
         success = f"verified 5 files built from {COMMIT} on main"
-        forged = f"x\r\x1b[2K\u202e\n{success}\n::error::x"
+        forged = f"x\r\x1b[2K\u202e\n{success}\n::error::x ##[error]x ##[add-mask]x v\u0435rified"
         start = "signed distribution refused: "
         self.signed_build()
         downloads = ["--downloads", str(self.downloads)]
@@ -233,6 +248,8 @@ class SignedDistributionTests(unittest.TestCase):
             status, out, err = result
             self.assertEqual((status, out), (1, ""))
             self.assertRegex(err, rf"\A(?:{start}[ -~]+\n)+\Z")
+            # The runner reads a command from `##[` anywhere in a line.
+            self.assertNotIn("##[", err)
             return err.replace("\n" + start, " ")
 
         # Provenance subjects, which the message names as they are written.
@@ -250,6 +267,7 @@ class SignedDistributionTests(unittest.TestCase):
             message = shown(self.run_main(*verify))
         self.assertIn("its subjects differ", message)
         self.assertIn(r"x \x1b[2K\u202e " + success, message)
+        self.assertIn(r"##\x5berror]x ##\x5badd-mask]x v\u0435rified", message)
         path.write_text(genuine)
 
         # Whatever cosign writes, however long.

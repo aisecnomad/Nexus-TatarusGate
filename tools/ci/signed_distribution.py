@@ -451,11 +451,12 @@ def drill(cosign: Cosign, expected: Expected, signatures: Path) -> list[str]:
 
 def refusal(error: BaseException, start: str = "signed distribution refused: ") -> str:
     """The reason, for a terminal or a log. It can quote the download and cosign. Every line starts
-    as a refusal and holds printable ASCII only, so that no line moves the cursor, passes for
-    another result or reads as a command to the runner."""
+    as a refusal and holds printable ASCII only, so that no line moves the cursor or passes for
+    another result. The runner reads a command from `::` at the start of a line and from `##[`
+    anywhere in it. The start rules out the first, and the second is broken up."""
     lines: list[str] = []
     for line in str(error).splitlines():
-        shown = "".join(c if " " <= c <= "~" else ascii(c)[1:-1] for c in line)
+        shown = "".join(c if " " <= c <= "~" else ascii(c)[1:-1] for c in line).replace("##[", r"##\x5b")
         # A line fits 80 columns or is one word: no sentence starts where a terminal wraps it.
         lines += textwrap.wrap(shown, 79 - len(start), break_long_words=False, break_on_hyphens=False)
     return "\n".join(start + line for line in lines or ["no reason given"])

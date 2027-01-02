@@ -170,8 +170,9 @@ until the first stable release.
   signed statement, by the member names of the older form, and show the Python
   check an invented statement that it accepted.
 - Those verifiers and the evaluation installer print a refusal as lines of
-  printable ASCII, each starting as a refusal. Before, text from the download
-  or from cosign could move the cursor or print a line that read as success.
+  printable ASCII, each starting as a refusal and none holding a command to
+  the Actions runner. Before, text from the download or from cosign could move
+  the cursor, print a line that read as success, or give the runner a command.
 - Both signing workflows take the two uploads of the build and the unverified
   signature by the ID of the upload, not by name. The rehearsal takes the
   per-service build the same way. The provenance is still taken by name and is

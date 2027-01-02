@@ -132,6 +132,7 @@ class OriginTests(unittest.TestCase):
             # Every line starts as a refusal, and holds nothing that a terminal would obey.
             start = "test-environment signing refused: "
             self.assertRegex(err.getvalue(), rf"\A(?:{start}[ -~]+\n)+\Z")
+            self.assertNotIn("##[", err.getvalue())
             self.assertIn(refusal, err.getvalue().replace("\n" + start, " "))
             self.assertEqual(out.getvalue(), "")
         return out.getvalue()
@@ -189,7 +190,7 @@ class OriginTests(unittest.TestCase):
     def test_a_refusal_shows_what_cosign_wrote_as_printable_lines_only(self):
         success = f"Verified test-environment build origin for {COMMIT}"
         self.process.side_effect = lambda command, **kwargs: subprocess.CompletedProcess(
-            command, 1, "", f"x\r\x1b[K\u202e\n{success}\n::error::x")
+            command, 1, "", f"x\r\x1b[K\u202e\n{success}\n::error::x ##[error]x ##[add-mask]x v\u0435rified")
         self.call(self.verify, rf"\x1b[K\u202e {success}")
 
     def test_cosign_and_statement_checks_share_private_snapshots(self):

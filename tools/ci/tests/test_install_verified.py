@@ -81,7 +81,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(list(self.dest.iterdir()), [])
 
     def test_a_refusal_of_the_verifier_is_shown_as_printable_lines_only(self):
-        refusal = installer.signed.Refused("x\r\x1b[2K\nVerified tatarusctl")
+        refusal = installer.signed.Refused("x\r\x1b[2K\nVerified tatarusctl ##[error]x ##[add-mask]x")
         err = io.StringIO()
         with patch.object(installer.subprocess, "run"), patch.object(installer.signed, "Cosign"), \
                 patch.object(installer, "install", side_effect=refusal), contextlib.redirect_stderr(err):
@@ -89,6 +89,7 @@ class InstallTests(unittest.TestCase):
                                              "--directory", str(self.dest)]), 1)
         self.assertRegex(err.getvalue(), r"\A(?:Evaluation install refused: [ -~]+\n)+\Z")
         self.assertIn(r"\x1b[2K", err.getvalue())
+        self.assertNotIn("##[", err.getvalue())
 
     def test_no_network_before_validating_identity(self):
         with patch.object(installer.subprocess, "run") as run:
