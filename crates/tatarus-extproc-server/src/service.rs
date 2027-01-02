@@ -199,6 +199,9 @@ impl CallWorkerPool {
         };
         let inner = Arc::clone(&self.inner);
         if let Err(err) = spawn(inner, initial) {
+            // Other callers can queue work against a reserved worker before
+            // spawn returns. Drop orphaned jobs outside the lock so callers
+            // see their reply channels close if the last worker fails.
             let orphaned = if let Ok(mut state) = self.inner.state.lock() {
                 state.alive = state.alive.saturating_sub(1);
                 state.active_jobs = state.active_jobs.saturating_sub(1);
@@ -1500,12 +1503,10 @@ mod tests {
     fn wait_until_idle(pool: &CallWorkerPool) {
         let start = std::time::Instant::now();
         loop {
-            let idle = pool
-                .inner
-                .state
-                .lock()
-                .map(|state| state.active_jobs == 0)
-                .unwrap_or(false);
+            let idle = {
+                let state = pool.inner.state.lock().expect("pool lock");
+                state.active_jobs == 0 && state.queue.is_empty()
+            };
             if idle {
                 return;
             }
